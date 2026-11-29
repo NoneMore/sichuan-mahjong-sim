@@ -38,6 +38,7 @@ Requires Rust 1.75+.
 [Self-play](docs/guides/self-play.md) ·
 [Library API](docs/library.md) ·
 [BC pipeline](docs/guides/bc-pipeline.md) ·
+[RL self-play](rl/README.md) ·
 [Online evaluation](online/README.md) ·
 [All documentation](docs/README.md)
 

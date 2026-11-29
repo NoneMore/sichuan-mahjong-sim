@@ -1,0 +1,267 @@
+"""Train, resume and export at whole-iteration boundaries."""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from pathlib import Path
+from uuid import uuid4
+
+import mahjong_eval
+import torch
+from mahjong_bc.checkpoint import save_checkpoint
+from mahjong_bc.constants import ROLE_POLICY, SPLIT_ALGORITHM
+from mahjong_eval.inference import FrozenPolicy, SamplingSelector
+
+from .config import TrainConfig, integer
+from .planning import MIXED_MODES, PlannedGame, Snapshot, build_plan
+from .recovery import (
+    COMMIT_NAME,
+    KIND,
+    SCHEMA_VERSION,
+    SNAPSHOT_DIR,
+    Models,
+    Streams,
+    build_actor,
+    compatibility,
+    initial_identity,
+    load_snapshot,
+    policy_metrics,
+    publish_snapshot,
+    read_bc,
+    read_commit,
+    report,
+    validate_commit,
+    write_commit,
+)
+from .rollout import LearnerSelector, collect
+from .training import finite_state, optimize
+
+
+def _iteration_limit(value: int | None) -> None:
+    if value is not None:
+        integer(value, "invocation iteration limit")
+
+
+def _phase(progress: dict, config: TrainConfig) -> str | None:
+    if progress["warmup"] < config.warmup_iterations:
+        return "warmup"
+    if progress["ppo"] < config.ppo_iterations:
+        return "ppo"
+    return None
+
+
+def _history_selectors(
+    directory: Path,
+    plan: list[PlannedGame],
+    pool: tuple[Snapshot, ...],
+    commit: dict,
+    config: TrainConfig,
+    sampling: torch.Generator,
+) -> dict[str, SamplingSelector]:
+    needed = {item.opponent for item in plan if item.opponent is not None}
+    history = {}
+    for snapshot in pool:
+        if snapshot in needed:
+            loaded = load_snapshot(directory, snapshot, commit, config)
+            policy = FrozenPolicy.from_loaded(loaded, config.device)
+            history[snapshot.policy_id] = SamplingSelector(policy, generator=sampling)
+    return history
+
+
+def _run_iterations(
+    directory: Path,
+    commit: dict,
+    config: TrainConfig,
+    pool: tuple[Snapshot, ...],
+    models: Models,
+    streams: Streams,
+    iteration_limit: int | None,
+) -> dict:
+    progress = commit["progress"]
+    phase = _phase(progress, config)
+    if phase is None:
+        return report(commit)
+    cache = (
+        mahjong_eval.TeacherCache(config.teacher_cache_bytes)
+        if config.teacher_cache_bytes
+        else None
+    )
+    device = torch.device(config.device)
+    completed = 0
+    with (
+        torch.enable_grad(),
+        torch.device("cpu"),
+        torch.autocast(device.type, enabled=False),
+    ):
+        while phase is not None and (
+            iteration_limit is None or completed < iteration_limit
+        ):
+            ordinal = progress["version"] + 1
+            plan, seed_cursor, placements = build_plan(
+                config,
+                commit["run_id"],
+                ordinal,
+                progress["seed_cursor"],
+                progress["placements"],
+                pool,
+                streams.plan,
+            )
+            history = _history_selectors(
+                directory, plan, pool, commit, config, streams.sample
+            )
+            learner = LearnerSelector(
+                models.actor, models.critic, device, streams.sample, ordinal
+            )
+            rollout = collect(plan, learner, history, config, phase, cache)
+            del history
+            metrics = optimize(
+                models.actor,
+                models.critic,
+                models.reference,
+                models.actor_optimizer,
+                models.critic_optimizer,
+                rollout,
+                ordinal,
+                phase,
+                config,
+                streams.shuffle,
+            )
+
+            progress = {
+                **progress,
+                phase: progress[phase] + 1,
+                "phase": phase,
+                "version": ordinal,
+                "seed_cursor": seed_cursor,
+                "placements": placements,
+            }
+            commit["progress"] = progress
+            if phase == "ppo" and progress["ppo"] % config.publication_interval == 0:
+                index = progress["ppo"] // config.publication_interval
+                snapshot = publish_snapshot(directory, models.actor, commit, index)
+                pool = (*pool, snapshot)[-config.history_capacity :]
+                commit["pool"] = [asdict(snapshot) for snapshot in pool]
+            commit["iterations"].append(
+                {
+                    "diagnostics": {**rollout.diagnostics, **metrics},
+                    "games": rollout.games,
+                }
+            )
+            del rollout
+            models.capture(commit)
+            commit["rng"] = streams.state()
+            write_commit(directory, commit)
+            completed += 1
+            phase = _phase(progress, config)
+    return report(commit)
+
+
+@torch.inference_mode(False)
+def train(
+    checkpoint: Path | str,
+    directory: Path | str,
+    *,
+    config: TrainConfig | None = None,
+    iteration_limit: int | None = None,
+) -> dict:
+    """Publish the initial commit and execute an optional bounded invocation."""
+    _iteration_limit(iteration_limit)
+    config = TrainConfig() if config is None else config
+    if not isinstance(config, TrainConfig):
+        raise TypeError("config must be a resolved TrainConfig")
+    directory = Path(directory).resolve()
+    if (directory / COMMIT_NAME).exists():
+        raise ValueError("run already has an RL commit; use resume")
+    runtime = compatibility(config)
+    loaded, identity = read_bc(Path(checkpoint))
+    models = Models.create(loaded.model, config)
+    del loaded
+    finite_state(models.critic.state_dict(), "initial Critic")
+    streams = Streams.create(config)
+    commit = {
+        "kind": KIND,
+        "schema_version": SCHEMA_VERSION,
+        "run_id": uuid4().hex,
+        "config": config.to_dict(),
+        "initial_checkpoint": initial_identity(identity),
+        "compatibility": runtime,
+        "seed_split": SPLIT_ALGORITHM,
+        "progress": {
+            "warmup": 0,
+            "ppo": 0,
+            "version": 0,
+            "phase": "initial",
+            "seed_cursor": config.train_seed_start,
+            "placements": dict.fromkeys(MIXED_MODES, 0),
+        },
+        "iterations": [],
+        "budget_extensions": [],
+        "rng": streams.state(),
+    }
+    models.capture(commit)
+    p0 = publish_snapshot(directory, models.actor, commit, 0)
+    commit["pool"] = [asdict(p0)]
+    write_commit(directory, commit)
+    return _run_iterations(
+        directory, commit, config, (p0,), models, streams, iteration_limit
+    )
+
+
+@torch.inference_mode(False)
+def resume(
+    directory: Path | str,
+    *,
+    ppo_iterations: int | None = None,
+    iteration_limit: int | None = None,
+) -> dict:
+    """Restore a run and optionally extend its total PPO budget before collection."""
+    _iteration_limit(iteration_limit)
+    directory = Path(directory).resolve()
+    commit = read_commit(directory)
+    config = TrainConfig.from_dict(commit["config"])
+    extended = config if ppo_iterations is None else config.extend(ppo_iterations)
+    try:
+        pool = validate_commit(commit, config)
+        models = Models.restore(commit, config)
+        for snapshot in pool:
+            load_snapshot(directory, snapshot, commit, config)
+        streams = Streams.create(config)
+        streams.restore(commit["rng"])
+    except (TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
+        raise ValueError(f"invalid RL recovery contents: {exc}") from exc
+
+    if extended != config:
+        progress = commit["progress"]
+        commit["budget_extensions"].append(
+            {
+                "old_total": config.ppo_iterations,
+                "new_total": extended.ppo_iterations,
+                "completed_warmup": progress["warmup"],
+                "completed_ppo": progress["ppo"],
+            }
+        )
+        commit["config"] = extended.to_dict()
+        write_commit(directory, commit)
+    return _run_iterations(
+        directory, commit, extended, pool, models, streams, iteration_limit
+    )
+
+
+def status(directory: Path | str) -> dict:
+    return report(read_commit(Path(directory)))
+
+
+def export_policy(directory: Path | str, destination: Path | str) -> dict:
+    """Write the committed Actor as a standalone BC v3 policy."""
+    directory = Path(directory).resolve()
+    destination = Path(destination).resolve()
+    if destination == (directory / COMMIT_NAME).resolve() or destination.is_relative_to(
+        (directory / SNAPSHOT_DIR).resolve()
+    ):
+        raise ValueError(
+            "export destination overlaps the RL recovery file or snapshot directory"
+        )
+    commit = read_commit(directory)
+    metrics = policy_metrics(commit)
+    save_checkpoint(destination, build_actor(commit), role=ROLE_POLICY, metrics=metrics)
+    return {"checkpoint": str(destination), "role": ROLE_POLICY, **metrics}

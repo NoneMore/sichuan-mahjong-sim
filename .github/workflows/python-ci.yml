@@ -1,4 +1,4 @@
-name: Python BC CI
+name: Python CI
 
 on:
   pull_request:
@@ -66,6 +66,8 @@ jobs:
         run: |
           ../.venv/bin/python -m maturin build --release --locked --out ../target/online-wheels
           ../.venv/bin/python -m pip install --no-deps ../target/online-wheels/*.whl
+      - name: Install self-play training package
+        run: .venv/bin/python -m pip install -e './rl[dev]'
       - name: Collect a small native teacher handoff fixture
         run: |
           cargo +stable run --release --locked -p sichuan-mahjong-neural --bin bc-collect -- collect \
@@ -76,6 +78,11 @@ jobs:
           MKL_NUM_THREADS: "1"
           MAHJONG_EVAL_ACCEPTANCE_CORPUS: ${{ github.workspace }}/target/online-corpus
         run: .venv/bin/python -m pytest online/tests
+      - name: Run RL tests, including native smoke
+        env:
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: .venv/bin/python -m pytest rl/tests
       - name: Build and smoke-test a source distribution inside an outer checkout
         run: |
           cd online

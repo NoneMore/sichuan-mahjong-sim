@@ -1,6 +1,7 @@
 # RL self-play foundation on Encoding v1 — Specification
 
-[design.md](design.md) records design choices; [tasks.md](tasks.md) defines implementation slices. This Change delivers training infrastructure, not a strategy-strength experiment.
+[Design](design.md) records the trade-offs. [Verification](verification.md)
+records the acceptance evidence.
 
 ## Scope
 
@@ -12,7 +13,8 @@
 
 Accept a caller-supplied compatible BC `best` or `policy` checkpoint with the `suit-rank-resnet` CandidatePolicy topology; derive its dimensions and activation from the loaded model configuration. Hash and load the same input bytes; record their SHA-256, model/encoding configuration and run identity. Initialize Actor from those weights, Critic from an independent copy of the Actor state encoder plus a scalar head, a permanently frozen BC reference and a frozen historical policy P0. Actor, Critic, reference and opponents must not share mutable parameter storage. Only Actor and Critic have optimizers.
 
-Expose validated configuration for the run seed, train seed start, games per iteration, game mix, concurrency, batch and decision limits, teacher cache, device, warmup/PPO budgets, optimizer learning rates/settings and max gradient norms, shared warmup/PPO epochs/minibatch size, GAE lambda, clip epsilon, KL/entropy coefficients, Huber delta and history capacity/publication interval. Use the defaults in [design.md](design.md#configuration-defaults); resolve and record all effective optimizer settings.
+Expose the [training configuration](../../../rl/README.md#configuration) and
+record all effective optimizer settings.
 
 Reject invalid, nonfinite or incompatible configuration before collection. Games per iteration, concurrency, batch/decision limits, iteration budgets, epochs, minibatch size, history capacity and publication interval are positive integers within supported ranges; train seed start is u64. Mode weights are nonnegative with positive total; cache budget is a nonnegative integer. Require lambda in [0,1], epsilon in (0,1), positive learning rates, Huber delta and max gradient norms, nonnegative KL/entropy coefficients and valid AdamW settings. The resolved training protocol is immutable on resume except for the [PPO budget extension](#budget-extension).
 
@@ -34,7 +36,7 @@ Allocate complete games using configured weights, largest-remainder rounding wit
 
 ### Accepted trajectories and rewards
 
-Use `execute_games` with a finite plan, ordinary learner selector, `NativeTeacher` and frozen `SamplingSelector` opponents. The learner selector runs without gradients and returns a local canonical index and detached metadata containing old masked log probability, old Critic value and collection version. Collect only accepted learner decisions via `on_decision`; use `on_terminal` to finish the corresponding game. Retain ordered `(game_id, seat)` eligible trajectories with the owned pre-action player-visible state and all canonical legal candidate features in original order, index, stage and metadata. Retain snapshots without mutation; reconstruct padding and its mask at minibatch collation. Validate shape, alignment, index range and finite eligible values. No hidden opponent information or policy state may enter model inputs.
+Use `execute_games` with a finite plan, ordinary learner selector, `NativeTeacher` and frozen `SamplingSelector` opponents. The learner selector runs without gradients and returns a local canonical index and detached metadata containing old masked log probability, old Critic value and collection version. Collect only accepted learner decisions via `on_decision` and apply the execution kernel's validated terminal results after it completes. Retain ordered `(game_id, seat)` eligible trajectories with the owned pre-action player-visible state and all canonical legal candidate features in original order, index, stage and metadata. Retain snapshots without mutation; reconstruct padding and its mask at minibatch collation. Validate shape, alignment, index range and finite eligible values. No hidden opponent information or policy state may enter model inputs.
 
 Forced decisions execute index zero and contribute to counters, not samples, targets, KL or entropy. Opponent decisions are not learner samples. An empty seat trajectory contributes no loss. Only a complete validated Terminal supplies rewards; early Hu is not a seat-terminal event. Assign `scores[seat]/16` to that seat's last eligible step, zero to all preceding eligible steps. Discard the whole uncommitted rollout if execution or any callback fails; terminate the invocation and do not optimize partial games or a partial plan. A completed rollout with no eligible learner steps fails before optimization or commit.
 

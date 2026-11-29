@@ -980,7 +980,7 @@ def test_build_plan_metadata_rejects_extra_key_collisions(policy_identity):
         )
 
 
-def test_checkpoint_identity_matches_exact_loaded_bytes(tmp_path):
+def test_checkpoint_identity_matches_exact_loaded_bytes(tmp_path, monkeypatch):
     path = tmp_path / "policy.pt"
     original_model = build_checkpoint(
         path,
@@ -990,25 +990,32 @@ def test_checkpoint_identity_matches_exact_loaded_bytes(tmp_path):
         metrics={"nll": 0.5},
     ).model
     original_bytes = path.read_bytes()
-    loaded, identity = records.load_checkpoint_with_identity(path)
-    assert identity["sha256"] == hashlib.sha256(original_bytes).hexdigest()
-    assert identity["size_bytes"] == len(original_bytes)
-    assert identity["role"] == ROLE_POLICY
-    assert identity["metrics"] == {"nll": 0.5}
-    assert identity["has_training_state"] is False
-    assert identity["path"] == str(path)
-    assert identity["path"] == str(path.resolve())
-    assert records.training_provenance(loaded) is None
-
-    # The recorded identity must still describe the weights already loaded,
-    # not a replacement checkpoint now at the same path.
+    replacement = path.with_name("replacement.pt")
     build_checkpoint(
-        path,
+        replacement,
         role=ROLE_POLICY,
         hidden=4,
         model_seed=2,
         metrics={"nll": 9.0},
     )
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(source):
+        data = read_bytes(source)
+        if source == path:
+            replacement.replace(path)
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", replace_after_read)
+        loaded, identity = records.load_checkpoint_with_identity(path)
+    assert identity["sha256"] == hashlib.sha256(original_bytes).hexdigest()
+    assert identity["size_bytes"] == len(original_bytes)
+    assert identity["role"] == ROLE_POLICY
+    assert identity["metrics"] == {"nll": 0.5}
+    assert identity["has_training_state"] is False
+    assert identity["path"] == str(path.resolve())
+    assert records.training_provenance(loaded) is None
     assert identity["sha256"] != hashlib.sha256(path.read_bytes()).hexdigest()
     for name, value in original_model.state_dict().items():
         assert torch.equal(loaded.model.state_dict()[name], value)
