@@ -20,6 +20,7 @@ workflows, and research decisions still relevant to future work.
 | Check teacher collection or cache format details | [Neural crate guide](../crates/neural/README.md) |
 | Load datasets and train an offline BC policy | [Python BC guide](../python/README.md) |
 | Fine-tune a BC policy with self-play and PPO | [RL guide](../rl/README.md) |
+| Verify and use the confirmed PPO reference | [RL Baseline v1](../rl/README.md#rl-baseline-v1) |
 | Run frozen neural-vs-teacher comparisons | [Online evaluation guide](../online/README.md) |
 | Review unimplemented research choices and how they were tested | [Experimental methods and decisions](research-decisions.md) |
 | Contribute code or consult development conventions | [Developer governance](governance.md) |

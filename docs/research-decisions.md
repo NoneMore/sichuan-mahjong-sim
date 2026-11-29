@@ -28,6 +28,31 @@ additional rules follow.
 
 ## Open decisions
 
+### PPO rollout size
+
+**Hypothesis.** Collecting 128 games per PPO iteration improves net score
+over 64 games per iteration at the same total of 8,192 PPO games. The
+[confirmed RL reference](../rl/README.md#rl-baseline-v1) uses 64. Pilot 03's
+P64-to-P128 gain varied in sign across training seeds and missed the
+criterion for a staged increase in total budget.
+
+**Method.** Pair the two configurations within five new independent
+training seeds and deal sequences. Share the BC initialization and the
+committed 128-game Critic warmup boundary within each pair. At 8,192 PPO
+games, compare 128 iterations of 64 games with 64 iterations of 128 games.
+Keep PPO settings and iteration-based opponent publication fixed, so the
+comparison includes the change in update and publication cadence per game.
+The current recovery contract needs support for branching the rollout size
+at the shared warmup boundary. Evaluate on 2,048 newly frozen validation
+deals with all six 2N2T placements. Report paired deal-block uncertainty
+and training-seed dispersion separately. Keep the baseline's Test cohort
+reserved for its confirmation record.
+
+**Proposed acceptance.** At 8,192 games, require a mean gain of at least
++0.03 points per seat per game, a positive lower paired 95% bound, and
+positive estimates in at least four of the five training-seed pairs.
+Freeze the protocol before collection. The decision remains open.
+
 ### Exchange-three structural proxy
 
 **Hypothesis.** Selecting the three exchanged tiles using the remaining hand's

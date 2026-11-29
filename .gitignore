@@ -21,6 +21,7 @@ __pycache__/
 *.pfx
 
 # Generated training datasets, checkpoints, and experiment results.
+/artifacts/
 *.pt
 *.pth
 *.ckpt
