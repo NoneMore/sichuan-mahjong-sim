@@ -3,6 +3,42 @@
 Fine-tune a compatible suit/rank ResNet BC checkpoint through mixed Sichuan
 mahjong self-play, Critic warmup and PPO on Encoding v1.
 
+## RL Baseline v1
+
+The reference panel contains the frozen P128 policy from each of training
+seeds 7, 17, and 29. All three start from the same suit/rank ResNet BC
+checkpoint and use two Critic warmup iterations and 128 PPO iterations at
+64 games per iteration. Use each checkpoint as an individual policy. Panel
+comparisons give the three policies equal weight within each deal block.
+
+Pilot 04 confirmed the panel on 4,096 held-out Test deals. Each policy and
+the original BC played all six greedy 2N2T seat placements against the native
+Heuristic Teacher, for 98,304 games in total. The panel gained **0.1512
+points per seat per game** over BC (paired 95% CI [0.1288, 0.1736]) and scored
+**+0.0838** net against the Teacher (95% CI [0.0652, 0.1024]). All three
+individual gains over BC had positive lower bounds. The confirmation
+applies to these frozen models. Reserve this Test cohort for confirmation
+records and use validation deals for policy and hyperparameter selection.
+
+The [manifest](../docs/reference/rl-baseline-v1/manifest.json) records the
+checkpoint hashes, training settings, evaluator identity and confirmation
+rule. The [Test block data](../docs/reference/rl-baseline-v1/test-blocks.csv)
+store the signed sum of the twelve neural-seat scores per model and seed.
+Divide each sum by twelve to obtain points per seat per game. Pair models
+within each seed and compute the SE from the resulting 4,096 block values.
+The manifest records training-seed dispersion separately.
+
+The local bundle in `artifacts/rl-baseline-v1/` contains the four checkpoint
+files and `SHA256SUMS`. Checkpoint weights and the full Pilot records are
+local artifacts. Verify the bundle and use the usual evaluation entry point
+after [installation](#install).
+
+```sh
+(cd artifacts/rl-baseline-v1 && sha256sum -c SHA256SUMS)
+mahjong-eval compare --checkpoint artifacts/rl-baseline-v1/models/seed-7.pt \
+  --split validation --seeds 2,10 --out runs/rl-baseline-v1-validation
+```
+
 ## Install
 
 Use the repository virtual environment with Python 3.12 or later. Install
