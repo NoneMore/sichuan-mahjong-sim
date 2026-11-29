@@ -126,6 +126,26 @@ each seat. Only the kernel queries the teacher on the originating handle.
 The 2N2T adapter projects kernel results into comparison accounting and terminal
 records. The CLI owns checkpoint identity, run persistence and summary publication.
 
+## RL self-play and PPO
+
+[mahjong-rl](../../rl/README.md) depends on BC for models, collation and checkpoint
+I/O, and on online evaluation for synchronous execution and frozen inference.
+It assigns complete train-split games to the current Actor, historical Actors
+and the native teacher. The learner keeps only accepted, multi-candidate
+decisions, grouped into player-scoped trajectories. The final game settlement
+supplies each seat's return, including changes after an early Hu.
+
+An independent Critic starts from a copy of the Actor's state encoder and
+warms up against Monte Carlo returns. PPO updates the two models with
+separate optimizers, using targets fixed for the complete collection and a
+permanent BC reference to regularize the Actor. Historical opponents are
+sampled from a bounded pool of immutable v3 policy artifacts.
+
+One recovery file commits each completed iteration, including the lightweight
+game records and RNG state. Snapshot publication precedes the commit, so resume
+can replay an interrupted iteration from the previous complete boundary.
+The committed Actor exports through the same v3 policy contract as BC.
+
 ## Contract tests
 
 Rust [encoding](../../crates/neural/tests/encoding_contract.rs),
@@ -134,4 +154,6 @@ Rust [encoding](../../crates/neural/tests/encoding_contract.rs),
 legality, isolation, versioned handoffs, immutable publication and recovery.
 The [Python tests](../../python/tests/) and
 [online tests](../../online/tests/) cover loading, checkpoints, binding,
-neutral execution, replay, and comparison records.
+neutral execution, replay, and comparison records. The [RL tests](../../rl/tests/)
+cover targets, optimizer isolation, iteration recovery and native export
+interoperability.

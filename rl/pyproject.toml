@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mahjong-rl"
+version = "0.1.0"
+description = "Iteration-boundary PPO self-play for Sichuan mahjong"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["mahjong-bc", "mahjong-eval"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+mahjong-rl = "mahjong_rl.cli:main"
+
+[tool.setuptools]
+packages = ["mahjong_rl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

@@ -19,6 +19,7 @@ workflows, and research decisions still relevant to future work.
 | Trace Rust/Python protocol versions, owners, and compatibility | [Data contract boundaries](reference/data-contracts.md) |
 | Check teacher collection or cache format details | [Neural crate guide](../crates/neural/README.md) |
 | Load datasets and train an offline BC policy | [Python BC guide](../python/README.md) |
+| Fine-tune a BC policy with self-play and PPO | [RL guide](../rl/README.md) |
 | Run frozen neural-vs-teacher comparisons | [Online evaluation guide](../online/README.md) |
 | Review unimplemented research choices and how they were tested | [Experimental methods and decisions](research-decisions.md) |
 | Contribute code or consult development conventions | [Developer governance](governance.md) |
