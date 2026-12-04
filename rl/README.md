@@ -171,6 +171,10 @@ The output directory contains:
   `execution` section gives environment reset/step time and per-policy
   selection time, inference rows/batches, and teacher queries. Mean inference
   batch size is `selector_rows / selector_batches` when batches are present.
+  The `rollout` section breaks down learner padding, device transfer, Actor
+  scoring, sampling, Critic evaluation, host readback, historical opponent
+  selection, and Collector acceptance/completion, plus learner valid/padded
+  candidate counts and aggregated historical policy batch statistics.
   The `optimize` section reports target preparation, rollout staging,
   collation, Actor/Critic updates and evaluation (including diagnostic reads).
   `staged_rollout_bytes` counts the resident payload, or zero without staging.

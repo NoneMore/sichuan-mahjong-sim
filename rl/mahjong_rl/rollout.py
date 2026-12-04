@@ -6,6 +6,7 @@ import math
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from typing import TYPE_CHECKING
 
 import mahjong_eval
 import numpy as np
@@ -34,6 +35,9 @@ from .config import MODES, TrainConfig
 from .model import Critic, legal_log_probs
 from .planning import LEARNER, SEATS, TEACHER, PlannedGame
 
+if TYPE_CHECKING:
+    from .profiling import IterationProfile
+
 HU = ACTION_KIND_NAMES.index("hu")
 SCORE_SCALE = 16
 
@@ -61,43 +65,87 @@ class LearnerSelector:
         version: int,
         *,
         trace: bool = False,
+        profiler: IterationProfile | None = None,
     ) -> None:
         self.actor = actor
         self.critic = critic
         self.device = device
         self.generator = generator
         self.version = version
-        self.trace = trace
+        self.trace = trace or (profiler is not None and profiler.trace is not None)
+        self.profiler = profiler
 
     @torch.no_grad()
     def select(self, requests: Sequence[DecisionRequest]) -> list[Choice]:
+        profiler = self.profiler
+        if profiler is None:
+            with (
+                record_function("rl.rollout.learner_select")
+                if self.trace
+                else nullcontext()
+            ):
+                inputs = pad_decision_inputs(
+                    [request.decision for request in requests]
+                ).to(self.device)
+                logs = legal_log_probs(self.actor, inputs)
+                indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
+                selected = logs.gather(1, indices).squeeze(1)
+                values = self.critic(inputs.states)
+                return [
+                    Choice(
+                        index,
+                        Behavior(
+                            decision_key(request), self.version, index, log_prob, value
+                        ),
+                    )
+                    for request, index, log_prob, value in zip(
+                        requests,
+                        indices.squeeze(1).tolist(),
+                        selected.tolist(),
+                        values.tolist(),
+                        strict=True,
+                    )
+                ]
+
+        section = profiler.rollout_section
         with (
             record_function("rl.rollout.learner_select")
             if self.trace
             else nullcontext()
         ):
-            inputs = pad_decision_inputs([request.decision for request in requests]).to(
-                self.device
+            with section("learner_pad"):
+                host_inputs = pad_decision_inputs(
+                    [request.decision for request in requests]
+                )
+            profiler.rollout_valid_candidates += sum(
+                request.decision.candidate_count for request in requests
             )
-            logs = legal_log_probs(self.actor, inputs)
-            indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
-            selected = logs.gather(1, indices).squeeze(1)
-            values = self.critic(inputs.states)
-            return [
-                Choice(
-                    index,
-                    Behavior(
-                        decision_key(request), self.version, index, log_prob, value
-                    ),
-                )
-                for request, index, log_prob, value in zip(
-                    requests,
-                    indices.squeeze(1).tolist(),
-                    selected.tolist(),
-                    values.tolist(),
-                    strict=True,
-                )
-            ]
+            profiler.rollout_padded_candidates += host_inputs.mask.numel()
+            with section("learner_transfer"):
+                inputs = host_inputs.to(self.device)
+            with section("learner_actor"):
+                logs = legal_log_probs(self.actor, inputs)
+            with section("learner_sample"):
+                indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
+                selected = logs.gather(1, indices).squeeze(1)
+            with section("learner_critic"):
+                values = self.critic(inputs.states)
+            with section("learner_readback"):
+                return [
+                    Choice(
+                        index,
+                        Behavior(
+                            decision_key(request), self.version, index, log_prob, value
+                        ),
+                    )
+                    for request, index, log_prob, value in zip(
+                        requests,
+                        indices.squeeze(1).tolist(),
+                        selected.tolist(),
+                        values.tolist(),
+                        strict=True,
+                    )
+                ]
 
 
 @dataclass(frozen=True)
@@ -263,6 +311,16 @@ class Collector:
         )
 
 
+class _ProfiledSelector:
+    def __init__(self, inner: Selector, profiler: IterationProfile) -> None:
+        self._inner = inner
+        self._profiler = profiler
+
+    def select(self, requests: Sequence[DecisionRequest]):
+        with self._profiler.rollout_section("history_select"):
+            return self._inner.select(requests)
+
+
 def collect(
     plan: Sequence[PlannedGame],
     learner: LearnerSelector,
@@ -272,16 +330,35 @@ def collect(
     teacher_cache: mahjong_eval.TeacherCache | None,
     *,
     execution_diagnostics: bool = False,
+    profiler: IterationProfile | None = None,
 ) -> tuple[Rollout, ExecutionDiagnostics | None]:
     collector = Collector(learner.version, phase)
+    if profiler is None:
+        history_policies = history
+        on_decision = collector.accept
+    else:
+        history_policies = {
+            policy_id: _ProfiledSelector(selector, profiler)
+            for policy_id, selector in history.items()
+        }
+
+        def on_decision(event: AcceptedDecision) -> None:
+            with profiler.rollout_section("collector_accept"):
+                collector.accept(event)
+
     result = execute_games(
         [item.spec for item in plan],
-        policies={LEARNER: learner, TEACHER: NativeTeacher(), **history},
+        policies={LEARNER: learner, TEACHER: NativeTeacher(), **history_policies},
         teacher_cache=teacher_cache,
         batch_size=config.batch_size,
         concurrent_games=config.concurrent_games,
         decision_limit=config.decision_limit,
-        on_decision=collector.accept,
-        diagnostics=execution_diagnostics,
+        on_decision=on_decision,
+        diagnostics=execution_diagnostics or profiler is not None,
     )
-    return collector.complete(plan, result.games), result.diagnostics
+    if profiler is None:
+        rollout = collector.complete(plan, result.games)
+    else:
+        with profiler.rollout_section("collector_complete"):
+            rollout = collector.complete(plan, result.games)
+    return rollout, result.diagnostics

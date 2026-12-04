@@ -410,6 +410,27 @@ def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_ru
     assert execution["policies"]["T"]["teacher_queries"] > 0
     eligible = sum(mode["eligible"] for mode in record["mode_counts"].values())
     assert execution["policies"]["N"]["selector_rows"] == eligible > 0
+    rollout_profile = record["rollout"]
+    assert (
+        2 * eligible
+        <= rollout_profile["learner_valid_candidates"]
+        <= rollout_profile["learner_padded_candidates"]
+    )
+    assert rollout_profile["history_policies"] >= 1
+    assert rollout_profile["history_batches"] >= 1
+    assert rollout_profile["history_rows"] >= 1
+    for key in (
+        "learner_pad_seconds",
+        "learner_transfer_seconds",
+        "learner_actor_seconds",
+        "learner_sample_seconds",
+        "learner_critic_seconds",
+        "learner_readback_seconds",
+        "history_select_seconds",
+        "collector_accept_seconds",
+        "collector_complete_seconds",
+    ):
+        assert rollout_profile[key] >= 0.0
     opt = record["optimize"]
     assert opt["rows"] == eligible
     minibatches = config.epochs * ((eligible - 1) // config.minibatch_size + 1)
@@ -430,6 +451,15 @@ def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_ru
         events = json.load(stream)["traceEvents"]
     assert {
         "rl.rollout.learner_select",
+        "rl.rollout.learner_pad",
+        "rl.rollout.learner_transfer",
+        "rl.rollout.learner_actor",
+        "rl.rollout.learner_sample",
+        "rl.rollout.learner_critic",
+        "rl.rollout.learner_readback",
+        "rl.rollout.history_select",
+        "rl.rollout.collector_accept",
+        "rl.rollout.collector_complete",
         "rl.optimize.prepare_targets",
         "rl.optimize.stage_rollout",
         "rl.optimize.collate",

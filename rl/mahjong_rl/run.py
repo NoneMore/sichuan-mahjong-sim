@@ -126,7 +126,7 @@ def _run_iterations(
                         device,
                         streams.sample,
                         ordinal,
-                        trace=measured is not None and measured.trace is not None,
+                        profiler=measured,
                     )
                     rollout, execution = collect(
                         plan,
@@ -136,6 +136,7 @@ def _run_iterations(
                         phase,
                         cache,
                         execution_diagnostics=measured is not None,
+                        profiler=measured,
                     )
                 del history
                 with stage("optimize"):

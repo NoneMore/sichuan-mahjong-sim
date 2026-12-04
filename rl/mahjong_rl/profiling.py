@@ -21,6 +21,7 @@ from torch.profiler import (
 )
 
 from .config import integer
+from .planning import LEARNER, TEACHER
 from .recovery import COMMIT_NAME, SNAPSHOT_DIR
 
 
@@ -107,6 +108,8 @@ class IterationProfile:
         self.seconds = 0.0
         self.valid_candidates = 0
         self.padded_candidates = 0
+        self.rollout_valid_candidates = 0
+        self.rollout_padded_candidates = 0
         self.staged_rollout_bytes = 0
         self.trace = (
             profile(activities=invocation.activities) if invocation.activities else None
@@ -132,6 +135,9 @@ class IterationProfile:
 
     def stage(self, name: str):
         return self._timed_section(name, sync=True)
+
+    def rollout_section(self, name: str):
+        return self._timed_section(f"rollout.{name}")
 
     def optimize_section(self, name: str):
         return self._timed_section(f"optimize.{name}")
@@ -175,10 +181,15 @@ class IterationProfile:
         stages = {
             name: seconds
             for name, seconds in self._section_seconds.items()
-            if not name.startswith("optimize.")
+            if "." not in name
         }
         rollout_seconds = stages["rollout"]
         critic_updates = len(diagnostics["critic_grad_norms"])
+        history_policies = {
+            policy: stats
+            for policy, stats in execution.policies.items()
+            if policy not in (LEARNER, TEACHER)
+        }
         atomic_write_json(
             output / f"{prefix}.json",
             {
@@ -195,6 +206,33 @@ class IterationProfile:
                 "iteration_eligible_learner_decisions_per_second": eligible
                 / self.seconds,
                 "execution": asdict(execution),
+                "rollout": {
+                    "learner_valid_candidates": self.rollout_valid_candidates,
+                    "learner_padded_candidates": self.rollout_padded_candidates,
+                    "history_policies": len(history_policies),
+                    "history_batches": sum(
+                        stats.selector_batches for stats in history_policies.values()
+                    ),
+                    "history_rows": sum(
+                        stats.selector_rows for stats in history_policies.values()
+                    ),
+                    **{
+                        f"{name}_seconds": self._section_seconds.get(
+                            f"rollout.{name}", 0.0
+                        )
+                        for name in (
+                            "learner_pad",
+                            "learner_transfer",
+                            "learner_actor",
+                            "learner_sample",
+                            "learner_critic",
+                            "learner_readback",
+                            "history_select",
+                            "collector_accept",
+                            "collector_complete",
+                        )
+                    },
+                },
                 "optimize": {
                     "rows": eligible,
                     "minibatches": critic_updates,
