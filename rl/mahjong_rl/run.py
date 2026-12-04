@@ -80,6 +80,8 @@ def _run_iterations(
     iteration_limit: int | None,
     profiler: InvocationProfile | None,
 ) -> dict:
+    if profiler is not None:
+        profiler.write_plan(commit, iteration_limit)
     progress = commit["progress"]
     phase = _phase(progress, config)
     if phase is None:
@@ -121,7 +123,7 @@ def _run_iterations(
                     learner = LearnerSelector(
                         models.actor, models.critic, device, streams.sample, ordinal
                     )
-                    rollout = collect(
+                    rollout, execution = collect(
                         plan,
                         learner,
                         history,
@@ -154,14 +156,18 @@ def _run_iterations(
                     "placements": placements,
                 }
                 commit["progress"] = progress
-                if phase == "ppo" and progress["ppo"] % config.publication_interval == 0:
+                if (
+                    phase == "ppo"
+                    and progress["ppo"] % config.publication_interval == 0
+                ):
                     with stage("publish_snapshot"):
                         index = progress["ppo"] // config.publication_interval
-                        snapshot = publish_snapshot(directory, models.actor, commit, index)
+                        snapshot = publish_snapshot(
+                            directory, models.actor, commit, index
+                        )
                         pool = (*pool, snapshot)[-config.history_capacity :]
                         commit["pool"] = [asdict(snapshot) for snapshot in pool]
                 with stage("commit"):
-                    execution = rollout.execution
                     diagnostics = {**rollout.diagnostics, **metrics}
                     commit["iterations"].append(
                         {"diagnostics": diagnostics, "games": rollout.games}
@@ -217,13 +223,12 @@ def train(
             "seed_cursor": config.train_seed_start,
             "placements": dict.fromkeys(MIXED_MODES, 0),
         },
-        "pool": [],
         "iterations": [],
         "budget_extensions": [],
         "rng": streams.state(),
     }
     profiler = (
-        InvocationProfile(profiling, directory, commit, config, iteration_limit)
+        InvocationProfile(profiling, directory, config.device)
         if profiling is not None
         else None
     )
@@ -261,7 +266,7 @@ def resume(
         raise ValueError(f"invalid RL recovery contents: {exc}") from exc
 
     profiler = (
-        InvocationProfile(profiling, directory, commit, extended, iteration_limit)
+        InvocationProfile(profiling, directory, extended.device)
         if profiling is not None
         else None
     )

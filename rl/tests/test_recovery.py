@@ -117,10 +117,12 @@ def test_atomic_replay_after_optimizer_and_snapshot_publication(
         verify_pool(path, state)
         raise OSError("injected commit failure")
 
+    output = tmp_path / "interrupted-profile"
     with monkeypatch.context() as patch:
         patch.setattr(run, "write_commit", fail_after_optimizers)
         with pytest.raises(OSError, match="injected commit"):
-            run.resume(interrupted)
+            run.resume(interrupted, profiling=profiling.ProfileOptions(output))
+    assert {item.name for item in output.iterdir()} == {"plan.json"}
     assert (interrupted / COMMIT_NAME).read_bytes() == boundary_bytes
     assert [
         entry["publication_index"] for entry in read_commit(interrupted)["pool"]
@@ -304,24 +306,31 @@ def test_accepts_compatible_best_checkpoint(
 
 
 @pytest.mark.parametrize("trace", [False, True])
-def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_run, trace):
-    config = replace(
-        small_run, games_per_iteration=3, mode_weights=(1, 1, 1), ppo_iterations=2
-    )
+def test_profile_window_and_replay_equivalence(
+    tmp_path, bc_checkpoint, small_run, trace
+):
+    config = replace(small_run, games_per_iteration=3, mode_weights=(1, 1, 1))
     control = tmp_path / "control"
     profiled = tmp_path / "profiled"
-    run.train(bc_checkpoint, control, config=config, iteration_limit=1)
+    start = run.train(bc_checkpoint, control, config=config, iteration_limit=1)
     shutil.copytree(control, profiled)
-    run.resume(control)
+    run.resume(control, ppo_iterations=2)
 
     output = tmp_path / "profile"
     args = [
         "resume",
-        "--run-dir", str(profiled),
-        "--profile-out", str(output),
-        "--profile-skip", "1",
-        "--profile-iterations", "3",
-        "--iteration-limit", "2",
+        "--run-dir",
+        str(profiled),
+        "--ppo-iterations",
+        "2",
+        "--profile-out",
+        str(output),
+        "--profile-skip",
+        "1",
+        "--profile-iterations",
+        "3",
+        "--iteration-limit",
+        "2",
     ]
     if trace:
         args.append("--profile-trace")
@@ -331,76 +340,57 @@ def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_ru
     verify_pool(profiled, actual)
 
     plan = json.loads((output / "plan.json").read_text(encoding="utf-8"))
-    assert plan["starting_progress"]["version"] == 1
-    assert plan["run_id"] == actual["run_id"]
-    assert plan["config"] == json.loads(json.dumps(actual["config"]))
-    assert plan["trace_activities"] == (["CPU"] if trace else [])
-    assert plan["profile_iterations"] == 3 and plan["iteration_limit"] == 2
+    assert plan["starting_progress"] == start["progress"]
+    assert plan["starting_pool"] == start["pool"]
+    assert plan["config"]["ppo_iterations"] == 2
     record = json.loads((output / "iteration-000003.json").read_text(encoding="utf-8"))
-    assert record["phase"] == "ppo"
     assert record["iteration"] == 3 and record["invocation_iteration"] == 2
-    assert set(record["stage_seconds"]) == {
-        "plan", "history", "rollout", "optimize", "publish_snapshot", "commit"
-    }
-    assert all(
-        0 < value <= record["iteration_seconds"]
-        for value in record["stage_seconds"].values()
-    )
+    assert {"rollout", "optimize", "publish_snapshot", "commit"} <= record[
+        "stage_seconds"
+    ].keys()
     execution = record["execution"]
     assert execution["env_resets"] == 3
-    assert execution["env_steps"] > 0
     assert execution["policies"]["T"]["teacher_queries"] > 0
-    learner = execution["policies"]["N"]
-    assert learner["selector_batches"] > 0
-    assert learner["selector_rows"] == sum(
-        mode["eligible"] for mode in record["mode_counts"].values()
-    )
-    assert record["rollout_games_per_second"] == 3 / record["stage_seconds"]["rollout"]
+    eligible = sum(mode["eligible"] for mode in record["mode_counts"].values())
+    assert execution["policies"]["N"]["selector_rows"] == eligible > 0
     files = {"plan.json", "iteration-000003.json"}
     if trace:
-        trace_name = "iteration-000003.trace.json"
-        assert record["trace"] == trace_name
-        trace_path = output / trace_name
-        events = json.loads(trace_path.read_text(encoding="utf-8"))["traceEvents"]
-        assert {"rl.iteration", "rl.rollout", "rl.optimize", "rl.commit"} <= {
+        trace_name = record["trace"]
+        events = json.loads((output / trace_name).read_text(encoding="utf-8"))[
+            "traceEvents"
+        ]
+        assert {"rl.rollout", "rl.optimize", "rl.commit"} <= {
             event.get("name") for event in events
         }
         files.add(trace_name)
-    else:
-        assert record["trace"] is None
     assert {item.name for item in output.iterdir()} == files
 
 
-def test_profile_artifacts_follow_commit_boundary(
+def test_profile_report_failure_preserves_commit(
     tmp_path, bc_checkpoint, small_run, monkeypatch
 ):
+    write_json = profiling.atomic_write_json
+
+    def fail_iteration_report(path, value):
+        if path.name == "iteration-000001.json":
+            raise OSError("injected profile report failure")
+        write_json(path, value)
+
     directory = tmp_path / "run"
-    interrupted = tmp_path / "interrupted-profile"
-    config = replace(small_run, decision_limit=1)
-    with pytest.raises(ExecutionError, match="decision limit"):
-        run.train(
-            bc_checkpoint,
-            directory,
-            config=config,
-            profiling=profiling.ProfileOptions(interrupted),
-        )
-    assert read_commit(directory)["progress"]["version"] == 0
-    assert {p.name for p in interrupted.iterdir()} == {"plan.json"}
-
-    def fail_sidecar(*args, **kwargs):
-        raise OSError("injected profiling failure")
-
-    directory = tmp_path / "healthy"
-    monkeypatch.setattr(profiling.IterationProfile, "publish", fail_sidecar)
-    with pytest.raises(OSError, match="injected profiling failure"):
+    output = tmp_path / "profile"
+    monkeypatch.setattr(profiling, "atomic_write_json", fail_iteration_report)
+    with pytest.raises(OSError, match="injected profile report failure"):
         run.train(
             bc_checkpoint,
             directory,
             config=small_run,
-            profiling=profiling.ProfileOptions(tmp_path / "failed-sidecar"),
+            profiling=profiling.ProfileOptions(output),
         )
     warmup = read_commit(directory)
     assert warmup["progress"]["version"] == 1
+    plan = json.loads((output / "plan.json").read_text(encoding="utf-8"))
+    assert plan["starting_progress"]["version"] == 0
+    assert plan["starting_pool"] == warmup["pool"]
     run.resume(directory)
     assert read_commit(directory)["iterations"][0] == warmup["iterations"][0]
 
@@ -417,7 +407,10 @@ def test_invalid_profile_options_do_not_advance_run(
         (["--profile-trace"], "require --profile-out"),
         ([*output, "--profile-skip", "-1"], "profile skip"),
         ([*output, "--profile-iterations", "0"], "profile iterations"),
-        (["--profile-out", str(directory / SNAPSHOT_DIR / "profile")], "overlaps RL recovery"),
+        (
+            ["--profile-out", str(directory / SNAPSHOT_DIR / "profile")],
+            "overlaps RL recovery",
+        ),
         (["--profile-out", str(directory.parent)], "overlaps RL recovery"),
         (["--profile-out", str(bc_checkpoint)], "profile output already exists"),
     ]

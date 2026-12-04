@@ -2,25 +2,23 @@
 
 from __future__ import annotations
 
-import json
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter
 
 import torch
-from mahjong_bc.checkpoint import atomic_write_bytes
+from mahjong_bc.checkpoint import atomic_write_json
 from mahjong_eval.execution import ExecutionDiagnostics
-from torch.profiler import ProfilerActivity, profile, record_function, supported_activities
+from torch.profiler import (
+    ProfilerActivity,
+    profile,
+    record_function,
+    supported_activities,
+)
 
-from .config import TrainConfig, integer
+from .config import integer
 from .recovery import COMMIT_NAME, SNAPSHOT_DIR
-
-
-def _write_json(path: Path, value: dict) -> None:
-    atomic_write_bytes(
-        path, (json.dumps(value, indent=2, allow_nan=False) + "\n").encode("utf-8")
-    )
 
 
 @dataclass(frozen=True)
@@ -42,9 +40,7 @@ class InvocationProfile:
         self,
         options: ProfileOptions,
         run_dir: Path,
-        commit: dict,
-        config: TrainConfig,
-        iteration_limit: int | None,
+        device: str,
     ) -> None:
         self.options = options
         self.output = Path(options.output).resolve()
@@ -53,19 +49,23 @@ class InvocationProfile:
             for name in (COMMIT_NAME, SNAPSHOT_DIR)
         ):
             raise ValueError("profile output overlaps RL recovery paths")
-        self.device = torch.device(config.device)
+        self.device = torch.device(device)
         self.activities = []
         if options.trace:
             self.activities = [ProfilerActivity.CPU]
             if self.device.type == "cuda":
                 self.activities.append(ProfilerActivity.CUDA)
             if not set(self.activities).issubset(supported_activities()):
-                raise ValueError(f"Torch profiler activities unavailable for {self.device}")
+                raise ValueError(
+                    f"Torch profiler activities unavailable for {self.device}"
+                )
         try:
             self.output.mkdir(parents=True, exist_ok=False)
         except FileExistsError as exc:
             raise ValueError(f"profile output already exists: {self.output}") from exc
-        _write_json(
+
+    def write_plan(self, commit: dict, iteration_limit: int | None) -> None:
+        atomic_write_json(
             self.output / "plan.json",
             {
                 "schema_version": 1,
@@ -73,26 +73,26 @@ class InvocationProfile:
                 "starting_progress": commit["progress"],
                 "starting_pool": commit["pool"],
                 "initial_checkpoint_sha256": commit["initial_checkpoint"]["sha256"],
-                "config": config.to_dict(),
+                "config": commit["config"],
                 "compatibility": commit["compatibility"],
                 "iteration_limit": iteration_limit,
-                "profile_skip": options.skip,
-                "profile_iterations": options.iterations,
+                "profile_skip": self.options.skip,
+                "profile_iterations": self.options.iterations,
                 "trace_activities": [activity.name for activity in self.activities],
             },
         )
 
     def select(self, invocation_iteration: int) -> IterationProfile | None:
-        if (
-            self.options.skip < invocation_iteration
-            <= self.options.skip + self.options.iterations
-        ):
+        skip = self.options.skip
+        if skip < invocation_iteration <= skip + self.options.iterations:
             return IterationProfile(self, invocation_iteration)
         return None
 
 
 class IterationProfile:
-    def __init__(self, invocation: InvocationProfile, invocation_iteration: int) -> None:
+    def __init__(
+        self, invocation: InvocationProfile, invocation_iteration: int
+    ) -> None:
         self.invocation = invocation
         self.invocation_iteration = invocation_iteration
         self.stage_seconds: dict[str, float] = {}
@@ -102,7 +102,9 @@ class IterationProfile:
         )
 
     def _annotation(self, name: str):
-        return record_function(f"rl.{name}") if self.trace is not None else nullcontext()
+        return (
+            record_function(f"rl.{name}") if self.trace is not None else nullcontext()
+        )
 
     def _sync(self) -> None:
         if self.invocation.device.type == "cuda":
@@ -143,7 +145,7 @@ class IterationProfile:
         games = sum(mode["games"] for mode in modes.values())
         eligible = sum(mode["eligible"] for mode in modes.values())
         rollout_seconds = self.stage_seconds["rollout"]
-        _write_json(
+        atomic_write_json(
             output / f"{prefix}.json",
             {
                 "iteration": ordinal,
@@ -153,9 +155,11 @@ class IterationProfile:
                 "stage_seconds": self.stage_seconds,
                 "mode_counts": modes,
                 "rollout_games_per_second": games / rollout_seconds,
-                "rollout_eligible_learner_decisions_per_second": eligible / rollout_seconds,
+                "rollout_eligible_learner_decisions_per_second": eligible
+                / rollout_seconds,
                 "iteration_games_per_second": games / self.seconds,
-                "iteration_eligible_learner_decisions_per_second": eligible / self.seconds,
+                "iteration_eligible_learner_decisions_per_second": eligible
+                / self.seconds,
                 "execution": asdict(execution),
                 "trace": trace_name,
             },

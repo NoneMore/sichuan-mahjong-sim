@@ -157,8 +157,9 @@ there may be fewer or no measured iterations.
 
 The output directory contains:
 
-- `plan.json`: starting progress and opponent pool, resolved configuration,
-  source and runtime identity, and requested profiling window.
+- `plan.json`: committed progress, opponent pool (including P0 on a new run)
+  and configuration at invocation start, plus compatibility identity and the
+  requested window.
 - `iteration-NNNNNN.json`: wall time and throughput for the committed
   iteration, with a breakdown of planning, history loading, rollout, model
   update, snapshot publication (when applicable), and recovery commit. The
@@ -167,14 +168,15 @@ The output directory contains:
   by `selector_batches` (when nonzero) to get the actual mean inference batch.
 - `iteration-NNNNNN.trace.json`: optional PyTorch timeline, enabled with
   `--profile-trace`. Open it in Perfetto and look for `rl.*` ranges. Traces
-  include CPU activities, plus CUDA activities on CUDA runs.
+  request CPU activities, plus CUDA activities on CUDA runs; kernel events
+  depend on the PyTorch/CUPTI build. On Windows, use an ASCII-only absolute
+  output path if PyTorch cannot export to a path with non-ASCII characters.
 
 The measured window excludes initialization, resume validation, and profile
 export. CUDA timing synchronizes at stage boundaries; rollout sub-timers
 measure host-side calls, not GPU kernel time. Use timing without traces to
 locate slow stages and unprofiled wall time for throughput comparisons.
 
-Profiles are separate from `rl_last.pt` and `status`. If report or trace export
-fails after an iteration commit, the command reports the error but the
-iteration remains committed. Resume still requires matching source contents;
-profiling does not bypass that check for older runs.
+Profiles are not recovery inputs. A profiling write failure stops the
+invocation but leaves any completed commits intact. Use `status` to see
+where to resume, and choose a new output directory to profile again.

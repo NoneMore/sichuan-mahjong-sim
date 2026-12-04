@@ -65,7 +65,9 @@ def main(argv: list[str] | None = None) -> int:
             "--profile-out", type=Path, help="new directory for iteration profiles"
         )
         command.add_argument(
-            "--profile-skip", type=int, help="invocation iterations to skip (default: 0)"
+            "--profile-skip",
+            type=int,
+            help="invocation iterations to skip (default: 0)",
         )
         command.add_argument(
             "--profile-iterations",

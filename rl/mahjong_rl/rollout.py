@@ -108,7 +108,6 @@ class Rollout:
     trajectories: tuple[Trajectory, ...]
     diagnostics: dict
     games: list[dict]
-    execution: ExecutionDiagnostics | None = None
 
 
 class Collector:
@@ -179,10 +178,7 @@ class Collector:
             self.hu_declines += kind != HU
 
     def complete(
-        self,
-        plan: Sequence[PlannedGame],
-        games: Sequence[GameResult],
-        execution: ExecutionDiagnostics | None = None,
+        self, plan: Sequence[PlannedGame], games: Sequence[GameResult]
     ) -> Rollout:
         # The execution kernel returns validated terminals in plan order.
         modes = {mode: {"games": 0, "eligible": 0, "forced": 0} for mode in MODES}
@@ -252,7 +248,6 @@ class Collector:
                 "wall_exhausted_rate": wall_exhausted / len(records),
             },
             records,
-            execution,
         )
 
 
@@ -265,7 +260,7 @@ def collect(
     teacher_cache: mahjong_eval.TeacherCache | None,
     *,
     execution_diagnostics: bool = False,
-) -> Rollout:
+) -> tuple[Rollout, ExecutionDiagnostics | None]:
     collector = Collector(learner.version, phase)
     result = execute_games(
         [item.spec for item in plan],
@@ -277,4 +272,4 @@ def collect(
         on_decision=collector.accept,
         diagnostics=execution_diagnostics,
     )
-    return collector.complete(plan, result.games, result.diagnostics)
+    return collector.complete(plan, result.games), result.diagnostics
