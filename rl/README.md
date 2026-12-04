@@ -138,3 +138,43 @@ and PPO-only metrics during warmup appear as JSON `null`.
 For local verification after installing the native package and pytest, run
 `python -m pytest rl/tests`. The CPU smoke test includes native collection,
 exhausted-budget extension and all six online compare placements.
+
+## Profile training iterations
+
+Profiling is off by default. Add `--profile-out` to `train` or `resume` to
+write measurements to a new directory while advancing the run normally:
+
+```sh
+mahjong-rl resume --run-dir runs/rl --iteration-limit 4 \
+  --profile-out runs/rl-profile --profile-skip 1 --profile-iterations 3
+```
+
+`--profile-skip` (default `0`) and `--profile-iterations` (default `1`) count
+from the start of this invocation, across warmup and PPO. These options select
+what to measure; they do not stop training. Use `--iteration-limit` to bound
+the invocation. If the training budget ends before the selected window,
+there may be fewer or no measured iterations.
+
+The output directory contains:
+
+- `plan.json`: starting progress and opponent pool, resolved configuration,
+  source and runtime identity, and requested profiling window.
+- `iteration-NNNNNN.json`: wall time and throughput for the committed
+  iteration, with a breakdown of planning, history loading, rollout, model
+  update, snapshot publication (when applicable), and recovery commit. The
+  rollout details include environment reset/step time and per-policy selection
+  time, inference rows/batches, and teacher queries. Divide `selector_rows`
+  by `selector_batches` (when nonzero) to get the actual mean inference batch.
+- `iteration-NNNNNN.trace.json`: optional PyTorch timeline, enabled with
+  `--profile-trace`. Open it in Perfetto and look for `rl.*` ranges. Traces
+  include CPU activities, plus CUDA activities on CUDA runs.
+
+The measured window excludes initialization, resume validation, and profile
+export. CUDA timing synchronizes at stage boundaries; rollout sub-timers
+measure host-side calls, not GPU kernel time. Use timing without traces to
+locate slow stages and unprofiled wall time for throughput comparisons.
+
+Profiles are separate from `rl_last.pt` and `status`. If report or trace export
+fails after an iteration commit, the command reports the error but the
+iteration remains committed. Resume still requires matching source contents;
+profiling does not bypass that check for older runs.

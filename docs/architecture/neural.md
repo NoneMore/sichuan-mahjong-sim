@@ -145,6 +145,9 @@ One recovery file commits each completed iteration, including the lightweight
 game records and RNG state. Snapshot publication precedes the commit, so resume
 can replay an interrupted iteration from the previous complete boundary.
 The committed Actor exports through the same v3 policy contract as BC.
+[Iteration profiling](../../rl/README.md#profile-training-iterations) reuses
+online execution diagnostics and writes separate reports after the recovery
+commit, so timing and trace artifacts are not recovery inputs.
 
 ## Contract tests
 
