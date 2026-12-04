@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from mahjong_bc.data import DecisionInputs, pad_decision_inputs
@@ -15,6 +17,9 @@ from torch.nn import functional as F
 from .config import TrainConfig
 from .model import Critic, legal_log_probs, require_finite
 from .rollout import Rollout, Step
+
+if TYPE_CHECKING:
+    from .profiling import IterationProfile
 
 
 def trajectory_targets(
@@ -223,53 +228,67 @@ def optimize(
     phase: str,
     config: TrainConfig,
     shuffle: torch.Generator,
+    *,
+    profiler: IterationProfile | None = None,
 ) -> dict:
-    targets = prepare_targets(rollout, version, config)
+    section = profiler.optimize_section if profiler is not None else nullcontext
+    with section("prepare_targets"):
+        targets = prepare_targets(rollout, version, config)
+    if profiler is not None:
+        profiler.valid_candidates = (
+            sum(step.candidate_features.shape[0] for step in targets.rows)
+            * config.epochs
+        )
     ppo = phase == "ppo"
     critic_targets = targets.returns if ppo else targets.mc
     actor_norms, critic_norms = [], []
     actor_total = critic_total = 0.0
-    occurrences = 0
+    occurrences = len(targets.rows) * config.epochs
     for _ in range(config.epochs):
         order = torch.randperm(len(targets.rows), generator=shuffle)
         for positions in order.split(config.minibatch_size):
-            inputs = collate(targets, positions, config.device)
+            with section("collate"):
+                inputs = collate(targets, positions, config.device)
+            if profiler is not None:
+                profiler.padded_candidates += inputs.mask.numel()
             size = len(positions)
             if ppo:
-                ratio, _, kl, entropy = policy_terms(
-                    actor,
-                    reference,
-                    inputs,
-                    targets.indices[positions].to(config.device),
-                    targets.old_logs[positions].to(config.device),
+                with section("actor_update"):
+                    ratio, _, kl, entropy = policy_terms(
+                        actor,
+                        reference,
+                        inputs,
+                        targets.indices[positions].to(config.device),
+                        targets.old_logs[positions].to(config.device),
+                    )
+                    loss = actor_loss(
+                        ratio,
+                        targets.advantages[positions].to(config.device),
+                        kl,
+                        entropy,
+                        config,
+                    )
+                    actor_norms.append(
+                        update(actor, actor_optimizer, loss, config.actor_max_grad_norm)
+                    )
+                    actor_total += loss.item() * size
+            with section("critic_update"):
+                loss = F.huber_loss(
+                    critic(inputs.states),
+                    critic_targets[positions].to(config.device),
+                    delta=config.huber_delta,
                 )
-                loss = actor_loss(
-                    ratio,
-                    targets.advantages[positions].to(config.device),
-                    kl,
-                    entropy,
-                    config,
+                critic_norms.append(
+                    update(critic, critic_optimizer, loss, config.critic_max_grad_norm)
                 )
-                actor_norms.append(
-                    update(actor, actor_optimizer, loss, config.actor_max_grad_norm)
-                )
-                actor_total += loss.item() * size
-            loss = F.huber_loss(
-                critic(inputs.states),
-                critic_targets[positions].to(config.device),
-                delta=config.huber_delta,
-            )
-            critic_norms.append(
-                update(critic, critic_optimizer, loss, config.critic_max_grad_norm)
-            )
-            critic_total += loss.item() * size
-            occurrences += size
-    diagnostics = {
-        **evaluate_rollout(actor, critic, reference, targets, config, ppo),
-        "actor_loss": actor_total / occurrences if ppo else None,
-        "critic_loss": critic_total / occurrences,
-        "actor_grad_norms": actor_norms,
-        "critic_grad_norms": critic_norms,
-    }
+                critic_total += loss.item() * size
+    with section("evaluate_rollout"):
+        diagnostics = evaluate_rollout(actor, critic, reference, targets, config, ppo)
+    diagnostics.update(
+        actor_loss=actor_total / occurrences if ppo else None,
+        critic_loss=critic_total / occurrences,
+        actor_grad_norms=actor_norms,
+        critic_grad_norms=critic_norms,
+    )
     finite_state(diagnostics, "training diagnostics")
     return diagnostics

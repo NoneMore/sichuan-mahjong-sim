@@ -163,19 +163,23 @@ The output directory contains:
 - `iteration-NNNNNN.json`: wall time and throughput for the committed
   iteration, with a breakdown of planning, history loading, rollout, model
   update, snapshot publication (when applicable), and recovery commit. The
-  rollout details include environment reset/step time and per-policy selection
-  time, inference rows/batches, and teacher queries. Divide `selector_rows`
-  by `selector_batches` (when nonzero) to get the actual mean inference batch.
-- `iteration-NNNNNN.trace.json`: optional PyTorch timeline, enabled with
-  `--profile-trace`. Open it in Perfetto and look for `rl.*` ranges. Traces
-  request CPU activities, plus CUDA activities on CUDA runs; kernel events
-  depend on the PyTorch/CUPTI build. On Windows, use an ASCII-only absolute
-  output path if PyTorch cannot export to a path with non-ASCII characters.
+  `execution` section gives environment reset/step time and per-policy
+  selection time, inference rows/batches, and teacher queries. Mean inference
+  batch size is `selector_rows / selector_batches` when batches are present.
+  The `optimize` section reports timings for target preparation, collation,
+  Actor/Critic updates and rollout evaluation. Its candidate counts cover
+  training minibatches across all epochs: `padded_candidates` counts all slots,
+  including `valid_candidates`.
+- `iteration-NNNNNN.trace.json.gz`: optional gzip-compressed PyTorch timeline,
+  enabled with `--profile-trace`. Open it in Perfetto and look for `rl.*`
+  ranges. CUDA kernel events depend on the PyTorch/CUPTI build. On Windows,
+  trace export requires an ASCII-only resolved output path.
 
 The measured window excludes initialization, resume validation, and profile
-export. CUDA timing synchronizes at stage boundaries; rollout sub-timers
-measure host-side calls, not GPU kernel time. Use timing without traces to
-locate slow stages and unprofiled wall time for throughput comparisons.
+export. CUDA synchronizes at stage boundaries; rollout and optimize sub-stage
+timers measure host elapsed time, including waits for results, not kernel time.
+Use timing without traces to locate slow stages and unprofiled wall time for
+throughput comparisons.
 
 Profiles are not recovery inputs. A profiling write failure stops the
 invocation but leaves any completed commits intact. Use `status` to see

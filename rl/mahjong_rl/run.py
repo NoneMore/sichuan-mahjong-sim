@@ -121,7 +121,12 @@ def _run_iterations(
                     )
                 with stage("rollout"):
                     learner = LearnerSelector(
-                        models.actor, models.critic, device, streams.sample, ordinal
+                        models.actor,
+                        models.critic,
+                        device,
+                        streams.sample,
+                        ordinal,
+                        trace=measured is not None and measured.trace is not None,
                     )
                     rollout, execution = collect(
                         plan,
@@ -145,6 +150,7 @@ def _run_iterations(
                         phase,
                         config,
                         streams.shuffle,
+                        profiler=measured,
                     )
 
                 progress = {

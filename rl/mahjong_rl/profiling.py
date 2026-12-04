@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gzip
+import shutil
+import sys
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -52,6 +55,11 @@ class InvocationProfile:
         self.device = torch.device(device)
         self.activities = []
         if options.trace:
+            if sys.platform == "win32" and not str(self.output).isascii():
+                raise ValueError(
+                    "Windows trace export requires an ASCII-only profile output path: "
+                    f"{self.output}"
+                )
             self.activities = [ProfilerActivity.CPU]
             if self.device.type == "cuda":
                 self.activities.append(ProfilerActivity.CUDA)
@@ -95,8 +103,10 @@ class IterationProfile:
     ) -> None:
         self.invocation = invocation
         self.invocation_iteration = invocation_iteration
-        self.stage_seconds: dict[str, float] = {}
+        self._section_seconds: dict[str, float] = {}
         self.seconds = 0.0
+        self.valid_candidates = 0
+        self.padded_candidates = 0
         self.trace = (
             profile(activities=invocation.activities) if invocation.activities else None
         )
@@ -119,14 +129,22 @@ class IterationProfile:
                 yield
             self.seconds = perf_counter() - start
 
-    @contextmanager
     def stage(self, name: str):
+        return self._timed_section(name, sync=True)
+
+    def optimize_section(self, name: str):
+        return self._timed_section(f"optimize.{name}")
+
+    @contextmanager
+    def _timed_section(self, name: str, *, sync: bool = False):
         start = perf_counter()
         with self._annotation(name):
             yield
-            # Timed boundaries charge CUDA work to the stage that launched it.
-            self._sync()
-        self.stage_seconds[name] = perf_counter() - start
+            # Only top-level stages wait for outstanding CUDA work.
+            if sync:
+                self._sync()
+        elapsed = perf_counter() - start
+        self._section_seconds[name] = self._section_seconds.get(name, 0.0) + elapsed
 
     def publish(self, diagnostics: dict, execution: ExecutionDiagnostics) -> None:
         ordinal = diagnostics["iteration"]
@@ -134,17 +152,32 @@ class IterationProfile:
         output = self.invocation.output
         trace_name = None
         if self.trace is not None:
-            trace_name = f"{prefix}.trace.json"
-            temporary = output / f".{trace_name}.tmp"
+            trace_name = f"{prefix}.trace.json.gz"
+            raw_temporary = output / f".{prefix}.trace.json.tmp"
+            gz_temporary = output / f".{trace_name}.tmp"
             try:
-                self.trace.export_chrome_trace(str(temporary))
-                temporary.replace(output / trace_name)
+                # PyTorch's .gz export sends the raw trace to the system temp
+                # directory, which may not satisfy Kineto's Windows path limit.
+                self.trace.export_chrome_trace(str(raw_temporary))
+                with (
+                    raw_temporary.open("rb") as source,
+                    gzip.open(gz_temporary, "wb", compresslevel=3) as target,
+                ):
+                    shutil.copyfileobj(source, target)
+                gz_temporary.replace(output / trace_name)
             finally:
-                temporary.unlink(missing_ok=True)
+                raw_temporary.unlink(missing_ok=True)
+                gz_temporary.unlink(missing_ok=True)
         modes = diagnostics["mode_counts"]
         games = sum(mode["games"] for mode in modes.values())
         eligible = sum(mode["eligible"] for mode in modes.values())
-        rollout_seconds = self.stage_seconds["rollout"]
+        stages = {
+            name: seconds
+            for name, seconds in self._section_seconds.items()
+            if not name.startswith("optimize.")
+        }
+        rollout_seconds = stages["rollout"]
+        critic_updates = len(diagnostics["critic_grad_norms"])
         atomic_write_json(
             output / f"{prefix}.json",
             {
@@ -152,7 +185,7 @@ class IterationProfile:
                 "invocation_iteration": self.invocation_iteration,
                 "phase": diagnostics["phase"],
                 "iteration_seconds": self.seconds,
-                "stage_seconds": self.stage_seconds,
+                "stage_seconds": stages,
                 "mode_counts": modes,
                 "rollout_games_per_second": games / rollout_seconds,
                 "rollout_eligible_learner_decisions_per_second": eligible
@@ -161,6 +194,26 @@ class IterationProfile:
                 "iteration_eligible_learner_decisions_per_second": eligible
                 / self.seconds,
                 "execution": asdict(execution),
+                "optimize": {
+                    "rows": eligible,
+                    "minibatches": critic_updates,
+                    "actor_updates": len(diagnostics["actor_grad_norms"]),
+                    "critic_updates": critic_updates,
+                    "valid_candidates": self.valid_candidates,
+                    "padded_candidates": self.padded_candidates,
+                    **{
+                        f"{name}_seconds": self._section_seconds.get(
+                            f"optimize.{name}", 0.0
+                        )
+                        for name in (
+                            "prepare_targets",
+                            "collate",
+                            "actor_update",
+                            "critic_update",
+                            "evaluate_rollout",
+                        )
+                    },
+                },
                 "trace": trace_name,
             },
         )
