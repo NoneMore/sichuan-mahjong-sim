@@ -402,14 +402,35 @@ def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_ru
     assert plan["config"]["ppo_iterations"] == 2
     record = json.loads((output / "iteration-000003.json").read_text(encoding="utf-8"))
     assert record["iteration"] == 3 and record["invocation_iteration"] == 2
-    assert {"rollout", "optimize", "publish_snapshot", "commit"} <= record[
-        "stage_seconds"
-    ].keys()
+    stages = record["stage_seconds"]
+    assert {"rollout", "optimize", "publish_snapshot", "commit"} <= stages.keys()
+    assert all("." not in stage for stage in stages)
     execution = record["execution"]
     assert execution["env_resets"] == 3
     assert execution["policies"]["T"]["teacher_queries"] > 0
     eligible = sum(mode["eligible"] for mode in record["mode_counts"].values())
     assert execution["policies"]["N"]["selector_rows"] == eligible > 0
+    rollout_profile = record["rollout"]
+    assert (
+        2 * eligible
+        <= rollout_profile["learner_valid_candidates"]
+        <= rollout_profile["learner_padded_candidates"]
+    )
+    history = [
+        stats for policy, stats in execution["policies"].items() if policy not in {"N", "T"}
+    ]
+    assert rollout_profile["history_policies"] == len(history) > 0
+    assert rollout_profile["history_batches"] == sum(
+        stats["selector_batches"] for stats in history
+    ) > 0
+    assert rollout_profile["history_rows"] == sum(
+        stats["selector_rows"] for stats in history
+    )
+    assert rollout_profile["history_select_seconds"] == pytest.approx(
+        sum(stats["selection_seconds"] for stats in history)
+    )
+    assert rollout_profile["learner_actor_seconds"] > 0
+    assert rollout_profile["collector_accept_seconds"] > 0
     opt = record["optimize"]
     assert opt["rows"] == eligible
     minibatches = config.epochs * ((eligible - 1) // config.minibatch_size + 1)
@@ -430,6 +451,9 @@ def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_ru
         events = json.load(stream)["traceEvents"]
     assert {
         "rl.rollout.learner_select",
+        "rl.rollout.learner_actor",
+        "rl.rollout.history_select",
+        "rl.rollout.collector_accept",
         "rl.optimize.prepare_targets",
         "rl.optimize.stage_rollout",
         "rl.optimize.collate",
