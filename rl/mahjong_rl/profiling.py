@@ -107,6 +107,7 @@ class IterationProfile:
         self.seconds = 0.0
         self.valid_candidates = 0
         self.padded_candidates = 0
+        self.staged_rollout_bytes = 0
         self.trace = (
             profile(activities=invocation.activities) if invocation.activities else None
         )
@@ -201,12 +202,14 @@ class IterationProfile:
                     "critic_updates": critic_updates,
                     "valid_candidates": self.valid_candidates,
                     "padded_candidates": self.padded_candidates,
+                    "staged_rollout_bytes": self.staged_rollout_bytes,
                     **{
                         f"{name}_seconds": self._section_seconds.get(
                             f"optimize.{name}", 0.0
                         )
                         for name in (
                             "prepare_targets",
+                            "stage_rollout",
                             "collate",
                             "actor_update",
                             "critic_update",

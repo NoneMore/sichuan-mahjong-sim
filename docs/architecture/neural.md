@@ -138,7 +138,10 @@ supplies each seat's return, including changes after an early Hu.
 An independent Critic starts from a copy of the Actor's state encoder and
 warms up against Monte Carlo returns. PPO updates the two models with
 separate optimizers, using targets fixed for the complete collection and a
-permanent BC reference to regularize the Actor. Historical opponents are
+permanent BC reference to regularize the Actor.
+[CUDA rollout staging](../../rl/README.md#recovery-and-diagnostics) preserves
+shuffle order and local minibatch shapes. Optimize checks gradients before
+each step and model and AdamW state after it. Historical opponents are
 sampled from a bounded pool of immutable v3 policy artifacts.
 
 One recovery file commits each completed iteration, including the lightweight

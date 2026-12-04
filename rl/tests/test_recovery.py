@@ -1,6 +1,7 @@
 import gzip
 import hashlib
 import json
+import os
 import shutil
 import sys
 from copy import deepcopy
@@ -12,7 +13,7 @@ import pytest
 import torch
 from mahjong_bc.policy import build_policy
 from mahjong_eval.execution import ExecutionError
-from mahjong_rl import cli, profiling, rollout, run
+from mahjong_rl import _optimize_batches, cli, profiling, rollout, run
 from mahjong_rl.config import U64_MAX, TrainConfig
 from mahjong_rl.planning import Snapshot
 from mahjong_rl.recovery import COMMIT_NAME, SNAPSHOT_DIR, read_commit, write_commit
@@ -141,6 +142,56 @@ def test_atomic_replay_after_optimizer_and_snapshot_publication(
     assert (
         interrupted / SNAPSHOT_DIR / Snapshot(**boundary["pool"][0]).filename
     ).is_file()
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available()
+                or os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+                not in (":4096:8", ":16:8"),
+                reason="requires CUDA with a deterministic cuBLAS workspace",
+            ),
+        ),
+    ],
+)
+def test_nonfinite_adam_state_preserves_ppo_boundary(
+    device, tmp_path, bc_checkpoint, small_run, monkeypatch
+):
+    interrupted, control = tmp_path / "interrupted", tmp_path / "control"
+    run.train(
+        bc_checkpoint,
+        interrupted,
+        config=replace(small_run, device=device),
+        iteration_limit=1,
+    )
+    shutil.copytree(interrupted, control)
+    committed = (interrupted / COMMIT_NAME).read_bytes()
+    step = torch.optim.AdamW.step
+
+    def poison_after_step(optimizer, *args, **kwargs):
+        result = step(optimizer, *args, **kwargs)
+        next(iter(optimizer.state.values()))["exp_avg"].fill_(float("inf"))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.optim.AdamW, "step", poison_after_step)
+        with pytest.raises(ValueError, match="updated optimizer"):
+            run.resume(interrupted)
+    assert (interrupted / COMMIT_NAME).read_bytes() == committed
+    assert len(list((interrupted / SNAPSHOT_DIR).glob("*.pt"))) == 1
+
+    run.resume(interrupted)
+    # Verify continuation also matches the per-minibatch path on the same device.
+    monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
+    run.resume(control)
+    actual = read_commit(interrupted)
+    verify_pool(interrupted, actual)
+    equal(logical_state(read_commit(control)), logical_state(actual))
 
 
 def test_exhausted_extension_matches_uninterrupted_longer_budget(
@@ -363,10 +414,15 @@ def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_ru
     assert opt["rows"] == eligible
     minibatches = config.epochs * ((eligible - 1) // config.minibatch_size + 1)
     assert (
-        opt["minibatches"] == opt["actor_updates"] == opt["critic_updates"] == minibatches
+        opt["minibatches"]
+        == opt["actor_updates"]
+        == opt["critic_updates"]
+        == minibatches
     )
     assert (
-        2 * eligible * config.epochs <= opt["valid_candidates"] <= opt["padded_candidates"]
+        2 * eligible * config.epochs
+        <= opt["valid_candidates"]
+        <= opt["padded_candidates"]
     )
     trace_name = "iteration-000003.trace.json.gz"
     assert record["trace"] == trace_name
@@ -375,6 +431,7 @@ def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_ru
     assert {
         "rl.rollout.learner_select",
         "rl.optimize.prepare_targets",
+        "rl.optimize.stage_rollout",
         "rl.optimize.collate",
         "rl.optimize.actor_update",
         "rl.optimize.critic_update",

@@ -12,13 +12,15 @@ from mahjong_eval.execution import (
     GameResult,
     GameSpec,
 )
-from mahjong_rl import training
+from mahjong_rl import _optimize_batches, training
 from mahjong_rl.config import TrainConfig
-from mahjong_rl.model import legal_log_probs
+from mahjong_rl.model import FiniteChecks, legal_log_probs
 from mahjong_rl.planning import PlannedGame
 from mahjong_rl.recovery import Models
 from mahjong_rl.rollout import Behavior, Collector, LearnerSelector, decision_key
 from torch import nn
+
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
 def request(game, seat, decision_id, kinds, marker=0.0, stage=2):
@@ -211,6 +213,45 @@ def test_gae_and_normalization():
         assert torch.equal(training.normalize(advantages), torch.zeros_like(advantages))
 
 
+@CUDA
+@pytest.mark.parametrize("ppo", [False, True])
+def test_cuda_batches_match_host_layout(ppo, monkeypatch):
+    collector, plan, games = complete_example()
+    rollout = collector.complete(plan, games)
+    targets = training.prepare_targets(rollout, 1, TrainConfig())
+    staged = _optimize_batches.OptimizeBatches(targets, "cuda", ppo=ppo)
+    assert staged.staged_bytes > 0
+    monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
+    fallback = _optimize_batches.OptimizeBatches(targets, "cuda", ppo=ppo)
+    assert fallback.staged_bytes == 0
+
+    def assert_same(actual, expected):
+        torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+    # The shorter batch also has a smaller local max candidate count.
+    for indices in (torch.tensor([2, 0]), torch.tensor([1])):
+        host = pad_decision_inputs([targets.rows[i] for i in indices.tolist()])
+        for batches in (staged, fallback):
+            batch = batches.batch(indices, training=True)
+            assert_same(batch.states, host.states)
+            assert_same(
+                batch.critic_targets, (targets.returns if ppo else targets.mc)[indices]
+            )
+            metrics = batches.batch(indices, training=False)
+            assert_same(metrics.states, host.states)
+            assert metrics.critic_targets is None
+            if ppo:
+                for policy in (batch.policy, metrics.policy):
+                    assert_same(policy.inputs.candidates, host.candidates)
+                    assert_same(policy.inputs.mask, host.mask)
+                    assert_same(policy.selected, targets.indices[indices])
+                    assert_same(policy.old_logs, targets.old_logs[indices])
+                assert_same(batch.policy.advantages, targets.advantages[indices])
+                assert metrics.policy.advantages is None
+            else:
+                assert batch.policy is metrics.policy is None
+
+
 class Logits(nn.Module):
     def __init__(self, values):
         super().__init__()
@@ -225,13 +266,16 @@ def test_policy_objective_uses_every_legal_action_and_masks_padding():
     reference = Logits([[0, 0, float("inf")], [0, 0, 0]])
     mask = torch.tensor([[True, True, False], [True, True, True]])
     inputs = DecisionInputs(torch.zeros((2, 1013)), torch.zeros((2, 3, 39)), mask)
+    checks = FiniteChecks()
     ratio, _, kl, entropy = training.policy_terms(
         actor,
         reference,
         inputs,
         torch.tensor([0, 1]),
         torch.tensor([math.log(0.5), math.log(0.5)]),
+        checks=checks,
     )
+    checks.validate()
     torch.testing.assert_close(ratio, torch.tensor([1.5, 0.5]))
     expected_kl = [
         0.75 * math.log(1.5) + 0.25 * math.log(0.5),
@@ -252,10 +296,37 @@ def test_policy_objective_uses_every_legal_action_and_masks_padding():
     loss.backward()
     assert torch.isfinite(actor.values.grad).all() and actor.values.grad[0, 2] == 0
     assert reference.values.grad is None
-    with pytest.raises(ValueError, match="PPO ratios"):
-        training.policy_terms(
-            actor, reference, inputs, torch.tensor([0, 1]), torch.full((2,), -1e20)
-        )
+
+
+@pytest.mark.parametrize("failure", ["reference", "ratio"])
+def test_invalid_policy_terms_abort_before_backward(failure):
+    actor, reference = Logits([[0, 0]]), Logits([[0, 0]])
+    inputs = DecisionInputs(
+        torch.zeros((1, 1013)),
+        torch.zeros((1, 2, 39)),
+        torch.ones((1, 2), dtype=torch.bool),
+    )
+    old = torch.tensor([math.log(0.5)])
+    if failure == "reference":
+        with torch.no_grad():
+            reference.values[0, 1] = -math.inf
+        match = "legal log probabilities"
+    else:
+        old.fill_(-1e20)
+        match = "PPO ratios"
+    checks = FiniteChecks()
+    ratio, _, kl, entropy = training.policy_terms(
+        actor, reference, inputs, torch.tensor([0]), old, checks=checks
+    )
+    loss = training.actor_loss(ratio, torch.ones(1), kl, entropy, TrainConfig())
+    if failure == "ratio":
+        # Clipping can hide an overflowing ratio in an otherwise finite loss.
+        assert loss.isfinite()
+    optimizer = torch.optim.AdamW(actor.parameters())
+    with pytest.raises(ValueError, match=match):
+        training.update(actor, optimizer, loss, 0.5, checks=checks)
+    assert not optimizer.state
+    assert actor.values.grad is None
 
 
 def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
@@ -307,11 +378,11 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
     real_update = training.update
     observations = []
 
-    def observe(model, optimizer, loss, maximum):
+    def observe(model, optimizer, loss, maximum, **kwargs):
         other_model = models.critic if model is models.actor else models.actor
         assert all(p.grad is None for p in other_model.parameters())
         observations.append((model, loss.item()))
-        return real_update(model, optimizer, loss, maximum)
+        return real_update(model, optimizer, loss, maximum, **kwargs)
 
     monkeypatch.setattr(training, "update", observe)
     result = training.optimize(
@@ -341,20 +412,13 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
         )
 
 
-def test_rejects_nonfinite_gradients_and_optimizer_mutation():
+def test_nonfinite_gradients_do_not_step_adam():
     model = nn.Linear(1, 1, bias=False)
     optimizer = torch.optim.AdamW(model.parameters())
     with torch.no_grad():
         model.weight.zero_()
     with pytest.raises(RuntimeError, match="non-finite"):
-        training.update(model, optimizer, model.weight.sqrt().sum(), 0.5)
+        training.update(
+            model, optimizer, model.weight.sqrt().sum(), 0.5, checks=FiniteChecks()
+        )
     assert not optimizer.state
-    real_step = optimizer.step
-
-    def poison():
-        real_step()
-        optimizer.state[model.weight]["exp_avg"].fill_(float("nan"))
-
-    optimizer.step = poison
-    with pytest.raises(ValueError, match="updated optimizer"):
-        training.update(model, optimizer, model.weight.sum(), 0.5)
