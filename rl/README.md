@@ -125,6 +125,12 @@ initialization.
 Keep CPU thread settings stable across invocations, for example
 `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` in the environment.
 
+On CUDA, Optimize stages the rollout inputs and targets once for reuse by
+all minibatches and final evaluation. If the staging payload would exceed
+128 MiB, it keeps per-minibatch transfers; the limit does not include model
+or activation memory. Critic warmup uses states and returns only. Staging
+is transient and does not change the checkpoint format.
+
 `train` and `resume` print progress and the latest committed diagnostics.
 `status` includes the resolved configuration and all committed iteration and
 game records. Iterations record loss means, pre-clipping gradient norms,
@@ -166,10 +172,11 @@ The output directory contains:
   `execution` section gives environment reset/step time and per-policy
   selection time, inference rows/batches, and teacher queries. Mean inference
   batch size is `selector_rows / selector_batches` when batches are present.
-  The `optimize` section reports timings for target preparation, collation,
-  Actor/Critic updates and rollout evaluation. Its candidate counts cover
-  training minibatches across all epochs: `padded_candidates` counts all slots,
-  including `valid_candidates`.
+  The `optimize` section reports target preparation, rollout staging,
+  collation, Actor/Critic updates and evaluation. `staged_rollout_bytes`
+  counts the resident payload (zero without staging). Candidate counts cover
+  scoring in training minibatches across all epochs and are zero in Critic
+  warmup. `padded_candidates` includes all slots, including `valid_candidates`.
 - `iteration-NNNNNN.trace.json.gz`: optional gzip-compressed PyTorch timeline,
   enabled with `--profile-trace`. Open it in Perfetto and look for `rl.*`
   ranges. CUDA kernel events depend on the PyTorch/CUPTI build. On Windows,
