@@ -135,7 +135,6 @@ def _run_iterations(
                         config,
                         phase,
                         cache,
-                        execution_diagnostics=measured is not None,
                         profiler=measured,
                     )
                 del history

@@ -171,15 +171,15 @@ The output directory contains:
   `execution` section gives environment reset/step time and per-policy
   selection time, inference rows/batches, and teacher queries. Mean inference
   batch size is `selector_rows / selector_batches` when batches are present.
-  The `rollout` section breaks down learner padding, device transfer, Actor
-  scoring, sampling, Critic evaluation, host readback, historical opponent
-  selection, and Collector acceptance/completion, plus learner valid/padded
-  candidate counts and aggregated historical policy batch statistics.
+  The `rollout` section breaks down learner inference and trajectory
+  collection and totals selection time, rows and batches across historical
+  opponents. Learner candidate counts cover only decisions with more than one
+  legal action.
   The `optimize` section reports target preparation, rollout staging,
   collation, Actor/Critic updates and evaluation (including diagnostic reads).
   `staged_rollout_bytes` counts the resident payload, or zero without staging.
-  Candidate counts cover training across all epochs and are zero in warmup;
-  `padded_candidates` counts all scored slots, including `valid_candidates`.
+  Optimize candidate counts cover Actor minibatches across all epochs and are
+  zero in warmup. In both sections, padded counts include valid candidates.
 - `iteration-NNNNNN.trace.json.gz`: optional gzip-compressed PyTorch timeline,
   enabled with `--profile-trace`. Open it in Perfetto and look for `rl.*`
   ranges. CUDA kernel events depend on the PyTorch/CUPTI build. On Windows,

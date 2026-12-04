@@ -185,11 +185,11 @@ class IterationProfile:
         }
         rollout_seconds = stages["rollout"]
         critic_updates = len(diagnostics["critic_grad_norms"])
-        history_policies = {
-            policy: stats
+        history_policies = [
+            stats
             for policy, stats in execution.policies.items()
             if policy not in (LEARNER, TEACHER)
-        }
+        ]
         atomic_write_json(
             output / f"{prefix}.json",
             {
@@ -211,10 +211,13 @@ class IterationProfile:
                     "learner_padded_candidates": self.rollout_padded_candidates,
                     "history_policies": len(history_policies),
                     "history_batches": sum(
-                        stats.selector_batches for stats in history_policies.values()
+                        stats.selector_batches for stats in history_policies
                     ),
                     "history_rows": sum(
-                        stats.selector_rows for stats in history_policies.values()
+                        stats.selector_rows for stats in history_policies
+                    ),
+                    "history_select_seconds": sum(
+                        (stats.selection_seconds for stats in history_policies), 0.0
                     ),
                     **{
                         f"{name}_seconds": self._section_seconds.get(
@@ -227,7 +230,6 @@ class IterationProfile:
                             "learner_sample",
                             "learner_critic",
                             "learner_readback",
-                            "history_select",
                             "collector_accept",
                             "collector_complete",
                         )
