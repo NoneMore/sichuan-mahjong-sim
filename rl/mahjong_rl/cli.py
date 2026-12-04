@@ -11,7 +11,25 @@ from mahjong_bc.errors import MahjongBCError
 from mahjong_eval.execution import ExecutionError
 
 from .config import TrainConfig
+from .profiling import ProfileOptions
 from .run import export_policy, resume, status, train
+
+
+def _profile_options(args: argparse.Namespace) -> ProfileOptions | None:
+    if args.profile_out is None:
+        if (
+            args.profile_skip is not None
+            or args.profile_iterations is not None
+            or args.profile_trace
+        ):
+            raise ValueError("profile options require --profile-out")
+        return None
+    return ProfileOptions(
+        args.profile_out,
+        skip=0 if args.profile_skip is None else args.profile_skip,
+        iterations=1 if args.profile_iterations is None else args.profile_iterations,
+        trace=args.profile_trace,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -43,6 +61,22 @@ def main(argv: list[str] | None = None) -> int:
             type=int,
             help="iterations to commit in this invocation",
         )
+        command.add_argument(
+            "--profile-out", type=Path, help="new directory for iteration profiles"
+        )
+        command.add_argument(
+            "--profile-skip",
+            type=int,
+            help="invocation iterations to skip (default: 0)",
+        )
+        command.add_argument(
+            "--profile-iterations",
+            type=int,
+            help="maximum iterations to profile (default: 1)",
+        )
+        command.add_argument(
+            "--profile-trace", action="store_true", help="also export PyTorch traces"
+        )
 
     args = parser.parse_args(argv)
     try:
@@ -57,12 +91,14 @@ def main(argv: list[str] | None = None) -> int:
                 args.run_dir,
                 config=TrainConfig.from_dict(overrides),
                 iteration_limit=args.iteration_limit,
+                profiling=_profile_options(args),
             )
         elif args.command == "resume":
             result = resume(
                 args.run_dir,
                 ppo_iterations=args.ppo_iterations,
                 iteration_limit=args.iteration_limit,
+                profiling=_profile_options(args),
             )
         elif args.command == "export":
             result = export_policy(args.run_dir, args.out)

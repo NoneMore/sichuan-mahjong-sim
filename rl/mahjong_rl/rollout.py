@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 
 import mahjong_eval
@@ -21,11 +22,13 @@ from mahjong_eval.execution import (
     AcceptedDecision,
     Choice,
     DecisionRequest,
+    ExecutionDiagnostics,
     GameResult,
     NativeTeacher,
     Selector,
     execute_games,
 )
+from torch.profiler import record_function
 
 from .config import MODES, TrainConfig
 from .model import Critic, legal_log_probs
@@ -56,35 +59,45 @@ class LearnerSelector:
         device: torch.device,
         generator: torch.Generator,
         version: int,
+        *,
+        trace: bool = False,
     ) -> None:
         self.actor = actor
         self.critic = critic
         self.device = device
         self.generator = generator
         self.version = version
+        self.trace = trace
 
     @torch.no_grad()
     def select(self, requests: Sequence[DecisionRequest]) -> list[Choice]:
-        inputs = pad_decision_inputs([request.decision for request in requests]).to(
-            self.device
-        )
-        logs = legal_log_probs(self.actor, inputs)
-        indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
-        selected = logs.gather(1, indices).squeeze(1)
-        values = self.critic(inputs.states)
-        return [
-            Choice(
-                index,
-                Behavior(decision_key(request), self.version, index, log_prob, value),
+        with (
+            record_function("rl.rollout.learner_select")
+            if self.trace
+            else nullcontext()
+        ):
+            inputs = pad_decision_inputs([request.decision for request in requests]).to(
+                self.device
             )
-            for request, index, log_prob, value in zip(
-                requests,
-                indices.squeeze(1).tolist(),
-                selected.tolist(),
-                values.tolist(),
-                strict=True,
-            )
-        ]
+            logs = legal_log_probs(self.actor, inputs)
+            indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
+            selected = logs.gather(1, indices).squeeze(1)
+            values = self.critic(inputs.states)
+            return [
+                Choice(
+                    index,
+                    Behavior(
+                        decision_key(request), self.version, index, log_prob, value
+                    ),
+                )
+                for request, index, log_prob, value in zip(
+                    requests,
+                    indices.squeeze(1).tolist(),
+                    selected.tolist(),
+                    values.tolist(),
+                    strict=True,
+                )
+            ]
 
 
 @dataclass(frozen=True)
@@ -257,7 +270,9 @@ def collect(
     config: TrainConfig,
     phase: str,
     teacher_cache: mahjong_eval.TeacherCache | None,
-) -> Rollout:
+    *,
+    execution_diagnostics: bool = False,
+) -> tuple[Rollout, ExecutionDiagnostics | None]:
     collector = Collector(learner.version, phase)
     result = execute_games(
         [item.spec for item in plan],
@@ -267,5 +282,6 @@ def collect(
         concurrent_games=config.concurrent_games,
         decision_limit=config.decision_limit,
         on_decision=collector.accept,
+        diagnostics=execution_diagnostics,
     )
-    return collector.complete(plan, result.games)
+    return collector.complete(plan, result.games), result.diagnostics

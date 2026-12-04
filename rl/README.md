@@ -138,3 +138,49 @@ and PPO-only metrics during warmup appear as JSON `null`.
 For local verification after installing the native package and pytest, run
 `python -m pytest rl/tests`. The CPU smoke test includes native collection,
 exhausted-budget extension and all six online compare placements.
+
+## Profile training iterations
+
+Profiling is off by default. Add `--profile-out` to `train` or `resume` to
+write measurements to a new directory while advancing the run normally:
+
+```sh
+mahjong-rl resume --run-dir runs/rl --iteration-limit 4 \
+  --profile-out runs/rl-profile --profile-skip 1 --profile-iterations 3
+```
+
+`--profile-skip` (default `0`) and `--profile-iterations` (default `1`) count
+from the start of this invocation, across warmup and PPO. These options select
+what to measure; they do not stop training. Use `--iteration-limit` to bound
+the invocation. If the training budget ends before the selected window,
+there may be fewer or no measured iterations.
+
+The output directory contains:
+
+- `plan.json`: committed progress, opponent pool (including P0 on a new run)
+  and configuration at invocation start, plus compatibility identity and the
+  requested window.
+- `iteration-NNNNNN.json`: wall time and throughput for the committed
+  iteration, with a breakdown of planning, history loading, rollout, model
+  update, snapshot publication (when applicable), and recovery commit. The
+  `execution` section gives environment reset/step time and per-policy
+  selection time, inference rows/batches, and teacher queries. Mean inference
+  batch size is `selector_rows / selector_batches` when batches are present.
+  The `optimize` section reports timings for target preparation, collation,
+  Actor/Critic updates and rollout evaluation. Its candidate counts cover
+  training minibatches across all epochs: `padded_candidates` counts all slots,
+  including `valid_candidates`.
+- `iteration-NNNNNN.trace.json.gz`: optional gzip-compressed PyTorch timeline,
+  enabled with `--profile-trace`. Open it in Perfetto and look for `rl.*`
+  ranges. CUDA kernel events depend on the PyTorch/CUPTI build. On Windows,
+  trace export requires an ASCII-only resolved output path.
+
+The measured window excludes initialization, resume validation, and profile
+export. CUDA synchronizes at stage boundaries; rollout and optimize sub-stage
+timers measure host elapsed time, including waits for results, not kernel time.
+Use timing without traces to locate slow stages and unprofiled wall time for
+throughput comparisons.
+
+Profiles are not recovery inputs. A profiling write failure stops the
+invocation but leaves any completed commits intact. Use `status` to see
+where to resume, and choose a new output directory to profile again.

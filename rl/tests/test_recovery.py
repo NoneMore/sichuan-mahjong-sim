@@ -1,5 +1,8 @@
+import gzip
 import hashlib
+import json
 import shutil
+import sys
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -9,7 +12,7 @@ import pytest
 import torch
 from mahjong_bc.policy import build_policy
 from mahjong_eval.execution import ExecutionError
-from mahjong_rl import rollout, run
+from mahjong_rl import cli, profiling, rollout, run
 from mahjong_rl.config import U64_MAX, TrainConfig
 from mahjong_rl.planning import Snapshot
 from mahjong_rl.recovery import COMMIT_NAME, SNAPSHOT_DIR, read_commit, write_commit
@@ -116,10 +119,12 @@ def test_atomic_replay_after_optimizer_and_snapshot_publication(
         verify_pool(path, state)
         raise OSError("injected commit failure")
 
+    output = tmp_path / "interrupted-profile"
     with monkeypatch.context() as patch:
         patch.setattr(run, "write_commit", fail_after_optimizers)
         with pytest.raises(OSError, match="injected commit"):
-            run.resume(interrupted)
+            run.resume(interrupted, profiling=profiling.ProfileOptions(output))
+    assert {item.name for item in output.iterdir()} == {"plan.json"}
     assert (interrupted / COMMIT_NAME).read_bytes() == boundary_bytes
     assert [
         entry["publication_index"] for entry in read_commit(interrupted)["pool"]
@@ -257,8 +262,16 @@ def test_warmup_ordinals_and_an_exhausted_seed_cursor(
     config = replace(small_run, warmup_iterations=2)
     run.train(bc_checkpoint, warmup_only, config=config, iteration_limit=1)
     first = read_commit(warmup_only)
-    run.resume(warmup_only, iteration_limit=1)
+    output = tmp_path / "测试_timing"
+    run.resume(
+        warmup_only, iteration_limit=1, profiling=profiling.ProfileOptions(output)
+    )
     second = read_commit(warmup_only)
+    record = json.loads((output / "iteration-000002.json").read_text(encoding="utf-8"))
+    assert record["phase"] == "warmup" and record["trace"] is None
+    opt = record["optimize"]
+    assert opt["actor_updates"] == opt["actor_update_seconds"] == 0
+    assert opt["critic_updates"] == opt["minibatches"] > 0
     assert [
         (i["diagnostics"]["phase"], i["diagnostics"]["collection_version"])
         for i in second["iterations"]
@@ -300,3 +313,136 @@ def test_accepts_compatible_best_checkpoint(
     state = read_commit(directory)
     assert state["initial_checkpoint"]["role"] == "best"
     equal(small_model.state_dict(), state["models"]["actor"])
+
+
+def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_run):
+    config = replace(small_run, games_per_iteration=3, mode_weights=(1, 1, 1), epochs=2)
+    control = tmp_path / "control"
+    profiled = tmp_path / "profiled"
+    start = run.train(bc_checkpoint, control, config=config, iteration_limit=1)
+    shutil.copytree(control, profiled)
+    run.resume(control, ppo_iterations=2)
+
+    output = tmp_path / "profile"
+    args = [
+        "resume",
+        "--run-dir",
+        str(profiled),
+        "--ppo-iterations",
+        "2",
+        "--profile-out",
+        str(output),
+        "--profile-skip",
+        "1",
+        "--profile-iterations",
+        "3",
+        "--iteration-limit",
+        "2",
+        "--profile-trace",
+    ]
+    assert cli.main(args) == 0
+    expected, actual = read_commit(control), read_commit(profiled)
+    equal(logical_state(expected), logical_state(actual))
+    verify_pool(profiled, actual)
+
+    plan = json.loads((output / "plan.json").read_text(encoding="utf-8"))
+    assert plan["starting_progress"] == start["progress"]
+    assert plan["starting_pool"] == start["pool"]
+    assert plan["config"]["ppo_iterations"] == 2
+    record = json.loads((output / "iteration-000003.json").read_text(encoding="utf-8"))
+    assert record["iteration"] == 3 and record["invocation_iteration"] == 2
+    assert {"rollout", "optimize", "publish_snapshot", "commit"} <= record[
+        "stage_seconds"
+    ].keys()
+    execution = record["execution"]
+    assert execution["env_resets"] == 3
+    assert execution["policies"]["T"]["teacher_queries"] > 0
+    eligible = sum(mode["eligible"] for mode in record["mode_counts"].values())
+    assert execution["policies"]["N"]["selector_rows"] == eligible > 0
+    opt = record["optimize"]
+    assert opt["rows"] == eligible
+    minibatches = config.epochs * ((eligible - 1) // config.minibatch_size + 1)
+    assert (
+        opt["minibatches"] == opt["actor_updates"] == opt["critic_updates"] == minibatches
+    )
+    assert (
+        2 * eligible * config.epochs <= opt["valid_candidates"] <= opt["padded_candidates"]
+    )
+    trace_name = "iteration-000003.trace.json.gz"
+    assert record["trace"] == trace_name
+    with gzip.open(output / trace_name, "rt", encoding="utf-8") as stream:
+        events = json.load(stream)["traceEvents"]
+    assert {
+        "rl.rollout.learner_select",
+        "rl.optimize.prepare_targets",
+        "rl.optimize.collate",
+        "rl.optimize.actor_update",
+        "rl.optimize.critic_update",
+        "rl.optimize.evaluate_rollout",
+        "rl.commit",
+    } <= {event.get("name") for event in events}
+    assert {item.name for item in output.iterdir()} == {
+        "plan.json",
+        "iteration-000003.json",
+        trace_name,
+    }
+
+
+def test_profile_report_failure_preserves_commit(
+    tmp_path, bc_checkpoint, small_run, monkeypatch
+):
+    write_json = profiling.atomic_write_json
+
+    def fail_iteration_report(path, value):
+        if path.name == "iteration-000001.json":
+            raise OSError("injected profile report failure")
+        write_json(path, value)
+
+    directory = tmp_path / "run"
+    output = tmp_path / "profile"
+    monkeypatch.setattr(profiling, "atomic_write_json", fail_iteration_report)
+    with pytest.raises(OSError, match="injected profile report failure"):
+        run.train(
+            bc_checkpoint,
+            directory,
+            config=small_run,
+            profiling=profiling.ProfileOptions(output),
+        )
+    warmup = read_commit(directory)
+    assert warmup["progress"]["version"] == 1
+    plan = json.loads((output / "plan.json").read_text(encoding="utf-8"))
+    assert plan["starting_progress"]["version"] == 0
+    assert plan["starting_pool"] == warmup["pool"]
+    run.resume(directory)
+    assert read_commit(directory)["iterations"][0] == warmup["iterations"][0]
+
+
+def test_invalid_profile_options_do_not_advance_run(
+    tmp_path, bc_checkpoint, small_run, capsys
+):
+    directory = tmp_path / "run"
+    run.train(bc_checkpoint, directory, config=small_run, iteration_limit=1)
+    args = ["resume", "--run-dir", str(directory), "--ppo-iterations", "2"]
+    before = (directory / COMMIT_NAME).read_bytes()
+    output = ["--profile-out", str(tmp_path / "new")]
+    cases = [
+        (["--profile-trace"], "require --profile-out"),
+        ([*output, "--profile-skip", "-1"], "profile skip"),
+        ([*output, "--profile-iterations", "0"], "profile iterations"),
+        (
+            ["--profile-out", str(directory / SNAPSHOT_DIR / "profile")],
+            "overlaps RL recovery",
+        ),
+        (["--profile-out", str(directory.parent)], "overlaps RL recovery"),
+        (["--profile-out", str(bc_checkpoint)], "profile output already exists"),
+    ]
+    non_ascii = tmp_path / "测试_trace"
+    if sys.platform == "win32":
+        cases.append(
+            (["--profile-out", str(non_ascii), "--profile-trace"], "ASCII-only")
+        )
+    for options, message in cases:
+        assert cli.main([*args, *options]) == 1
+        assert message in capsys.readouterr().err
+        assert (directory / COMMIT_NAME).read_bytes() == before
+    assert not non_ascii.exists()

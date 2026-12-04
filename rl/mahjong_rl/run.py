@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
@@ -14,6 +15,7 @@ from mahjong_eval.inference import FrozenPolicy, SamplingSelector
 
 from .config import TrainConfig, integer
 from .planning import MIXED_MODES, PlannedGame, Snapshot, build_plan
+from .profiling import InvocationProfile, ProfileOptions
 from .recovery import (
     COMMIT_NAME,
     KIND,
@@ -76,7 +78,10 @@ def _run_iterations(
     models: Models,
     streams: Streams,
     iteration_limit: int | None,
+    profiler: InvocationProfile | None,
 ) -> dict:
+    if profiler is not None:
+        profiler.write_plan(commit, iteration_limit)
     progress = commit["progress"]
     phase = _phase(progress, config)
     if phase is None:
@@ -97,60 +102,89 @@ def _run_iterations(
             iteration_limit is None or completed < iteration_limit
         ):
             ordinal = progress["version"] + 1
-            plan, seed_cursor, placements = build_plan(
-                config,
-                commit["run_id"],
-                ordinal,
-                progress["seed_cursor"],
-                progress["placements"],
-                pool,
-                streams.plan,
-            )
-            history = _history_selectors(
-                directory, plan, pool, commit, config, streams.sample
-            )
-            learner = LearnerSelector(
-                models.actor, models.critic, device, streams.sample, ordinal
-            )
-            rollout = collect(plan, learner, history, config, phase, cache)
-            del history
-            metrics = optimize(
-                models.actor,
-                models.critic,
-                models.reference,
-                models.actor_optimizer,
-                models.critic_optimizer,
-                rollout,
-                ordinal,
-                phase,
-                config,
-                streams.shuffle,
-            )
+            measured = profiler.select(completed + 1) if profiler is not None else None
+            stage = measured.stage if measured is not None else nullcontext
+            with measured.measure() if measured is not None else nullcontext():
+                with stage("plan"):
+                    plan, seed_cursor, placements = build_plan(
+                        config,
+                        commit["run_id"],
+                        ordinal,
+                        progress["seed_cursor"],
+                        progress["placements"],
+                        pool,
+                        streams.plan,
+                    )
+                with stage("history"):
+                    history = _history_selectors(
+                        directory, plan, pool, commit, config, streams.sample
+                    )
+                with stage("rollout"):
+                    learner = LearnerSelector(
+                        models.actor,
+                        models.critic,
+                        device,
+                        streams.sample,
+                        ordinal,
+                        trace=measured is not None and measured.trace is not None,
+                    )
+                    rollout, execution = collect(
+                        plan,
+                        learner,
+                        history,
+                        config,
+                        phase,
+                        cache,
+                        execution_diagnostics=measured is not None,
+                    )
+                del history
+                with stage("optimize"):
+                    metrics = optimize(
+                        models.actor,
+                        models.critic,
+                        models.reference,
+                        models.actor_optimizer,
+                        models.critic_optimizer,
+                        rollout,
+                        ordinal,
+                        phase,
+                        config,
+                        streams.shuffle,
+                        profiler=measured,
+                    )
 
-            progress = {
-                **progress,
-                phase: progress[phase] + 1,
-                "phase": phase,
-                "version": ordinal,
-                "seed_cursor": seed_cursor,
-                "placements": placements,
-            }
-            commit["progress"] = progress
-            if phase == "ppo" and progress["ppo"] % config.publication_interval == 0:
-                index = progress["ppo"] // config.publication_interval
-                snapshot = publish_snapshot(directory, models.actor, commit, index)
-                pool = (*pool, snapshot)[-config.history_capacity :]
-                commit["pool"] = [asdict(snapshot) for snapshot in pool]
-            commit["iterations"].append(
-                {
-                    "diagnostics": {**rollout.diagnostics, **metrics},
-                    "games": rollout.games,
+                progress = {
+                    **progress,
+                    phase: progress[phase] + 1,
+                    "phase": phase,
+                    "version": ordinal,
+                    "seed_cursor": seed_cursor,
+                    "placements": placements,
                 }
-            )
-            del rollout
-            models.capture(commit)
-            commit["rng"] = streams.state()
-            write_commit(directory, commit)
+                commit["progress"] = progress
+                if (
+                    phase == "ppo"
+                    and progress["ppo"] % config.publication_interval == 0
+                ):
+                    with stage("publish_snapshot"):
+                        index = progress["ppo"] // config.publication_interval
+                        snapshot = publish_snapshot(
+                            directory, models.actor, commit, index
+                        )
+                        pool = (*pool, snapshot)[-config.history_capacity :]
+                        commit["pool"] = [asdict(snapshot) for snapshot in pool]
+                with stage("commit"):
+                    diagnostics = {**rollout.diagnostics, **metrics}
+                    commit["iterations"].append(
+                        {"diagnostics": diagnostics, "games": rollout.games}
+                    )
+                    del rollout
+                    models.capture(commit)
+                    commit["rng"] = streams.state()
+                    write_commit(directory, commit)
+            if measured is not None:
+                assert execution is not None
+                measured.publish(diagnostics, execution)
             completed += 1
             phase = _phase(progress, config)
     return report(commit)
@@ -163,6 +197,7 @@ def train(
     *,
     config: TrainConfig | None = None,
     iteration_limit: int | None = None,
+    profiling: ProfileOptions | None = None,
 ) -> dict:
     """Publish the initial commit and execute an optional bounded invocation."""
     _iteration_limit(iteration_limit)
@@ -198,12 +233,17 @@ def train(
         "budget_extensions": [],
         "rng": streams.state(),
     }
+    profiler = (
+        InvocationProfile(profiling, directory, config.device)
+        if profiling is not None
+        else None
+    )
     models.capture(commit)
     p0 = publish_snapshot(directory, models.actor, commit, 0)
     commit["pool"] = [asdict(p0)]
     write_commit(directory, commit)
     return _run_iterations(
-        directory, commit, config, (p0,), models, streams, iteration_limit
+        directory, commit, config, (p0,), models, streams, iteration_limit, profiler
     )
 
 
@@ -213,6 +253,7 @@ def resume(
     *,
     ppo_iterations: int | None = None,
     iteration_limit: int | None = None,
+    profiling: ProfileOptions | None = None,
 ) -> dict:
     """Restore a run and optionally extend its total PPO budget before collection."""
     _iteration_limit(iteration_limit)
@@ -230,6 +271,11 @@ def resume(
     except (TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
         raise ValueError(f"invalid RL recovery contents: {exc}") from exc
 
+    profiler = (
+        InvocationProfile(profiling, directory, extended.device)
+        if profiling is not None
+        else None
+    )
     if extended != config:
         progress = commit["progress"]
         commit["budget_extensions"].append(
@@ -243,7 +289,7 @@ def resume(
         commit["config"] = extended.to_dict()
         write_commit(directory, commit)
     return _run_iterations(
-        directory, commit, extended, pool, models, streams, iteration_limit
+        directory, commit, extended, pool, models, streams, iteration_limit, profiler
     )
 
 
