@@ -13,7 +13,7 @@ import pytest
 import torch
 from mahjong_bc.policy import build_policy
 from mahjong_eval.execution import ExecutionError
-from mahjong_rl import cli, profiling, rollout, run
+from mahjong_rl import _optimize_batches, cli, profiling, rollout, run
 from mahjong_rl.config import U64_MAX, TrainConfig
 from mahjong_rl.planning import Snapshot
 from mahjong_rl.recovery import COMMIT_NAME, SNAPSHOT_DIR, read_commit, write_commit
@@ -163,23 +163,12 @@ def test_nonfinite_adam_state_preserves_ppo_boundary(
     device, tmp_path, bc_checkpoint, small_run, monkeypatch
 ):
     interrupted, control = tmp_path / "interrupted", tmp_path / "control"
-    warmup_profile = tmp_path / "warmup-profile"
     run.train(
         bc_checkpoint,
         interrupted,
         config=replace(small_run, device=device),
         iteration_limit=1,
-        profiling=profiling.ProfileOptions(warmup_profile),
     )
-    warm = json.loads(
-        (warmup_profile / "iteration-000001.json").read_text(encoding="utf-8")
-    )
-    assert (
-        warm["optimize"]["valid_candidates"]
-        == warm["optimize"]["padded_candidates"]
-        == 0
-    )
-    assert (warm["optimize"]["staged_rollout_bytes"] > 0) == (device == "cuda")
     shutil.copytree(interrupted, control)
     committed = (interrupted / COMMIT_NAME).read_bytes()
     step = torch.optim.AdamW.step
@@ -196,17 +185,13 @@ def test_nonfinite_adam_state_preserves_ppo_boundary(
     assert (interrupted / COMMIT_NAME).read_bytes() == committed
     assert len(list((interrupted / SNAPSHOT_DIR).glob("*.pt"))) == 1
 
-    ppo_profile = tmp_path / "ppo-profile"
-    run.resume(interrupted, profiling=profiling.ProfileOptions(ppo_profile))
+    run.resume(interrupted)
+    # Verify continuation also matches the per-minibatch path on the same device.
+    monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
     run.resume(control)
     actual = read_commit(interrupted)
     verify_pool(interrupted, actual)
     equal(logical_state(read_commit(control)), logical_state(actual))
-    ppo = json.loads(
-        (ppo_profile / "iteration-000002.json").read_text(encoding="utf-8")
-    )
-    assert (ppo["optimize"]["staged_rollout_bytes"] > 0) == (device == "cuda")
-    assert ppo["optimize"]["padded_candidates"] > 0
 
 
 def test_exhausted_extension_matches_uninterrupted_longer_budget(

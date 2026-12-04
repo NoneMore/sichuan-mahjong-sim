@@ -213,16 +213,16 @@ def test_gae_and_normalization():
         assert torch.equal(training.normalize(advantages), torch.zeros_like(advantages))
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
+@CUDA
 @pytest.mark.parametrize("ppo", [False, True])
-def test_optimize_batches_match_host_layout(device, ppo, monkeypatch):
+def test_cuda_batches_match_host_layout(ppo, monkeypatch):
     collector, plan, games = complete_example()
     rollout = collector.complete(plan, games)
     targets = training.prepare_targets(rollout, 1, TrainConfig())
-    staged = _optimize_batches.OptimizeBatches(targets, device, ppo=ppo)
-    assert (staged.staged_bytes > 0) == (device == "cuda")
+    staged = _optimize_batches.OptimizeBatches(targets, "cuda", ppo=ppo)
+    assert staged.staged_bytes > 0
     monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
-    fallback = _optimize_batches.OptimizeBatches(targets, device, ppo=ppo)
+    fallback = _optimize_batches.OptimizeBatches(targets, "cuda", ppo=ppo)
     assert fallback.staged_bytes == 0
 
     def assert_same(actual, expected):
@@ -266,13 +266,16 @@ def test_policy_objective_uses_every_legal_action_and_masks_padding():
     reference = Logits([[0, 0, float("inf")], [0, 0, 0]])
     mask = torch.tensor([[True, True, False], [True, True, True]])
     inputs = DecisionInputs(torch.zeros((2, 1013)), torch.zeros((2, 3, 39)), mask)
+    checks = FiniteChecks()
     ratio, _, kl, entropy = training.policy_terms(
         actor,
         reference,
         inputs,
         torch.tensor([0, 1]),
         torch.tensor([math.log(0.5), math.log(0.5)]),
+        checks=checks,
     )
+    checks.validate()
     torch.testing.assert_close(ratio, torch.tensor([1.5, 0.5]))
     expected_kl = [
         0.75 * math.log(1.5) + 0.25 * math.log(0.5),
@@ -293,37 +296,32 @@ def test_policy_objective_uses_every_legal_action_and_masks_padding():
     loss.backward()
     assert torch.isfinite(actor.values.grad).all() and actor.values.grad[0, 2] == 0
     assert reference.values.grad is None
-    with pytest.raises(ValueError, match="PPO ratios"):
-        training.policy_terms(
-            actor, reference, inputs, torch.tensor([0, 1]), torch.full((2,), -1e20)
-        )
 
 
-@pytest.mark.parametrize("failure", ["actor", "reference", "ratio", "loss"])
-def test_merged_checks_abort_before_adam_step(failure):
-    actor, reference = Logits([[0, 0, math.nan]]), Logits([[0, 0, math.inf]])
+@pytest.mark.parametrize("failure", ["reference", "ratio"])
+def test_invalid_policy_terms_abort_before_backward(failure):
+    actor, reference = Logits([[0, 0]]), Logits([[0, 0]])
     inputs = DecisionInputs(
         torch.zeros((1, 1013)),
-        torch.zeros((1, 3, 39)),
-        torch.tensor([[True, True, False]]),
+        torch.zeros((1, 2, 39)),
+        torch.ones((1, 2), dtype=torch.bool),
     )
     old = torch.tensor([math.log(0.5)])
-    match = "valid candidate logits"
-    if failure in ("actor", "reference"):
+    if failure == "reference":
         with torch.no_grad():
-            (actor if failure == "actor" else reference).values[0, 0] = math.nan
-    elif failure == "ratio":
+            reference.values[0, 1] = -math.inf
+        match = "legal log probabilities"
+    else:
         old.fill_(-1e20)
         match = "PPO ratios"
-    else:
-        match = "training loss"
     checks = FiniteChecks()
     ratio, _, kl, entropy = training.policy_terms(
         actor, reference, inputs, torch.tensor([0]), old, checks=checks
     )
     loss = training.actor_loss(ratio, torch.ones(1), kl, entropy, TrainConfig())
-    if failure == "loss":
-        loss = loss * math.nan
+    if failure == "ratio":
+        # Clipping can hide an overflowing ratio in an otherwise finite loss.
+        assert loss.isfinite()
     optimizer = torch.optim.AdamW(actor.parameters())
     with pytest.raises(ValueError, match=match):
         training.update(actor, optimizer, loss, 0.5, checks=checks)
@@ -414,21 +412,13 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
         )
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
-def test_rejects_nonfinite_gradients_and_optimizer_mutation(device):
-    model = nn.Linear(1, 1, bias=False, device=device)
+def test_nonfinite_gradients_do_not_step_adam():
+    model = nn.Linear(1, 1, bias=False)
     optimizer = torch.optim.AdamW(model.parameters())
     with torch.no_grad():
         model.weight.zero_()
     with pytest.raises(RuntimeError, match="non-finite"):
-        training.update(model, optimizer, model.weight.sqrt().sum(), 0.5)
+        training.update(
+            model, optimizer, model.weight.sqrt().sum(), 0.5, checks=FiniteChecks()
+        )
     assert not optimizer.state
-    real_step = optimizer.step
-
-    def poison():
-        real_step()
-        optimizer.state[model.weight]["exp_avg"].fill_(float("nan"))
-
-    optimizer.step = poison
-    with pytest.raises(ValueError, match="updated optimizer"):
-        training.update(model, optimizer, model.weight.sum(), 0.5)

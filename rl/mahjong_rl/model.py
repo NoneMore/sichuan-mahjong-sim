@@ -7,12 +7,7 @@ from dataclasses import asdict
 
 import torch
 from mahjong_bc.data import DecisionInputs
-from mahjong_bc.policy import (
-    CandidatePolicy,
-    _masked_log_softmax,
-    _validate_logits_mask_structure,
-    masked_log_probs,
-)
+from mahjong_bc.policy import CandidatePolicy, _masked_log_softmax, masked_log_probs
 from torch import Tensor, nn
 
 from .config import AdamWConfig
@@ -27,25 +22,20 @@ class FiniteChecks:
     """Reduce checks from one device together; resolve their names only on failure."""
 
     def __init__(self) -> None:
-        self._flags: list[Tensor] = []
-        self._names: list[str] = []
+        self._checks: list[tuple[Tensor, str]] = []
 
-    def add(self, values: Tensor, name: str, *, mask: Tensor | None = None) -> None:
+    def add(self, values: Tensor, message: str, *, mask: Tensor | None = None) -> None:
         finite = torch.isfinite(values)
         if mask is not None:
             finite = finite | ~mask
-        self._flags.append(finite.all())
-        self._names.append(name)
+        self._checks.append((finite.all(), message))
 
     def validate(self) -> None:
-        flags = torch.stack(self._flags)
+        flags = torch.stack([flag for flag, _ in self._checks])
         if not bool(flags.all()):
-            name = next(
-                name
-                for name, ok in zip(self._names, flags.tolist(), strict=True)
-                if not ok
-            )
-            raise ValueError(f"{name} must be finite")
+            for (_, message), ok in zip(self._checks, flags.tolist(), strict=True):
+                if not ok:
+                    raise ValueError(message)
 
 
 class Critic(nn.Module):
@@ -61,7 +51,7 @@ class Critic(nn.Module):
         if checks is None:
             require_finite(values, "Critic values")
         else:
-            checks.add(values, "Critic values")
+            checks.add(values, "Critic values must be finite")
         return values
 
 
@@ -80,12 +70,10 @@ def legal_log_probs(
         logs = masked_log_probs(logits, inputs.mask)
         require_finite(logs.masked_fill(~inputs.mask, 0), "legal log probabilities")
         return logs
-    # Optimize batches construct a nonempty legal mask on the host. The
-    # rollout path above still uses BC's strict public validation.
-    _validate_logits_mask_structure(logits, inputs.mask)
-    checks.add(logits, "valid candidate logits", mask=inputs.mask)
+    # CandidatePolicy already validates the mask. Nonfinite legal logits
+    # necessarily leave nonfinite legal log probabilities.
     logs = _masked_log_softmax(logits, inputs.mask)
-    checks.add(logs, "legal log probabilities", mask=inputs.mask)
+    checks.add(logs, "legal log probabilities must be finite", mask=inputs.mask)
     return logs
 
 

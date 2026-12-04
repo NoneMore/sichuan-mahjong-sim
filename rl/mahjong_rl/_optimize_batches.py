@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 from mahjong_bc.constants import CANDIDATE_WIDTH, STATE_WIDTH
-from mahjong_bc.data import DecisionInputs, pad_decision_inputs
+from mahjong_bc.data import DecisionInputs
 from torch import Tensor
 
 if TYPE_CHECKING:
+    from .rollout import Step
     from .training import Targets
 
 # Bound extra residency independently of CUDA allocator history or free memory.
@@ -38,68 +40,75 @@ class OptimizeBatches:
     def __init__(self, targets: Targets, device: str, *, ppo: bool) -> None:
         self._rows = targets.rows
         self._device = torch.device(device)
-        self._ppo = ppo
+        self._counts = (
+            np.array([len(row.candidate_features) for row in self._rows])
+            if ppo
+            else None
+        )
         self._selected = targets.indices
         self._old_logs = targets.old_logs
         self._advantages = targets.advantages
         self._critic_targets = targets.returns if ppo else targets.mc
         self._states: Tensor | None = None
-        self._candidates: Tensor | None = None
-        self._mask: Tensor | None = None
+        self._inputs: DecisionInputs | None = None
         self.staged_bytes = 0
         if self._device.type != "cuda":
             return
 
         row_bytes = STATE_WIDTH * 4 + 4  # states and Critic targets
-        if ppo:
-            self._counts = np.array([len(row.candidate_features) for row in self._rows])
+        if self._counts is not None:
             width = int(self._counts.max())
             row_bytes += width * (CANDIDATE_WIDTH * 4 + 1) + 8 + 2 * 4
         if len(self._rows) * row_bytes > MAX_STAGED_BYTES:
             return
 
-        self._states = torch.from_numpy(np.stack([row.state for row in self._rows])).to(
-            self._device
-        )
+        self._states, self._inputs = self._load_inputs(self._rows, self._counts)
         self._critic_targets = self._critic_targets.to(self._device)
         if ppo:
-            candidates = np.zeros(
-                (len(self._rows), width, CANDIDATE_WIDTH), dtype=np.float32
-            )
-            for dest, row in zip(candidates, self._rows, strict=True):
-                dest[: len(row.candidate_features)] = row.candidate_features
-            mask = np.arange(width)[None, :] < self._counts[:, None]
-            self._candidates = torch.from_numpy(candidates).to(self._device)
-            self._mask = torch.from_numpy(mask).to(self._device)
             self._selected = self._selected.to(self._device)
             self._old_logs = self._old_logs.to(self._device)
             self._advantages = self._advantages.to(self._device)
         self.staged_bytes = len(self._rows) * row_bytes
 
+    def _load_inputs(
+        self, rows: Sequence[Step], counts: np.ndarray | None
+    ) -> tuple[Tensor, DecisionInputs | None]:
+        # Collector has already validated the copied Encoding v1 rows.
+        states = torch.from_numpy(np.stack([row.state for row in rows])).to(
+            self._device
+        )
+        if counts is None:
+            return states, None
+        width = int(counts.max())
+        candidates = np.zeros((len(rows), width, CANDIDATE_WIDTH), dtype=np.float32)
+        for dest, row, count in zip(candidates, rows, counts, strict=True):
+            dest[:count] = row.candidate_features
+        mask = np.arange(width) < counts[:, None]
+        return states, DecisionInputs(
+            states,
+            torch.from_numpy(candidates).to(self._device),
+            torch.from_numpy(mask).to(self._device),
+        )
+
     def batch(self, positions: Tensor, *, training: bool) -> OptimizeBatch:
-        inputs = None
+        counts = self._counts[positions.numpy()] if self._counts is not None else None
         if self._states is None:
             indices = positions
-            rows = [self._rows[i] for i in positions.tolist()]
-            if self._ppo:
-                inputs = pad_decision_inputs(rows).to(self._device)
-                states = inputs.states
-            else:
-                states = torch.from_numpy(np.stack([row.state for row in rows])).to(
-                    self._device
-                )
+            states, inputs = self._load_inputs(
+                [self._rows[i] for i in positions.tolist()], counts
+            )
         else:
             indices = positions.to(self._device)
             states = self._states.index_select(0, indices)
-            if self._candidates is not None:
-                assert self._mask is not None
-                # Keep the original local padding width, including for the
-                # final short batch. GPU-side max would force a host wait.
-                width = int(self._counts[positions.numpy()].max())
+            inputs = None
+            if self._inputs is not None:
+                assert counts is not None
+                # Preserve per-minibatch shapes without waiting on a GPU reduction.
+                width = int(counts.max())
                 inputs = DecisionInputs(
                     states,
-                    self._candidates[:, :width].index_select(0, indices),
-                    self._mask[:, :width].index_select(0, indices),
+                    self._inputs.candidates[:, :width].index_select(0, indices),
+                    self._inputs.mask[:, :width].index_select(0, indices),
                 )
         critic_targets = (
             self._select(self._critic_targets, indices) if training else None

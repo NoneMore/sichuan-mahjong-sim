@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -96,24 +97,23 @@ def policy_terms(
     selected: Tensor,
     old_logs: Tensor,
     *,
-    checks: FiniteChecks | None = None,
+    checks: FiniteChecks,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     logs = legal_log_probs(actor, inputs, checks=checks)
     with torch.no_grad():
         reference_logs = legal_log_probs(reference, inputs, checks=checks)
-    validate = require_finite if checks is None else checks.add
     zero_padded_logs = logs.masked_fill(~inputs.mask, 0)
     reference_logs = reference_logs.masked_fill(~inputs.mask, 0)
     probabilities = logs.exp()
     new_logs = logs.gather(1, selected[:, None]).squeeze(1)
-    validate(new_logs, "selected log probabilities")
+    checks.add(new_logs, "selected log probabilities must be finite")
     delta = new_logs - old_logs
     ratio = delta.exp()
-    validate(ratio, "PPO ratios")
+    checks.add(ratio, "PPO ratios must be finite")
     kl = (probabilities * (zero_padded_logs - reference_logs)).sum(dim=1)
     entropy = -(probabilities * zero_padded_logs).sum(dim=1)
-    validate(kl, "reference KL")
-    validate(entropy, "entropy")
+    checks.add(kl, "reference KL must be finite")
+    checks.add(entropy, "entropy must be finite")
     return ratio, delta, kl, entropy
 
 
@@ -141,58 +141,46 @@ def _floating_tensors(value: object) -> Iterator[Tensor]:
         raise ValueError("nonfinite scalar in training state")
 
 
-def finite_state(value: object, label: str) -> None:
-    checks: dict[torch.device, list[Tensor]] = {}
-    for tensor in _floating_tensors(value):
-        checks.setdefault(tensor.device, []).append(torch.isfinite(tensor).all())
-    if any(not bool(torch.stack(group).all()) for group in checks.values()):
-        raise ValueError(f"{label} contains nonfinite state")
-
-
-def _check_state_group(checks: FiniteChecks, group: list[Tensor]) -> None:
-    # Bound concatenation overhead for wide checkpoint topologies. Large
-    # tensors already amortize their reduction without copying into a group.
+def _state_chunks(group: list[Tensor]) -> Iterator[Tensor]:
+    # Amortize CUDA reductions for small tensors without copying wide weights.
     limit = 2**20
     pending, size = [], 0
     for tensor in group:
         count = tensor.numel()
         if pending and size + count > limit:
-            checks.add(torch.cat(pending), "updated state")
+            yield torch.cat(pending)
             pending, size = [], 0
         if count >= limit:
-            checks.add(tensor, "updated state")
+            yield tensor
         else:
             pending.append(tensor.reshape(-1))
             size += count
     if pending:
-        checks.add(torch.cat(pending), "updated state")
+        yield torch.cat(pending)
 
 
-def _validate_update(
-    model: nn.Module, optimizer: torch.optim.Optimizer, *, cuda: bool
-) -> None:
-    model_state, optimizer_state = model.state_dict(), optimizer.state_dict()
-    if cuda:
-        # Many small tensors otherwise launch one finite reduction each.
-        # Group by dtype as well as device to avoid casts or overflow from
-        # substituting a norm for elementwise finiteness.
-        groups: dict[tuple[torch.device, torch.dtype], list[Tensor]] = {}
-        for tensor in _floating_tensors((model_state, optimizer_state)):
-            groups.setdefault((tensor.device, tensor.dtype), []).append(tensor)
-        checks: dict[torch.device, FiniteChecks] = {}
-        for (device, _), group in groups.items():
-            _check_state_group(checks.setdefault(device, FiniteChecks()), group)
-        try:
-            for device_checks in checks.values():
-                device_checks.validate()
-        except ValueError:
-            # Keep the precise model/optimizer diagnostic on the error path.
-            finite_state(model_state, "updated model")
-            finite_state(optimizer_state, "updated optimizer")
-            raise
-    else:
-        finite_state(model_state, "updated model")
-        finite_state(optimizer_state, "updated optimizer")
+def _validate_states(*states: tuple[object, str]) -> None:
+    checks = defaultdict(FiniteChecks)
+    groups: dict[tuple[torch.device, torch.dtype, str], list[Tensor]] = defaultdict(
+        list
+    )
+    for state, label in states:
+        message = f"{label} contains nonfinite state"
+        for tensor in _floating_tensors(state):
+            if tensor.is_cuda:
+                groups[tensor.device, tensor.dtype, message].append(tensor)
+            else:
+                checks[tensor.device].add(tensor, message)
+    for (device, _, message), group in groups.items():
+        device_checks = checks[device]
+        for chunk in _state_chunks(group):
+            device_checks.add(chunk, message)
+    for device_checks in checks.values():
+        device_checks.validate()
+
+
+def finite_state(value: object, label: str) -> None:
+    _validate_states((value, label))
 
 
 def update(
@@ -201,20 +189,20 @@ def update(
     loss: Tensor,
     maximum: float,
     *,
-    checks: FiniteChecks | None = None,
+    checks: FiniteChecks,
 ) -> Tensor:
-    if checks is None:
-        require_finite(loss, "training loss")
-    else:
-        checks.add(loss, "training loss")
-        checks.validate()
+    checks.add(loss, "training loss must be finite")
+    checks.validate()
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(
         model.parameters(), maximum, error_if_nonfinite=True
     )
     optimizer.step()
-    _validate_update(model, optimizer, cuda=loss.is_cuda)
+    # AdamW updates the slot tensors, not the validated options.
+    _validate_states(
+        (model.state_dict(), "updated model"), (optimizer.state, "updated optimizer")
+    )
     optimizer.zero_grad(set_to_none=True)
     return norm.detach()
 
@@ -228,11 +216,11 @@ def evaluate_rollout(
     batches: OptimizeBatches,
     config: TrainConfig,
 ) -> dict:
-    values, policy_metrics = [], []
-    checks = FiniteChecks()
+    metrics = []
     for positions in torch.arange(len(targets.rows)).split(config.minibatch_size):
         batch = batches.batch(positions, training=False)
-        values.append(critic(batch.states, checks=checks))
+        checks = FiniteChecks()
+        values = critic(batch.states, checks=checks).double()
         if batch.policy is not None:
             policy = batch.policy
             ratio, delta, kl, entropy = policy_terms(
@@ -244,30 +232,29 @@ def evaluate_rollout(
                 checks=checks,
             )
             delta = delta.double()
-            policy_metrics.append(
-                torch.stack(
-                    (
-                        kl.double(),
-                        entropy.double(),
-                        (ratio.sub(1).abs() > config.clip_epsilon).double(),
-                        delta.expm1() - delta,
-                    )
+            values = torch.stack(
+                (
+                    values,
+                    kl.double(),
+                    entropy.double(),
+                    (ratio.sub(1).abs() > config.clip_epsilon).double(),
+                    delta.expm1() - delta,
                 )
             )
-    checks.validate()
-    values = torch.cat(values).cpu().double()
+        checks.validate()
+        # Keep only one minibatch of evaluation diagnostics on the device.
+        metrics.append(values.cpu())
+    metrics = torch.cat(metrics, dim=-1)
+    ppo = metrics.ndim == 2
+    values = metrics[0] if ppo else metrics
     mc = targets.mc.double()
     variance = mc.var(correction=0).item()
     ev = 1 - (mc - values).var(correction=0).item() / variance if variance else None
-    metrics = (
-        torch.cat(policy_metrics, dim=1).cpu().mean(dim=1).tolist()
-        if policy_metrics
-        else [None] * 4
-    )
+    policy_metrics = metrics[1:].mean(dim=1).tolist() if ppo else [None] * 4
     diagnostics = dict(
         zip(
             ("reference_kl", "entropy", "clipping_fraction", "approx_old_new_kl"),
-            metrics,
+            policy_metrics,
             strict=True,
         )
     )
@@ -282,14 +269,12 @@ def _update_metrics(
         return [], 0.0
     # Read all minibatches together, but keep Python's original accumulation
     # order and sample weighting (the last minibatch can be short).
-    stats = torch.stack(
-        [torch.stack((norm, loss)) for norm, loss, _ in updates]
-    ).tolist()
-    norms, total = [], 0.0
-    for (norm, loss), (_, _, size) in zip(stats, updates, strict=True):
-        norms.append(norm)
+    norms, losses, sizes = zip(*updates, strict=True)
+    stats = torch.stack((*norms, *losses)).tolist()
+    total = 0.0
+    for loss, size in zip(stats[len(norms) :], sizes, strict=True):
         total += loss * size
-    return norms, total
+    return stats[: len(norms)], total
 
 
 def optimize(
@@ -371,8 +356,8 @@ def optimize(
         diagnostics = evaluate_rollout(
             actor, critic, reference, targets, batches, config
         )
-    actor_norms, actor_total = _update_metrics(actor_updates)
-    critic_norms, critic_total = _update_metrics(critic_updates)
+        actor_norms, actor_total = _update_metrics(actor_updates)
+        critic_norms, critic_total = _update_metrics(critic_updates)
     diagnostics.update(
         actor_loss=actor_total / occurrences if ppo else None,
         critic_loss=critic_total / occurrences,
