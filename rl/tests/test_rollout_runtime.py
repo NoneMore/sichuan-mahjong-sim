@@ -41,12 +41,14 @@ def requests(counts):
     )
 
 
-def runtime(actor, device, *, capacity=1):
+def runtime(actor, device, *, capacity=1, cuda_graphs=True):
     device = torch.device(device)
     actor.to(device)
     critic = Critic(actor).to(device)
     generator = torch.Generator(device).manual_seed(21)
-    return RolloutRuntime(actor, critic, device, generator, capacity)
+    return RolloutRuntime(
+        actor, critic, device, generator, capacity, cuda_graphs=cuda_graphs
+    )
 
 
 def snapshot(index):
@@ -56,9 +58,7 @@ def snapshot(index):
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=CUDA)])
 @torch.no_grad()
 def test_eager_and_standalone_are_exact_on_same_inputs_rng(small_model, device):
-    rt = runtime(small_model, device)
-    # Exercise both eager implementations, even on a CUDA host.
-    rt.learner.graphs = rt._history_graphs = None
+    rt = runtime(small_model, device, cuda_graphs=False)
     rt.adopt(snapshot(0), small_model)
     historical = rt.history[snapshot(0)]
     ref_rng = torch.Generator(device).set_state(rt.generator.get_state())

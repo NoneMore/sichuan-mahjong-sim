@@ -13,10 +13,16 @@ import pytest
 import torch
 from mahjong_bc.policy import build_policy
 from mahjong_eval.execution import ExecutionError
-from mahjong_rl import _optimize_batches, cli, profiling, rollout, run
+from mahjong_rl import _optimize_batches, _rollout_runtime, cli, profiling, rollout, run
 from mahjong_rl.config import U64_MAX, TrainConfig
 from mahjong_rl.planning import Snapshot
 from mahjong_rl.recovery import COMMIT_NAME, SNAPSHOT_DIR, read_commit, write_commit
+
+CUDA = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in (":4096:8", ":16:8"),
+    reason="requires CUDA with a deterministic cuBLAS workspace",
+)
 
 
 @pytest.fixture
@@ -146,21 +152,7 @@ def test_atomic_replay_after_optimizer_and_snapshot_publication(
     ).is_file()
 
 
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available()
-                or os.environ.get("CUBLAS_WORKSPACE_CONFIG")
-                not in (":4096:8", ":16:8"),
-                reason="requires CUDA with a deterministic cuBLAS workspace",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=CUDA)])
 def test_nonfinite_adam_state_preserves_ppo_boundary(
     device, tmp_path, bc_checkpoint, small_run, monkeypatch
 ):
@@ -416,22 +408,15 @@ def test_accepts_compatible_best_checkpoint(
 
 
 @pytest.mark.parametrize(
-    "device",
+    ("device", "cuda_graphs"),
     [
-        "cpu",
-        pytest.param(
-            "cuda:0",
-            marks=pytest.mark.skipif(
-                not torch.cuda.is_available()
-                or os.environ.get("CUBLAS_WORKSPACE_CONFIG")
-                not in (":4096:8", ":16:8"),
-                reason="requires CUDA with a deterministic cuBLAS workspace",
-            ),
-        ),
+        pytest.param("cpu", True, id="cpu"),
+        pytest.param("cuda:0", True, marks=CUDA, id="cuda-graphs"),
+        pytest.param("cuda:0", False, marks=CUDA, id="cuda-eager"),
     ],
 )
 def test_profile_window_and_replay_equivalence(
-    tmp_path, bc_checkpoint, small_run, device, monkeypatch
+    tmp_path, bc_checkpoint, small_run, device, cuda_graphs, monkeypatch
 ):
     config = replace(
         small_run,
@@ -439,7 +424,12 @@ def test_profile_window_and_replay_equivalence(
         games_per_iteration=3,
         mode_weights=(1, 1, 1),
         epochs=2,
+        rollout_cuda_graphs=cuda_graphs,
     )
+    if not cuda_graphs:
+        monkeypatch.setattr(
+            _rollout_runtime, "_GraphPool", lambda _: pytest.fail("graphs disabled")
+        )
     monkeypatch.setattr(run, "uuid4", lambda: SimpleNamespace(hex="d" * 32))
     traces = trace_actions(monkeypatch)
     control = tmp_path / "control"

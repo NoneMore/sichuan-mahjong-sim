@@ -365,12 +365,14 @@ class RolloutRuntime:
         device: torch.device,
         generator: torch.Generator,
         history_capacity: int,
+        *,
+        cuda_graphs: bool,
     ) -> None:
         self.padder = _HostPadder(device)
         self.generator = generator
         self._device = device
         self._capacity = history_capacity
-        graphs = _GraphPool(device) if device.type == "cuda" else None
+        graphs = _GraphPool(device) if cuda_graphs and device.type == "cuda" else None
         self._history_graphs = (
             graphs if history_capacity <= _HISTORY_GRAPH_CAP else None
         )

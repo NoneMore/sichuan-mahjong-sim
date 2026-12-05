@@ -98,8 +98,11 @@ class TrainConfig:
     history_capacity: int = 4
     publication_interval: int = 1
     rollout_schedule: Literal["lockstep", "fast_forward"] = "fast_forward"
+    rollout_cuda_graphs: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.rollout_cuda_graphs) is not bool:
+            raise ValueError("rollout_cuda_graphs must be a boolean")
         if not isinstance(self.rollout_schedule, str) or self.rollout_schedule not in (
             "lockstep",
             "fast_forward",

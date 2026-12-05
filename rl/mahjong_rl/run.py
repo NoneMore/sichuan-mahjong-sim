@@ -82,7 +82,12 @@ def _run_iterations(
         torch.autocast(device.type, enabled=False),
     ):
         runtime = RolloutRuntime(
-            models.actor, models.critic, device, streams.sample, config.history_capacity
+            models.actor,
+            models.critic,
+            device,
+            streams.sample,
+            config.history_capacity,
+            cuda_graphs=config.rollout_cuda_graphs,
         )
         for snapshot in tuple(initial_history):
             runtime.adopt(snapshot, initial_history.pop(snapshot))
