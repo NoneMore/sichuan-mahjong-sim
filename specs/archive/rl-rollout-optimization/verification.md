@@ -145,25 +145,12 @@ resumed with a CUDA trace. The prototype passed 162 regression tests.
 | 17 | 2.20% / 16.78% | −0.74% / 3.60% | 6/12 |
 
 Fresh-process timings used three alternating pairs after one warmup iteration
-per process. They had five wins in six Rollout pairs and no clear full-iteration
-improvement. Warm isolation reused the same plan, weights, teacher cache and
+per process. Adoption required exact replay, improvement in all three pairs
+and a median reduction above B/B drift at each seed. The trials had five wins
+in six Rollout pairs and no clear full-iteration improvement. Warm isolation
+reused the same plan, weights, teacher cache and
 initial sampler state on each repetition, without PPO or disk commits. It
 interleaved six B/B pairs with twelve alternating B/C pairs per seed. The
 wait-count reduction did not translate into a stable wall-time improvement.
 The cross-package deferred-selection seam was rolled back; the per-batch pinned
 readback remains.
-
-## Closure
-
-The Change is archived as complete under the revised acceptance gates in
-[spec.md](spec.md#performance-and-parity-gates-rtx-2070-rl-baseline-v1-workload):
-
-- **Fixed-input parity:** Graph outputs match padded eager bit-for-bit (`0.0`);
-  the `5.91e-5` difference against unpadded eager on Baseline v1 weights is
-  inherent FP32 cuBLAS GEMM rounding from bucket padding, and exact-shape Graphs
-  proved infeasible (9% Learner hit rate, 568–594 ms Rollout).
-- **End-to-end and Rollout throughput:** Phase 3 reduces full-iteration wall
-  time by **43.3% / 46.5%** vs. `c070b5b` (3/3 pairs per seed) and brings
-  unprofiled steady-state Rollout to **291 / 297 ms**. Further iteration-time
-  reduction below ~1.6 s is bounded by unmodified Optimize (1.12–1.36 s) and
-  non-goal native/sampling boundaries.

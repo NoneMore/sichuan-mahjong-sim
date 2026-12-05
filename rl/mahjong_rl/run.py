@@ -84,8 +84,7 @@ def _run_iterations(
         runtime = RolloutRuntime(
             models.actor, models.critic, device, streams.sample, config.history_capacity
         )
-        pool = tuple(initial_history)
-        for snapshot in pool:
+        for snapshot in tuple(initial_history):
             runtime.adopt(snapshot, initial_history.pop(snapshot))
         while phase is not None and (
             iteration_limit is None or completed < iteration_limit
@@ -103,7 +102,7 @@ def _run_iterations(
                         ordinal,
                         progress["seed_cursor"],
                         progress["placements"],
-                        pool,
+                        tuple(runtime.history),
                         streams.plan,
                     )
                 with stage("history"):
@@ -127,7 +126,6 @@ def _run_iterations(
                         cache,
                         profiler=measured,
                     )
-                del history
                 with stage("optimize"):
                     metrics = optimize(
                         models.actor,
@@ -162,8 +160,7 @@ def _run_iterations(
                             directory, models.actor, commit, index
                         )
                         runtime.adopt(snapshot, models.actor)
-                        pool = (*pool, snapshot)[-config.history_capacity :]
-                        commit["pool"] = [asdict(snapshot) for snapshot in pool]
+                        commit["pool"] = [asdict(entry) for entry in runtime.history]
                 with stage("commit"):
                     diagnostics = {**rollout.diagnostics, **metrics}
                     commit["iterations"].append(

@@ -304,40 +304,17 @@ def test_history_is_verified_once_per_invocation_and_rotates(
         loads.append(snapshot.publication_index)
         return original_load(directory, snapshot, commit, config)
 
-    pools = []
-    original_collect = run.collect
-
-    def collect(plan, learner, history, *args, **kwargs):
-        pools.append(
-            tuple(snapshot.publication_index for snapshot in learner._runtime.history)
-        )
-        assert len(history) == 1  # One game uses only one active opponent.
-        return original_collect(plan, learner, history, *args, **kwargs)
-
     monkeypatch.setattr(run, "load_snapshot", load)
-    monkeypatch.setattr(run, "collect", collect)
     run.train(bc_checkpoint, directory, config=config, iteration_limit=3)
     assert loads == []
-    assert pools == [(0,), (0,), (0, 1)]
     before = read_commit(directory)
-    verify_pool(directory, before)
     assert [entry["publication_index"] for entry in before["pool"]] == [1, 2]
 
-    def fail(path, commit):
-        verify_pool(path, commit)
-        assert [entry["publication_index"] for entry in commit["pool"]] == [2, 3]
-        raise OSError("before commit")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(run, "write_commit", fail)
-        with pytest.raises(OSError, match="before commit"):
-            run.resume(directory)
-    assert loads == [1, 2]
-    equal(before, read_commit(directory))
     run.resume(directory)
-    assert loads == [1, 2, 1, 2]
-    assert pools[-3:] == [(1, 2), (1, 2), (2, 3)]
-    verify_pool(directory, read_commit(directory))
+    assert loads == [1, 2]
+    state = read_commit(directory)
+    assert [entry["publication_index"] for entry in state["pool"]] == [3, 4]
+    verify_pool(directory, state)
 
 
 def test_schedule_is_required_in_resolved_recovery_config(

@@ -43,14 +43,15 @@ def derive_target_kind(candidate_features: np.ndarray, target: int) -> int:
             f"got {candidate_features.shape}"
         )
     if target < 0 or target >= candidate_features.shape[0]:
-        raise DataError(f"target {target} is outside {candidate_features.shape[0]} candidates")
-    kind_values = np.asarray(candidate_features[target, :ACTION_KIND_WIDTH])
-    selected = kind_values == 1.0
-    if int(np.count_nonzero(selected)) != 1:
+        raise DataError(
+            f"target {target} is outside {candidate_features.shape[0]} candidates"
+        )
+    kinds = np.asarray(candidate_features[target, :ACTION_KIND_WIDTH]).tolist()
+    if kinds.count(1.0) != 1:
         raise DataError(
             "the target candidate does not contain exactly one one-hot action kind"
         )
-    return int(np.argmax(selected))
+    return kinds.index(1.0)
 
 
 @dataclass(frozen=True)

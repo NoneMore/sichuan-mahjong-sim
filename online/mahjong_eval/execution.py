@@ -440,19 +440,52 @@ def execute_games(
     results: dict[str, GameResult] = {}
     next_game = 0
 
+    def check_limit(game: _RunningGame) -> None:
+        if game.decisions == decision_limit:
+            raise game.error(
+                f"decision limit {decision_limit} reached after "
+                f"{game.decisions} accepted decisions"
+            )
+
     def step(game: _RunningGame) -> bool:
-        return _step_game(game, stats, on_decision, on_terminal, results)
+        begin = time.perf_counter() if stats is not None else 0.0
+        try:
+            outcome = game.env.step(game.decision_id, game.index)
+        except Exception as exc:
+            raise game.error(
+                f"environment step failed for candidate index {game.index}", exc
+            ) from exc
+        if stats is not None:
+            stats.step_seconds += time.perf_counter() - begin
+        game.accept(on_decision)
+        if not hasattr(outcome, "end_reason"):
+            game.set_pending(outcome)
+            return True
+        result = game.finish(outcome)
+        if on_terminal is not None:
+            game.notify("terminal", on_terminal, result)
+        results[result.game_id] = result
+        game.env = None
+        return False
 
     def advance(game: _RunningGame) -> bool:
-        return _advance_fast_forward(
-            game, teachers, teacher_cache, stats, decision_limit, step
-        )
+        while True:
+            check_limit(game)
+            if game.count != FORCED_CANDIDATE_COUNT:
+                if game.policy_id not in teachers:
+                    return True
+                selection = (
+                    stats.selections[game.policy_id] if stats is not None else None
+                )
+                _query_teacher(game, teacher_cache, selection)
+            if not step(game):
+                return False
 
     while next_game < len(plan) or running:
         if not fast_forward:
-            # Preserve lockstep's limit check before any refill or selection.
+            # Check survivors before creating any replacement handles.
             for game in running:
-                _check_limit(game, decision_limit)
+                check_limit(game)
         while next_game < len(plan) and len(running) < concurrent_games:
             game = _start_game(
                 plan[next_game], env_factory, decision_limit, trace, stats
@@ -460,88 +493,20 @@ def execute_games(
             next_game += 1
             if not fast_forward or advance(game):
                 running.append(game)
-            del game
 
-        if fast_forward:
-            for game in running:
-                _check_limit(game, decision_limit)
-            if not running:
-                break  # Refill exhausted an entirely forced/Teacher plan.
+        if not running:
+            break  # Refill exhausted an entirely forced/Teacher plan.
         _select_round(running, registry, teachers, teacher_cache, batch_size, stats)
-        # Every choice has been validated before stepping; every neural step
-        # and its callbacks must finish before advancing any surviving game.
-        remaining = []
-        for game in running:
-            if step(game):
-                remaining.append(game)
-            elif fast_forward:
-                game.env = None
-        running = (
-            [game for game in remaining if advance(game)] if fast_forward else remaining
-        )
-        # Do not retain the loop's last handle until the next refill.
-        del game
+        # Finish the validated round and its callbacks before advancing survivors.
+        running = [game for game in running if step(game)]
+        if fast_forward:
+            running = [game for game in running if advance(game)]
 
     total = time.perf_counter() - started if stats is not None else 0.0
     ordered = tuple(results[spec.game_id] for spec in plan)
     return ExecutionResult(
         ordered, stats.finish(ordered, total) if stats is not None else None
     )
-
-
-def _step_game(
-    game: _RunningGame,
-    stats: _RunStats | None,
-    on_decision: Callable[[AcceptedDecision], None] | None,
-    on_terminal: Callable[[GameResult], None] | None,
-    results: dict[str, GameResult],
-) -> bool:
-    begin = time.perf_counter() if stats is not None else 0.0
-    try:
-        outcome = game.env.step(game.decision_id, game.index)
-    except Exception as exc:
-        raise game.error(
-            f"environment step failed for candidate index {game.index}", exc
-        ) from exc
-    if stats is not None:
-        stats.step_seconds += time.perf_counter() - begin
-    game.accept(on_decision)
-    if hasattr(outcome, "end_reason"):
-        result = game.finish(outcome)
-        if on_terminal is not None:
-            game.notify("terminal", on_terminal, result)
-        results[result.game_id] = result
-        return False
-    game.set_pending(outcome)
-    return True
-
-
-def _check_limit(game: _RunningGame, decision_limit: int) -> None:
-    if game.decisions == decision_limit:
-        raise game.error(
-            f"decision limit {decision_limit} reached after "
-            f"{game.decisions} accepted decisions"
-        )
-
-
-def _advance_fast_forward(
-    game: _RunningGame,
-    teachers: set[str],
-    cache: TeacherCache | None,
-    stats: _RunStats | None,
-    decision_limit: int,
-    step: Callable[[_RunningGame], bool],
-) -> bool:
-    while True:
-        if game.count != FORCED_CANDIDATE_COUNT and game.policy_id not in teachers:
-            return True
-        _check_limit(game, decision_limit)
-        if game.count != FORCED_CANDIDATE_COUNT:
-            selection = stats.selections[game.policy_id] if stats is not None else None
-            _query_teacher(game, cache, selection)
-        if not step(game):
-            game.env = None
-            return False
 
 
 def _valid_id(value: object) -> bool:

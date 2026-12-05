@@ -144,9 +144,9 @@ eligible selector rows and batches, teacher queries and timings. Selector counts
 measure calls at the request boundary.
 
 `ExecutionError` stops a run with game and decision context where available.
-A pending decision at the game’s limit stops execution before another
-selector round or a fast-forward step for that decision. Already accepted steps
-and callback effects remain in effect. Callers own recovery and persistence around their callbacks.
+A game left with a pending decision at its limit stops execution before
+refill or another selector round. Already accepted steps and callback effects
+remain in effect. Callers own recovery and persistence around their callbacks.
 
 ## Frozen inference and scheduling
 

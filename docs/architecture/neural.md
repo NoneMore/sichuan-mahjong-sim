@@ -145,7 +145,8 @@ Rollout shares host staging and suit/rank feature preparation. Its
 invocation-local runtime binds verified v3 historical snapshots to reusable
 slots. CUDA Graphs replay bucketed inference for the learner and eligible
 historical slots against live parameter storage, leaving sampling outside
-capture. CPU and out-of-grid batches use eager inference. Trace windows
+capture. CPU and out-of-grid batches use eager inference, as do historical
+opponents when the configured pool exceeds the graph-slot cap. Trace windows
 pre-capture graphs outside the profiler.
 
 [CUDA Optimize staging](../../rl/README.md#recovery-and-diagnostics) preserves

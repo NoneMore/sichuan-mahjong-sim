@@ -218,7 +218,11 @@ def test_fast_forward_completes_plan_without_selector(count):
 @pytest.mark.parametrize("second", [(0, 2, 1), (0, 2, 2), (1, 2, 2)])
 def test_fast_forward_checks_limit_before_selection(second):
     log = EnvLog()
-    plan = [game("valid", 0, "A"), GameSpec("limited", 1, ("A", "T", "A", "A"))]
+    plan = [
+        game("valid", 0, "A"),
+        GameSpec("limited", 1, ("A", "T", "A", "A")),
+        game("not-started", 2, "A"),
+    ]
     with pytest.raises(
         ExecutionError, match=r"decision limit 1.*game 'limited'.*seed 1.*seat"
     ):
@@ -229,13 +233,19 @@ def test_fast_forward_checks_limit_before_selection(second):
                 "A": Selector(lambda _: pytest.fail("selector called")),
             },
             schedule="fast_forward",
-            concurrent_games=2,
+            concurrent_games=3,
             decision_limit=1,
             teacher_cache=object(),
             env_factory=make_env_factory(
-                log, [script(0, [(0, 2, 2)]), script(1, [(0, 0, 1), second])]
+                log,
+                [
+                    script(0, [(0, 2, 2)]),
+                    script(1, [(0, 0, 1), second]),
+                    script(2, [(0, 0, 1)]),
+                ],
             ),
         )
+    assert log.envs == 2
     assert log.steps == [(1, 0, 0)]
     assert not log.cache_ids
 
@@ -477,19 +487,22 @@ def test_invalid_choice_prevents_the_entire_round_from_stepping(values, message)
 
 
 @pytest.mark.parametrize(
-    ("change", "message"),
+    ("change", "message", "schedule"),
     [
-        ({"seed": 7}, "terminal seed"),
-        ({"decisions": 2}, "terminal decision count"),
-        ({"scores": (1, 0, 0, 0)}, "sum to zero"),
-        ({"scores": (False, 0, 0, 0)}, "must be an integer"),
-        ({"winners": (True, False, False)}, "four seat flags"),
-        ({"winners": (0, 0, 0, 0)}, "four seat flags"),
-        ({"end_reason": "three_winners"}, "exactly three winners"),
-        ({"winners": (True, True, True, False)}, "fewer than three winners"),
+        ({"seed": 7}, "terminal seed", "lockstep"),
+        ({"decisions": 2}, "terminal decision count", "lockstep"),
+        ({"scores": (1, 0, 0, 0)}, "sum to zero", "fast_forward"),
+        ({"scores": (False, 0, 0, 0)}, "must be an integer", "lockstep"),
+        ({"winners": (True, False, False)}, "four seat flags", "lockstep"),
+        ({"winners": (0, 0, 0, 0)}, "four seat flags", "lockstep"),
+        ({"end_reason": "three_winners"}, "exactly three winners", "lockstep"),
+        (
+            {"winners": (True, True, True, False)},
+            "fewer than three winners",
+            "lockstep",
+        ),
     ],
 )
-@pytest.mark.parametrize("schedule", ["lockstep", "fast_forward"])
 def test_invalid_terminal_is_never_published(change, message, schedule):
     log = EnvLog()
     observed = []

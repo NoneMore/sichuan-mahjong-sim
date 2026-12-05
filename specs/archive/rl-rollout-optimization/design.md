@@ -139,56 +139,12 @@ profile: ~1,450 ms). End-to-end estimates add fixed Optimize + Commit/Plan
 
 ## Architecture and module seams
 
-```mermaid
-flowchart TD
-    Run["mahjong_rl/run.py<br/>_run_iterations"]
-    RT["mahjong_rl/_rollout_runtime.py<br/>RolloutRuntime (invocation-scoped)"]
-    Pad["Shared Pinned Host Padder"]
-    Pool["Historical slots<br/>(invocation-local weight cache)"]
-    CG["Bucketed CUDAGraph Cache<br/>(shared graph_pool_handle)"]
-    Exec["mahjong_eval/execution.py<br/>execute_games(schedule=...)"]
-    Col["mahjong_rl/rollout.py<br/>Collector.accept / complete"]
-    BC["mahjong_bc/policy.py<br/>internal validated / shared-feature seams"]
-
-    Run -->|"owns lifecycle"| RT
-    Run -->|"passes schedule & selectors"| Exec
-    RT --> Pad
-    RT --> Pool
-    RT --> CG
-    Exec -->|"Learner & P* select()"| RT
-    Exec -->|"on_decision"| Col
-    RT --> BC
-```
-
-### Cross-package boundaries
-
-- **`mahjong_bc` (`python/mahjong_bc/policy.py`)**: follow the existing pattern
-  of internal validated primitives (`_masked_log_softmax`,
-  `_decision_nll_validated`, `_greedy_indices_validated`):
-  - Add an internal encoding method on `_SuitRankEncoder` accepting pre-split
-    `(planes_cl, global_features)` (consumed by both Actor and an internal
-    `Critic` helper) so `mahjong_rl` computes `_suit_rank_features(states)` once
-    per Learner batch without accessing private `.ranks` / `.fuse` attributes.
-  - Add an internal pre-validated scoring path on `CandidatePolicy` (accepting
-    pre-encoded state representations or pre-split features alongside validated
-    `candidates` and `mask`) that skips both duplicate feature splitting and the
-    device-side `bool(mask.any(dim=1).all())` sync when host padding has already
-    validated every row.
-- **`mahjong_eval` (`online/mahjong_eval/execution.py`)**:
-  - Keep `FrozenPolicy` and `SamplingSelector` immutable and unchanged. RL
-    executes its persistent historical slots directly instead of wrapping them
-    in `FrozenPolicy`, eliminating redundant forced-row filtering without
-    changing `mahjong-eval compare`.
-  - Add `schedule` to `execute_games` rather than duplicating the ~250-line
-    execution loop (validation, error context, settlement verification,
-    `decision_limit`, `ExecutionDiagnostics`, `env_factory`) inside `mahjong_rl`.
-- **`mahjong_rl` (`rl/mahjong_rl/_rollout_runtime.py`, `rollout.py`, `run.py`)**:
-  - Encapsulate rollout host staging, active historical slots, and optional
-    CUDA Graphs in one invocation-scoped `RolloutRuntime` owned by
-    `_run_iterations`, while preserving `IterationProfile` rollout sub-stage
-    counters and sections when profiling is enabled. The same historical and
-    Learner paths use eager inference or CUDA Graphs without changing selector
-    wiring.
+RL delegates scheduling to the existing execution kernel so both schedules
+share choice and settlement validation, errors and callbacks. Rollout binds
+history slots directly rather than changing the immutable online
+`FrozenPolicy` API. The Actor and Critic share only suit/rank input preparation,
+not encoder weights. See the [architecture guide](../../../docs/architecture/neural.md#rl-self-play-and-ppo)
+for the adopted component boundaries.
 
 ---
 
@@ -207,10 +163,10 @@ flowchart TD
 - **Coalesced finiteness checks and readbacks**: compute Actor logits and Critic
   values using shared `_suit_rank_features(states)`, then check finiteness per
   row, skipping masked logits. A row with invalid logits gets probabilities
-  from its legal mask, so sampling cannot trigger a runtime error or device
-  assert. The flags share a host readback with the outputs. Learner indices
-  use a separate readback only if they may not fit exactly in float32. On the
-  host, check Actor logits, legal log-probabilities, then Critic values.
+  from its legal mask, so sampling can finish and report the validation error
+  after readback. Learner indices fit exactly in the float32 readback because
+  multinomial limits the number of categories to 2²⁴. On the host, check
+  Actor logits, legal log-probabilities, then Critic values.
 - **Fast `Collector.accept`**: use direct action-kind and Hu column slices
   without intermediate NumPy comparison arrays. Keep every validation and
   store copied read-only arrays.
@@ -253,24 +209,3 @@ flowchart TD
   active pool never grows mid-rollout). Because bucket selection is unchanged
   and only capture timing shifts, traced runs avoid CUPTI capture conflicts
   while remaining bit-exact identical to untraced runs.
-
-### Phase 3: Fast-Forward Lockstep loop
-
-[spec.md](spec.md) defines the observable `"fast_forward"` semantics. Inside
-`execute_games`, factor out `_advance_fast_forward(game, ...)` to advance forced
-and `NativeTeacher` decisions, reuse `_select_round` for the neural round, and
-drop references to any `Env` that terminates during fast-forward before
-refilling the freed concurrency slot.
-
----
-
-## Bucket and slot tuning
-
-Cold capture and memory measurements in [verification.md](verification.md)
-compare four C buckets with a `[32, 128]` grid and measure the eight-slot cap.
-The smaller capture set reduces trace setup cost, but drops relatively little
-peak reserved memory and has no verified steady-state advantage. The
-four-bucket grid and eight-slot cap are retained; bounded exact-shape Graphs
-were also tested to eliminate shape-dependent FP32 GEMM rounding (`5.91e-5` vs.
-unpadded eager), but hit only ~9% of Learner batches and regressed Rollout to
-568–594 ms.

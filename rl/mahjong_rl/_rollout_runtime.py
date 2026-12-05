@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import nullcontext
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -16,12 +15,11 @@ from mahjong_bc.policy import (
     CandidatePolicy,
     _masked_log_softmax,
     _suit_rank_features,
-    _SuitRankEncoder,
 )
 from mahjong_eval.execution import DecisionRequest
 from torch import Tensor
 
-from .model import Critic
+from .model import Critic, frozen
 
 if TYPE_CHECKING:
     from mahjong_eval import Decision
@@ -254,22 +252,19 @@ class _Network:
         self.graphs = graphs
         self.row_grid = _LEARNER_ROWS if critic is not None else _HISTORY_ROWS
         self.buckets: dict[tuple[int, int], _Bucket] = {}
-        self._split = isinstance(actor.state_encoder, _SuitRankEncoder)
 
     def eager(self, inputs: DecisionInputs, section=nullcontext) -> _Scores:
+        # RL uses suit-rank models; only the learner shares features across encoders.
         with section("learner_actor"):
-            features = _suit_rank_features(inputs.states) if self._split else None
-            encoder = self.actor.state_encoder
-            if features is None:
-                encoded = encoder(inputs.states)
-            else:
-                encoded = encoder._encode_features(*features)
+            features = _suit_rank_features(inputs.states)
+            encoded = self.actor.state_encoder._encode_features(*features)
             logits = self.actor._score_encoded(encoded, inputs.candidates, inputs.mask)
             logs = _masked_log_softmax(logits, inputs.mask)
         values = None
         if self.critic is not None:
             with section("learner_critic"):
-                values = self.critic._values(inputs.states, features)
+                encoded = self.critic.state_encoder._encode_features(*features)
+                values = self.critic._value_from_encoded(encoded)
         with section("learner_sample"):
             return _prepare_scores(logits, logs, values, inputs.mask)
 
@@ -383,16 +378,17 @@ class RolloutRuntime:
         self.history: dict[Snapshot, _HistorySelector] = {}
 
     def adopt(self, snapshot: Snapshot, source: CandidatePolicy) -> None:
+        """Take ownership of a verified model, or snapshot the live learner."""
         if len(self.history) == self._capacity:
-            # The same parameter storages back every captured bucket in this slot.
-            oldest = next(iter(self.history))
-            selector = self.history.pop(oldest)
-            actor = selector.network.actor
-            pointers = tuple(p.data_ptr() for p in actor.parameters())
-            actor.load_state_dict(source.state_dict(), assign=False)
-            assert pointers == tuple(p.data_ptr() for p in actor.parameters())
+            # assign=False copies into the storages referenced by captured graphs.
+            selector = self.history.pop(next(iter(self.history)))
+            selector.network.actor.load_state_dict(source.state_dict(), assign=False)
         else:
-            actor = deepcopy(source).to(self._device).eval().requires_grad_(False)
+            actor = (
+                frozen(source)
+                if source is self.learner.actor
+                else source.to(self._device).eval().requires_grad_(False)
+            )
             selector = _HistorySelector(
                 _Network(actor, None, self._history_graphs), self.padder, self.generator
             )
@@ -426,23 +422,19 @@ class RolloutRuntime:
             indices = torch.multinomial(scores.probs, 1, generator=self.generator)
             selected = scores.logs.gather(1, indices).squeeze(1)
         with section("learner_readback"):
+            # multinomial limits columns to 2**24, so float32 preserves indices.
             flags = scores.finite.all(dim=1)
-            if (
-                scores.logs.shape[1] <= 2**24
-            ):  # Every candidate index fits exactly in float32.
-                packed = torch.cat(
-                    (indices.flatten(), selected, values, flags)
-                ).tolist()
-                indices_host = [int(index) for index in packed[:rows]]
-                packed = packed[rows:]
-            else:
-                indices_host = indices.flatten().tolist()
-                packed = torch.cat((selected, values, flags)).tolist()
-            *numbers, actor_ok, log_probs_ok, critic_ok = packed
+            *numbers, actor_ok, log_probs_ok, critic_ok = torch.cat(
+                (indices.flatten(), selected, values, flags)
+            ).tolist()
         if not actor_ok:
             raise ValueError("valid candidate logits must be finite")
         if not log_probs_ok:
             raise ValueError("legal log probabilities must be finite")
         if not critic_ok:
             raise ValueError("Critic values must be finite")
-        return indices_host, numbers[:rows], numbers[rows:]
+        return (
+            [int(index) for index in numbers[:rows]],
+            numbers[rows : 2 * rows],
+            numbers[2 * rows :],
+        )

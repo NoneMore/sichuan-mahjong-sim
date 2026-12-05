@@ -126,11 +126,9 @@ and concurrency. The original BC file is unnecessary after initialization.
 Keep CPU thread settings stable across invocations, for example
 `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` in the environment.
 
-Rollout reuses verified history weights within the invocation. CUDA inference
-uses bucketed CUDA Graphs for the learner and eligible history slots. CPU and
-out-of-grid batches use eager inference; a pool above the graph-slot cap uses
-eager inference for history only. Changing the schedule or concurrency can
-change batching and sampled actions.
+Changing the schedule or concurrency can change batching and sampled actions.
+See the [rollout architecture](../docs/architecture/neural.md#rl-self-play-and-ppo)
+for CUDA Graph and history-cache behavior.
 
 On CUDA, Optimize reuses staged rollout inputs and targets across epochs
 and final evaluation. Above a 128 MiB input and target payload it transfers
@@ -194,8 +192,9 @@ The output directory contains:
   trace export requires an ASCII-only resolved output path.
 
 The measured window excludes initialization, resume validation, and profile
-export. Traced CUDA iterations also pre-capture graphs before measurement. CUDA synchronizes at stage boundaries; rollout and optimize sub-stage
-timers measure host elapsed time, including waits for results, not kernel time.
+export. Traced CUDA iterations also pre-capture graphs before measurement.
+CUDA synchronizes at stage boundaries; sub-stage timers measure host elapsed
+time, including waits for results, not kernel time.
 Use timing without traces to locate slow stages and unprofiled wall time for
 throughput comparisons.
 

@@ -13,13 +13,11 @@ import numpy as np
 import torch
 from mahjong_bc.constants import (
     ACTION_KIND_NAMES,
-    ACTION_KIND_WIDTH,
     CANDIDATE_WIDTH,
     STAGE_NAMES,
     STATE_WIDTH,
 )
-from mahjong_bc.data import pad_decision_inputs
-from mahjong_bc.errors import DataError
+from mahjong_bc.data import derive_target_kind, pad_decision_inputs
 from mahjong_bc.policy import CandidatePolicy
 from mahjong_eval.execution import (
     AcceptedDecision,
@@ -173,16 +171,7 @@ class Collector:
             CANDIDATE_WIDTH,
         ) or not 0 <= stage < len(STAGE_NAMES):
             raise ValueError("learner decision candidate shape or stage is invalid")
-        if index < 0 or index >= decision.candidate_count:
-            raise DataError(
-                f"target {index} is outside {decision.candidate_count} candidates"
-            )
-        kinds = features[index, :ACTION_KIND_WIDTH].tolist()
-        if kinds.count(1.0) != 1:
-            raise DataError(
-                "the target candidate does not contain exactly one one-hot action kind"
-            )
-        kind = kinds.index(1.0)
+        kind = derive_target_kind(features, index)
         category = "forced" if event.forced else "eligible"
         self.stages[category][STAGE_NAMES[stage]] += 1
         self.action_kinds[category][ACTION_KIND_NAMES[kind]] += 1

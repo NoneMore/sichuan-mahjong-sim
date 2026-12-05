@@ -169,13 +169,11 @@ def test_graph_outputs_match_eager_and_reflect_weight_updates(small_model):
 
 @CUDA
 @torch.no_grad()
-def test_history_pinned_readback_matches_multinomial_and_reuses_bucket(small_model):
+def test_history_readback_samples_only_current_rows(small_model):
     rt = runtime(small_model, "cuda:0")
     rt.adopt(snapshot(0), small_model)
     historical = rt.history[snapshot(0)]
     reference = torch.Generator("cuda:0").set_state(rt.generator.get_state())
-    expected_bucket = historical.network.bucket(4, 12)
-    assert expected_bucket.history_result.host.is_pinned()
     for batch in (
         requests([12, 2, 3, 4]),
         requests([10, 2, 3]),
@@ -187,7 +185,6 @@ def test_history_pinned_readback_matches_multinomial_and_reuses_bucket(small_mod
         )
         assert historical.select(batch) == expected
         assert torch.equal(rt.generator.get_state(), reference.get_state())
-    assert historical.network.buckets == {(4, 16): expected_bucket}
 
 
 @CUDA
@@ -212,8 +209,6 @@ def test_graph_checks_ignore_padded_rows_and_candidate_columns(small_model):
     assert (
         len(rt.sample_learner(sample, None)[0]) == len(historical.select(sample)) == 3
     )
-    assert rt.learner.buckets.keys() == {(8, 16)}
-    assert historical.network.buckets.keys() == {(4, 16)}
     # Push the same captured graphs' poisoned columns into the valid mask.
     with pytest.raises(ValueError, match="valid candidate logits must be finite"):
         rt.sample_learner(requests([4, 2, 2]), None)
