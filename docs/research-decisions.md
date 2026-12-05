@@ -108,6 +108,27 @@ gates conflicted. Adoption requires a newly fixed complete performance study.
 
 ## Decisions against the tested candidates
 
+### PPO round-level history waits
+
+**Hypothesis.** Enqueue consecutive historical CUDA batches in a neural
+round, preserving policy order, batch shapes, and one sampling call per
+batch. Use separate pinned buffers and wait once per group instead of once
+per batch, without changing the learner, eager fallback, or game steps.
+
+**Method and acceptance.** Freeze the prior pinned per-batch path and the
+candidate. Compare on the two RL Baseline v1 full-pool anchors, timing two
+complete Rollouts after one warmup PPO iteration in each fresh process.
+Require exact traces, tensors, and RNG, then require all three alternating
+pairs to improve and their median to exceed the B/B drift at both seeds.
+Use separate traces to attribute CUDA waits. A warm comparison with the same
+plan, weights, cache, and sampler state isolates Rollout from Optimize and
+startup. See “Same-round history waits” in the
+[verification record](../specs/active/rl-rollout-optimization/verification.md).
+
+**Decision.** Retain per-batch pinned readback. The tested kernel seam reduced
+waits but did not give a stable wall-time gain; warming one process did not
+produce a consistent effect across seeds.
+
 ### Batch Needed-mask bidirectional sensitivity
 
 **Hypothesis.** Joint forward/reverse co-occurrence analysis can replace

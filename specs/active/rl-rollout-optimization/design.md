@@ -3,7 +3,8 @@
 [spec.md](spec.md) defines the observable contracts, configuration changes, and
 acceptance gates. This document records the measurement baseline, evaluated
 alternatives, cross-package architecture, and internal mechanisms that support
-those contracts.
+those contracts. [verification.md](verification.md) records the implementation
+measurements and acceptance results.
 
 ## Measurement baseline and root causes
 
@@ -143,7 +144,7 @@ flowchart TD
     Run["mahjong_rl/run.py<br/>_run_iterations"]
     RT["mahjong_rl/_rollout_runtime.py<br/>RolloutRuntime (invocation-scoped)"]
     Pad["Shared Pinned Host Padder"]
-    Pool["HistoryPool<br/>(in-memory cache + persistent GPU slots)"]
+    Pool["Historical slots<br/>(invocation-local weight cache)"]
     CG["Bucketed CUDAGraph Cache<br/>(shared graph_pool_handle)"]
     Exec["mahjong_eval/execution.py<br/>execute_games(schedule=...)"]
     Col["mahjong_rl/rollout.py<br/>Collector.accept / complete"]
@@ -174,10 +175,10 @@ flowchart TD
     device-side `bool(mask.any(dim=1).all())` sync when host padding has already
     validated every row.
 - **`mahjong_eval` (`online/mahjong_eval/execution.py`)**:
-  - Keep `FrozenPolicy` and `SamplingSelector` immutable and unchanged; RL's
-    `HistoryPool` executes its persistent GPU slots directly instead of wrapping
-    them in `FrozenPolicy`, eliminating `FrozenPolicy._select_indices` from RL's
-    rollout path without touching `mahjong-eval compare`.
+  - Keep `FrozenPolicy` and `SamplingSelector` immutable and unchanged. RL
+    executes its persistent historical slots directly instead of wrapping them
+    in `FrozenPolicy`, eliminating redundant forced-row filtering without
+    changing `mahjong-eval compare`.
   - Add `schedule` to `execute_games` rather than duplicating the ~250-line
     execution loop (validation, error context, settlement verification,
     `decision_limit`, `ExecutionDiagnostics`, `env_factory`) inside `mahjong_rl`.
@@ -185,10 +186,9 @@ flowchart TD
   - Encapsulate rollout host staging, active historical slots, and optional
     CUDA Graphs in one invocation-scoped `RolloutRuntime` owned by
     `_run_iterations`, while preserving `IterationProfile` rollout sub-stage
-    counters and sections when profiling is enabled. Phase 1 uses
-    `RolloutRuntime`'s shared pinned padder and `HistoryPool` slots eagerly;
-    Phase 2 attaches CUDA Graphs to the exact same slots without changing
-    `run.py` or selector wiring.
+    counters and sections when profiling is enabled. The same historical and
+    Learner paths use eager inference or CUDA Graphs without changing selector
+    wiring.
 
 ---
 
@@ -200,30 +200,24 @@ flowchart TD
   `candidates`, and `mask` (growing lazily if a batch exceeds initial capacity),
   copies each `decision.state` and `decision.candidate_features` directly via
   `.numpy()` views, clears only used padding slices, validates non-empty
-  candidate counts on host, and copies to CUDA with `non_blocking=True`. One
-  padder serves Learner and all Historical slots safely because `execute_games`
-  is synchronous.
+  candidate counts on host, and copies to CUDA with `non_blocking=True`.
+  Graph batches are staged at their bucket shape so all copies are contiguous.
+  Synchronous execution and the blocking readback make the buffers reusable
+  before the next Learner or historical batch.
 - **Coalesced finiteness checks and readbacks**: compute Actor logits and Critic
-  values using shared `_suit_rank_features(states)`, then evaluate valid-slice
-  finiteness flags on device (`(torch.isfinite(logits) | ~mask).all()`,
-  `torch.isfinite(values).all()`) without synchronizing yet. Before calling
-  `torch.multinomial`, guard `probs = torch.where(logits_ok, logs.exp(), mask.to(logs.dtype))`
-  so valid batches remain bit-exact while non-finite logits never trigger a raw
-  `multinomial` `RuntimeError` or CUDA device-side assert. Pack the finiteness
-  flags with the output readback so each Learner batch takes at most two D2H
-  syncs (`indices` + packed `[selected, values, actor_ok, critic_ok]`) and each
-  Historical batch takes one (packed `[indices, hist_ok]`). On the host, check
-  Actor finiteness before Critic finiteness and raise `ValueError` with the
-  existing `"valid candidate logits must be finite"` / `"Critic values must be
-  finite"` messages (do not reuse `legal_log_probs(..., checks=checks)`'s
-  `"legal log probabilities"` message on the rollout path).
-- **Fast `Collector.accept`**: replace generic `derive_target_kind` and
-  `np.any(features[:, HU] == 1)` array allocations with direct float32 slice
-  checks while preserving copied read-only arrays and all validation errors.
-- **HistoryPool**: `resume()` passes its already-validated `LoadedCheckpoint`
-  objects into `_run_iterations`; `train()` and PPO `publish_snapshot()` copy
-  `models.actor` weights into the assigned persistent slot via `param.copy_()`
-  under `torch.no_grad()` after disk publication succeeds.
+  values using shared `_suit_rank_features(states)`, then check finiteness per
+  row, skipping masked logits. A row with invalid logits gets probabilities
+  from its legal mask, so sampling cannot trigger a runtime error or device
+  assert. The flags share a host readback with the outputs. Learner indices
+  use a separate readback only if they may not fit exactly in float32. On the
+  host, check Actor logits, legal log-probabilities, then Critic values.
+- **Fast `Collector.accept`**: use direct action-kind and Hu column slices
+  without intermediate NumPy comparison arrays. Keep every validation and
+  store copied read-only arrays.
+- **History slots**: resume verifies the active pool from disk and passes the
+  loaded weights to `_run_iterations`. Initial and PPO publications bind
+  weights only after successful file publication. Rotating the pool reuses
+  the evicted slot's parameter storage rather than reloading snapshots.
 
 ### Phase 2: Persistent-slot CUDA Graphs
 
@@ -235,23 +229,23 @@ flowchart TD
     falling back to Phase 1 eager when outside bounds, on CPU, or (for
     historical slots) when `history_capacity` exceeds `RolloutRuntime`'s
     internal graph-slot cap (default `8`, not a `TrainConfig` field).
-- **Shared memory pool**: pass one `torch.cuda.graph_pool_handle()` to all
-  captured graphs in `RolloutRuntime` so activation memory is bounded by a
-  single peak bucket rather than scaling with `slots * buckets`.
-- **Padding-row isolation**: zero `states[b:B_bucket]` and
-  `candidates[b:B_bucket]` and set `mask[b:B_bucket, 0] = True` before replay
-  (preventing `log_softmax` over all `-inf` rows from generating `NaN`), while
-  running the guarded finiteness checks and `torch.multinomial` exclusively on
-  `[:b, :max_c]` outside the graph for both Learner and Historical slots.
-- **Capture mode & pointer stability**: allocate static graph I/O tensors
-  outside `torch.inference_mode()` and capture under `torch.no_grad()` so
-  `requires_grad=True` parameters on `Actor`/`Critic` never encounter
-  `InferenceMode` tensor restrictions. `AdamW(foreach=False, fused=False)` and
-  `param.copy_()` preserve parameter `data_ptr()` across iterations; assert
-  pointer stability when binding slots.
-- **Profiler capture strategy**: `HistoryPool` binds persistent slots lazily as
-  active pool entries are populated (`len(pool) <= history_capacity`), and
-  normal runs capture buckets lazily on first hit so short invocations only pay
+- **Shared activation pool**: use one `torch.cuda.graph_pool_handle()` for
+  temporary allocations. Inputs and retained outputs live outside the pool,
+  so graphs can replay serially in any order without overwriting another
+  bucket's live data.
+- **Padding isolation**: zero dummy rows and mark their first candidate legal
+  to keep log-softmax well-defined. The graph computes guarded probabilities
+  and per-row validity flags using the staged legal mask. After replay, the
+  selector reduces flags over real rows and calls `torch.multinomial` on
+  `[:b, :max_c]`. The historical selector writes indices with `out=` into the
+  same device buffer as the graph's validity flags and copies both to pinned
+  host memory. This avoids per-batch packing without moving RNG into capture.
+- **Capture mode & pointer stability**: allocate static I/O tensors outside
+  `torch.inference_mode()` and capture under `torch.no_grad()` on a shared,
+  warmed side stream without clearing allocator caches for each bucket. AdamW
+  and in-place historical slot updates preserve parameter addresses.
+- **Profiler capture strategy**: active historical slots bind as snapshots
+  enter the pool, and normal runs capture buckets lazily on first hit so short invocations only pay
   for encountered shapes. Right before entering any traced iteration
   (`measured.trace is not None`), call `RolloutRuntime.ensure_captured()`
   *outside* `measured.measure()` to pre-capture any uncaptured buckets in the
@@ -270,12 +264,11 @@ refilling the freed concurrency slot.
 
 ---
 
-## Remaining implementation-time tuning uncertainties
+## Bucket and slot tuning
 
-- **`C`-bucket granularity vs. cold-capture latency (Phase 2):** measure cold
-  capture time and VRAM for 4 `C` buckets `(16, 32, 64, 128)` vs coarser 2–3
-  `C` buckets (e.g. `(32, 128)`) on RTX 2070 before freezing the bucket table,
-  especially for traced invocations that pre-capture the full grid.
-- **Graph-slot cap (`history_capacity`):** confirm whether a default cap of `8`
-  persistent graph slots leaves comfortable VRAM headroom alongside Optimize's
-  `128 MiB` staging cap on 8 GB GPUs.
+Cold capture and memory measurements in [verification.md](verification.md)
+compare four C buckets with a `[32, 128]` grid and measure the eight-slot cap.
+The smaller capture set reduces trace setup cost, but drops relatively little
+peak reserved memory and has no verified steady-state advantage. Keep the
+four-bucket grid and eight-slot cap while investigating the fixed-input
+log-probability limit.

@@ -89,7 +89,8 @@ one game of each mode per iteration.
 | --- | --- | --- |
 | `run_seed`, `train_seed_start` | 7, 0 | Unsigned 64-bit RNG seed and first seed to scan for the native train split |
 | `games_per_iteration`, `mode_weights` | 8, `[50, 25, 25]` | Whole-game count and weights for 4N, 2N2P, 2N2T in that order |
-| `concurrent_games`, `batch_size` | 6, 64 | Active native handles and maximum inference batch size |
+| `concurrent_games`, `batch_size` | 64, 64 | Active native handles and maximum inference batch size |
+| `rollout_schedule` | `fast_forward` | Advance forced and native Teacher turns between inference rounds, or use `lockstep` to advance every active game once per round. |
 | `decision_limit`, `teacher_cache_bytes` | 10,000, 0 | Accepted decisions per game and native shared cache budget in bytes. Zero disables the cache. Positive budgets must fit the native cache. |
 | `device` | `cpu` | `cpu` or `cuda[:index]`. A CUDA alias resolves to an explicit device at initialization. |
 | `warmup_iterations`, `ppo_iterations` | 1, 2 | Committed iterations in each phase |
@@ -120,10 +121,16 @@ Use one writer per run directory on a local filesystem. A failure before
 the next commit leaves the previous commit authoritative. Resume repeats
 the uncommitted iteration and verifies current source content, dependency
 versions, runtime settings, active snapshot byte hashes and collection cursors
-before starting collection. The original BC file is unnecessary after
-initialization.
+before starting collection. The saved configuration pins the rollout schedule
+and concurrency. The original BC file is unnecessary after initialization.
 Keep CPU thread settings stable across invocations, for example
 `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` in the environment.
+
+Rollout reuses verified history weights within the invocation. CUDA inference
+uses bucketed CUDA Graphs for the learner and eligible history slots. CPU and
+out-of-grid batches use eager inference; a pool above the graph-slot cap uses
+eager inference for history only. Changing the schedule or concurrency can
+change batching and sampled actions.
 
 On CUDA, Optimize reuses staged rollout inputs and targets across epochs
 and final evaluation. Above a 128 MiB input and target payload it transfers
@@ -166,15 +173,16 @@ The output directory contains:
   and configuration at invocation start, plus compatibility identity and the
   requested window.
 - `iteration-NNNNNN.json`: wall time and throughput for the committed
-  iteration, with a breakdown of planning, history loading, rollout, model
+  iteration, with a breakdown of planning, history selection, rollout, model
   update, snapshot publication (when applicable), and recovery commit. The
   `execution` section gives environment reset/step time and per-policy
   selection time, inference rows/batches, and teacher queries. Mean inference
   batch size is `selector_rows / selector_batches` when batches are present.
   The `rollout` section breaks down learner inference and trajectory
   collection and totals selection time, rows and batches across historical
-  opponents. Learner candidate counts cover only decisions with more than one
-  legal action.
+  opponents. Learner candidate counts cover decisions with more than one legal
+  action; the padded count includes graph bucket padding. Graph replay runs
+  both models and is attributed to `learner_actor_seconds`.
   The `optimize` section reports target preparation, rollout staging,
   collation, Actor/Critic updates and evaluation (including diagnostic reads).
   `staged_rollout_bytes` counts the resident payload, or zero without staging.
@@ -186,7 +194,7 @@ The output directory contains:
   trace export requires an ASCII-only resolved output path.
 
 The measured window excludes initialization, resume validation, and profile
-export. CUDA synchronizes at stage boundaries; rollout and optimize sub-stage
+export. Traced CUDA iterations also pre-capture graphs before measurement. CUDA synchronizes at stage boundaries; rollout and optimize sub-stage
 timers measure host elapsed time, including waits for results, not kernel time.
 Use timing without traces to locate slow stages and unprofiled wall time for
 throughput comparisons.

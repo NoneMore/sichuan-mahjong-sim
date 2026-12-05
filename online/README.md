@@ -120,11 +120,17 @@ Encoding v1. Return one local integer candidate index or `Choice(index,
 metadata)` per request in batch order. A single-candidate decision uses
 index zero and bypasses selection, teacher queries and sampling.
 
-The kernel fills and refills handles in plan order. Each round visits teacher
-groups first, then ordinary policy groups. Within each tier the first pending
-request in active game order determines group order. Ordinary chunks follow
-that order and filter forced rows after chunking. The kernel validates every
-choice before stepping each originating handle in active game order.
+The kernel fills and refills handles in plan order. With the default
+`schedule="lockstep"`, rounds visit teacher groups first, then ordinary policy
+groups, in first-seen order within each tier. Ordinary chunks filter forced
+rows after chunking. `mahjong-eval compare` uses this schedule.
+
+With `schedule="fast_forward"`, each newly started game advances through
+forced and native Teacher turns until it finishes or needs an ordinary selector.
+Finished games free slots for immediate refill. Neural rounds batch remaining
+requests by policy in first-seen order. All neural steps and callbacks run in
+active game order before survivors advance through forced and Teacher turns
+again. Either schedule validates every round choice before the first round step.
 
 `on_decision(event)` receives the accepted index, forced flag, optional choice
 metadata and pre-action request after a successful step. The request carries
@@ -138,9 +144,9 @@ eligible selector rows and batches, teacher queries and timings. Selector counts
 measure calls at the request boundary.
 
 `ExecutionError` stops a run with game and decision context where available.
-If a game still has a pending decision at its limit, execution stops before
-another round of selection. Already accepted steps and callback effects remain
-in effect. Callers own recovery and persistence around their callbacks.
+A pending decision at the game’s limit stops execution before another
+selector round or a fast-forward step for that decision. Already accepted steps
+and callback effects remain in effect. Callers own recovery and persistence around their callbacks.
 
 ## Frozen inference and scheduling
 
@@ -151,8 +157,8 @@ snapshots. `inference.SamplingSelector(policy, generator=generator)` samples the
 legal-mask softmax at temperature 1 with a caller-supplied `torch.Generator`
 on the policy device. Frozen inference runs in eval mode without gradients and
 rejects nonfinite valid logits. Greedy ties use canonical candidate order.
-Sampling replay requires identical policy and generator states, plan, batching
-and deterministic execution conditions, including device and dependencies.
+Sampling replay requires identical policy and generator states, plan, schedule,
+batching and deterministic execution conditions, including device and dependencies.
 
 `scheduler.run_games(specs, neural=..., teacher_cache=...)` adapts the same
 kernel to `scheduler.GameSpec(seed, neural_seats)` for 2N2T comparison. It

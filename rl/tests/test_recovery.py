@@ -84,9 +84,11 @@ def fail_collection(*args, **kwargs):
     raise RuntimeError("injected collection failure")
 
 
+@pytest.mark.parametrize("schedule", ["lockstep", "fast_forward"])
 def test_atomic_replay_after_optimizer_and_snapshot_publication(
-    tmp_path, bc_checkpoint, small_run, monkeypatch
+    tmp_path, bc_checkpoint, small_run, monkeypatch, schedule
 ):
+    small_run = replace(small_run, rollout_schedule=schedule)
     initial = tmp_path / "initial"
     with monkeypatch.context() as patch:
         patch.setattr(run, "collect", fail_collection)
@@ -290,6 +292,76 @@ def test_reject_bad_artifacts_source_runtime_and_state_before_collection(
         run.resume(directory)
 
 
+def test_history_is_verified_once_per_invocation_and_rotates(
+    tmp_path, bc_checkpoint, small_run, monkeypatch
+):
+    directory = tmp_path / "history"
+    config = replace(small_run, history_capacity=2, ppo_iterations=4)
+    original_load = run.load_snapshot
+    loads = []
+
+    def load(directory, snapshot, commit, config):
+        loads.append(snapshot.publication_index)
+        return original_load(directory, snapshot, commit, config)
+
+    pools = []
+    original_collect = run.collect
+
+    def collect(plan, learner, history, *args, **kwargs):
+        pools.append(
+            tuple(snapshot.publication_index for snapshot in learner._runtime.history)
+        )
+        assert len(history) == 1  # One game uses only one active opponent.
+        return original_collect(plan, learner, history, *args, **kwargs)
+
+    monkeypatch.setattr(run, "load_snapshot", load)
+    monkeypatch.setattr(run, "collect", collect)
+    run.train(bc_checkpoint, directory, config=config, iteration_limit=3)
+    assert loads == []
+    assert pools == [(0,), (0,), (0, 1)]
+    before = read_commit(directory)
+    verify_pool(directory, before)
+    assert [entry["publication_index"] for entry in before["pool"]] == [1, 2]
+
+    def fail(path, commit):
+        verify_pool(path, commit)
+        assert [entry["publication_index"] for entry in commit["pool"]] == [2, 3]
+        raise OSError("before commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run, "write_commit", fail)
+        with pytest.raises(OSError, match="before commit"):
+            run.resume(directory)
+    assert loads == [1, 2]
+    equal(before, read_commit(directory))
+    run.resume(directory)
+    assert loads == [1, 2, 1, 2]
+    assert pools[-3:] == [(1, 2), (1, 2), (2, 3)]
+    verify_pool(directory, read_commit(directory))
+
+
+def test_schedule_is_required_in_resolved_recovery_config(
+    tmp_path, bc_checkpoint, small_run, monkeypatch
+):
+    directory = tmp_path / "config"
+    run.train(
+        bc_checkpoint,
+        directory,
+        config=replace(small_run, rollout_schedule="lockstep"),
+        iteration_limit=1,
+    )
+    state = read_commit(directory)
+    assert state["config"]["rollout_schedule"] == "lockstep"
+    run.resume(directory)
+    state = read_commit(directory)
+    assert state["config"]["rollout_schedule"] == "lockstep"
+    monkeypatch.setattr(run, "collect", fail_collection)
+    del state["config"]["rollout_schedule"]
+    write_commit(directory, state)
+    with pytest.raises(ValueError, match="resolved configuration"):
+        run.resume(directory)
+
+
 def test_rejects_incompatible_checkpoints_and_execution_failure_is_uncommitted(
     tmp_path, bc_checkpoint, small_run
 ):
@@ -366,13 +438,48 @@ def test_accepts_compatible_best_checkpoint(
     equal(small_model.state_dict(), state["models"]["actor"])
 
 
-def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_run):
-    config = replace(small_run, games_per_iteration=3, mode_weights=(1, 1, 1), epochs=2)
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda:0",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available()
+                or os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+                not in (":4096:8", ":16:8"),
+                reason="requires CUDA with a deterministic cuBLAS workspace",
+            ),
+        ),
+    ],
+)
+def test_profile_window_and_replay_equivalence(
+    tmp_path, bc_checkpoint, small_run, device, monkeypatch
+):
+    config = replace(
+        small_run,
+        device=device,
+        games_per_iteration=3,
+        mode_weights=(1, 1, 1),
+        epochs=2,
+    )
+    monkeypatch.setattr(run, "uuid4", lambda: SimpleNamespace(hex="d" * 32))
+    traces = trace_actions(monkeypatch)
     control = tmp_path / "control"
     profiled = tmp_path / "profiled"
-    start = run.train(bc_checkpoint, control, config=config, iteration_limit=1)
-    shutil.copytree(control, profiled)
-    run.resume(control, ppo_iterations=2)
+    timing_only = tmp_path / "timing"
+    run.train(bc_checkpoint, control, config=replace(config, ppo_iterations=2))
+    expected_traces = traces[:]
+    traces.clear()
+    start = run.train(bc_checkpoint, profiled, config=config, iteration_limit=1)
+    shutil.copytree(profiled, timing_only)
+    run.resume(
+        timing_only,
+        ppo_iterations=2,
+        profiling=profiling.ProfileOptions(tmp_path / "timing-profile"),
+    )
+    assert traces == expected_traces
+    traces[:] = traces[:1]
 
     output = tmp_path / "profile"
     args = [
@@ -393,6 +500,8 @@ def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_ru
     ]
     assert cli.main(args) == 0
     expected, actual = read_commit(control), read_commit(profiled)
+    assert traces == expected_traces
+    equal(logical_state(expected), logical_state(read_commit(timing_only)))
     equal(logical_state(expected), logical_state(actual))
     verify_pool(profiled, actual)
 
@@ -417,12 +526,16 @@ def test_profile_window_and_replay_equivalence(tmp_path, bc_checkpoint, small_ru
         <= rollout_profile["learner_padded_candidates"]
     )
     history = [
-        stats for policy, stats in execution["policies"].items() if policy not in {"N", "T"}
+        stats
+        for policy, stats in execution["policies"].items()
+        if policy not in {"N", "T"}
     ]
     assert rollout_profile["history_policies"] == len(history) > 0
-    assert rollout_profile["history_batches"] == sum(
-        stats["selector_batches"] for stats in history
-    ) > 0
+    assert (
+        rollout_profile["history_batches"]
+        == sum(stats["selector_batches"] for stats in history)
+        > 0
+    )
     assert rollout_profile["history_rows"] == sum(
         stats["selector_rows"] for stats in history
     )

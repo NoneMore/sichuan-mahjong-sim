@@ -6,6 +6,7 @@ import math
 import sys
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
+from typing import Literal
 
 import mahjong_eval
 import torch
@@ -74,7 +75,7 @@ class TrainConfig:
     train_seed_start: int = 0
     games_per_iteration: int = 8
     mode_weights: tuple[float, float, float] = (50, 25, 25)
-    concurrent_games: int = 6
+    concurrent_games: int = 64
     batch_size: int = 64
     decision_limit: int = field(
         default_factory=lambda: mahjong_eval.DEFAULT_DECISION_LIMIT
@@ -96,8 +97,14 @@ class TrainConfig:
     huber_delta: float = 1.0
     history_capacity: int = 4
     publication_interval: int = 1
+    rollout_schedule: Literal["lockstep", "fast_forward"] = "fast_forward"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.rollout_schedule, str) or self.rollout_schedule not in (
+            "lockstep",
+            "fast_forward",
+        ):
+            raise ValueError("rollout_schedule must be lockstep or fast_forward")
         for name in ("run_seed", "train_seed_start"):
             integer(getattr(self, name), name, 0, U64_MAX)
         integer(self.decision_limit, "decision_limit", 1, U64_MAX)

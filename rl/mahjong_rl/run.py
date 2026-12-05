@@ -11,10 +11,11 @@ import mahjong_eval
 import torch
 from mahjong_bc.checkpoint import save_checkpoint
 from mahjong_bc.constants import ROLE_POLICY, SPLIT_ALGORITHM
-from mahjong_eval.inference import FrozenPolicy, SamplingSelector
+from mahjong_bc.policy import CandidatePolicy
 
+from ._rollout_runtime import RolloutRuntime
 from .config import TrainConfig, integer
-from .planning import MIXED_MODES, PlannedGame, Snapshot, build_plan
+from .planning import MIXED_MODES, Snapshot, build_plan
 from .profiling import InvocationProfile, ProfileOptions
 from .recovery import (
     COMMIT_NAME,
@@ -52,33 +53,15 @@ def _phase(progress: dict, config: TrainConfig) -> str | None:
     return None
 
 
-def _history_selectors(
-    directory: Path,
-    plan: list[PlannedGame],
-    pool: tuple[Snapshot, ...],
-    commit: dict,
-    config: TrainConfig,
-    sampling: torch.Generator,
-) -> dict[str, SamplingSelector]:
-    needed = {item.opponent for item in plan if item.opponent is not None}
-    history = {}
-    for snapshot in pool:
-        if snapshot in needed:
-            loaded = load_snapshot(directory, snapshot, commit, config)
-            policy = FrozenPolicy.from_loaded(loaded, config.device)
-            history[snapshot.policy_id] = SamplingSelector(policy, generator=sampling)
-    return history
-
-
 def _run_iterations(
     directory: Path,
     commit: dict,
     config: TrainConfig,
-    pool: tuple[Snapshot, ...],
     models: Models,
     streams: Streams,
     iteration_limit: int | None,
     profiler: InvocationProfile | None,
+    initial_history: dict[Snapshot, CandidatePolicy],
 ) -> dict:
     if profiler is not None:
         profiler.write_plan(commit, iteration_limit)
@@ -98,12 +81,20 @@ def _run_iterations(
         torch.device("cpu"),
         torch.autocast(device.type, enabled=False),
     ):
+        runtime = RolloutRuntime(
+            models.actor, models.critic, device, streams.sample, config.history_capacity
+        )
+        pool = tuple(initial_history)
+        for snapshot in pool:
+            runtime.adopt(snapshot, initial_history.pop(snapshot))
         while phase is not None and (
             iteration_limit is None or completed < iteration_limit
         ):
             ordinal = progress["version"] + 1
             measured = profiler.select(completed + 1) if profiler is not None else None
             stage = measured.stage if measured is not None else nullcontext
+            if measured is not None and measured.trace is not None:
+                runtime.ensure_captured()
             with measured.measure() if measured is not None else nullcontext():
                 with stage("plan"):
                     plan, seed_cursor, placements = build_plan(
@@ -116,9 +107,7 @@ def _run_iterations(
                         streams.plan,
                     )
                 with stage("history"):
-                    history = _history_selectors(
-                        directory, plan, pool, commit, config, streams.sample
-                    )
+                    history = runtime.history_selectors(plan)
                 with stage("rollout"):
                     learner = LearnerSelector(
                         models.actor,
@@ -127,6 +116,7 @@ def _run_iterations(
                         streams.sample,
                         ordinal,
                         profiler=measured,
+                        runtime=runtime,
                     )
                     rollout, execution = collect(
                         plan,
@@ -171,6 +161,7 @@ def _run_iterations(
                         snapshot = publish_snapshot(
                             directory, models.actor, commit, index
                         )
+                        runtime.adopt(snapshot, models.actor)
                         pool = (*pool, snapshot)[-config.history_capacity :]
                         commit["pool"] = [asdict(snapshot) for snapshot in pool]
                 with stage("commit"):
@@ -243,7 +234,14 @@ def train(
     commit["pool"] = [asdict(p0)]
     write_commit(directory, commit)
     return _run_iterations(
-        directory, commit, config, (p0,), models, streams, iteration_limit, profiler
+        directory,
+        commit,
+        config,
+        models,
+        streams,
+        iteration_limit,
+        profiler,
+        {p0: models.actor},
     )
 
 
@@ -264,8 +262,10 @@ def resume(
     try:
         pool = validate_commit(commit, config)
         models = Models.restore(commit, config)
-        for snapshot in pool:
-            load_snapshot(directory, snapshot, commit, config)
+        initial_history = {
+            snapshot: load_snapshot(directory, snapshot, commit, config).model
+            for snapshot in pool
+        }
         streams = Streams.create(config)
         streams.restore(commit["rng"])
     except (TypeError, KeyError, AttributeError, IndexError, OverflowError) as exc:
@@ -289,7 +289,14 @@ def resume(
         commit["config"] = extended.to_dict()
         write_commit(directory, commit)
     return _run_iterations(
-        directory, commit, extended, pool, models, streams, iteration_limit, profiler
+        directory,
+        commit,
+        extended,
+        models,
+        streams,
+        iteration_limit,
+        profiler,
+        initial_history,
     )
 
 
