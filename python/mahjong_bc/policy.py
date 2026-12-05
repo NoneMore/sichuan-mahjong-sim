@@ -134,7 +134,9 @@ class _SuitRankEncoder(nn.Module):
         )
 
     def forward(self, states: Tensor) -> Tensor:
-        planes, global_features = _suit_rank_features(states)
+        return self._encode_features(*_suit_rank_features(states))
+
+    def _encode_features(self, planes: Tensor, global_features: Tensor) -> Tensor:
         local = self.ranks(planes.contiguous(memory_format=torch.channels_last))
         # Fuse the full rank maps in canonical suit order. The teacher can use
         # suit identity for ties, while neighboring ranks share the local weights.
@@ -206,7 +208,10 @@ class CandidatePolicy(nn.Module):
         """
 
         _validate_policy_inputs(self, states, candidates, mask)
-        hidden = self.state_representation(states)
+        return self._score_encoded(self.state_representation(states), candidates, mask)
+
+    def _score_encoded(self, hidden: Tensor, candidates: Tensor, mask: Tensor) -> Tensor:
+        """Score inputs whose shape and valid-candidate layout are already known."""
         expanded = hidden.unsqueeze(1).expand(-1, candidates.shape[1], -1)
         padded_candidates = masked_candidate_inputs(candidates, mask)
         scorer_input = torch.cat((expanded, padded_candidates), dim=-1)

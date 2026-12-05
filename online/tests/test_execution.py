@@ -1,6 +1,6 @@
 """Contract tests for policy-neutral game execution."""
 
-from dataclasses import replace
+from dataclasses import astuple, replace
 from types import SimpleNamespace
 from weakref import WeakSet
 
@@ -69,6 +69,9 @@ def test_invalid_game_spec(game_id, seed, seats):
         {"env_factory": True},
         {"trace": 1},
         {"diagnostics": "yes"},
+        {"schedule": "other"},
+        {"schedule": None},
+        {"schedule": ["lockstep"]},
     ],
 )
 def test_validation_precedes_handle_creation(change):
@@ -81,6 +84,206 @@ def test_validation_precedes_handle_creation(change):
     with pytest.raises(ExecutionError):
         execute_games(**(args | change))
     assert log.envs == 0
+
+
+def test_fast_forward_refill_and_two_pass_neural_round():
+    log = EnvLog()
+    scripts = [
+        script(0, [(1, 0, 1), (1, 1, 3)]),  # terminal during initial refill
+        script(1, [(0, 0, 1), (0, 2, 3), (0, 3, 1)]),
+        script(2, [(1, 1, 2), (2, 2, 2)]),
+        script(3, [(0, 2, 2), (1, 3, 2)]),
+        script(4, [(0, 2, 2)]),
+        script(5, [(0, 2, 1)]),
+    ]
+    plan = [GameSpec(str(seed), seed, ("A", "T", "B", "A")) for seed in range(6)]
+
+    def select(policy):
+        def choose(requests):
+            log.events.append((policy, tuple(req.seed for req in requests)))
+            return [Choice(1, policy) for _ in requests]
+
+        return Selector(choose)
+
+    def accepted(event):
+        request = event.request
+        assert log.steps[-1] == (request.seed, request.decision.index, event.index)
+        assert event.metadata == (
+            None if event.forced or request.policy_id == "T" else request.policy_id
+        )
+        log.events.append(("accept", request.seed, request.decision.index))
+
+    cache = object()
+    result = execute_games(
+        plan,
+        policies={"A": select("A"), "B": select("B"), "T": NativeTeacher()},
+        teacher_cache=cache,
+        concurrent_games=4,
+        batch_size=2,
+        schedule="fast_forward",
+        trace=True,
+        diagnostics=True,
+        env_factory=make_env_factory(log, scripts),
+        on_decision=accepted,
+        on_terminal=lambda game: log.events.append(("notify", game.seed)),
+    )
+    assert [e for e in log.events if e[0] != "terminal"] == [
+        ("reset", 0),
+        ("accept", 0, 0),
+        ("accept", 0, 1),
+        ("notify", 0),
+        ("reset", 1),
+        ("accept", 1, 0),
+        ("reset", 2),
+        ("accept", 2, 0),
+        ("reset", 3),
+        ("reset", 4),
+        ("A", (1, 3)),
+        ("A", (4,)),
+        ("B", (2,)),
+        ("accept", 1, 1),
+        ("accept", 2, 1),
+        ("notify", 2),
+        ("accept", 3, 0),
+        ("accept", 4, 0),
+        ("notify", 4),
+        ("accept", 1, 2),
+        ("notify", 1),
+        ("accept", 3, 1),
+        ("notify", 3),
+        ("reset", 5),
+        ("accept", 5, 0),
+        ("notify", 5),
+    ]
+    assert log.max_active == 4
+    assert log.cache_ids == [id(cache)] * 3
+    assert [game.seed for game in result.games] == list(range(6))
+    for game, item in zip(result.games, scripts, strict=True):
+        expected = [
+            (
+                i + 1,
+                (1 << 32) | (i + 1),
+                seat,
+                stage,
+                count,
+                game.seat_policies[seat],
+                count == 1,
+                0 if count == 1 else count - 1 if seat == 1 else 1,
+            )
+            for i, (seat, stage, count) in enumerate(item.decisions)
+        ]
+        assert [astuple(row) for row in game.trace] == expected
+    stats = result.diagnostics
+    assert (stats.env_resets, stats.env_steps) == (6, 11)
+    for policy, rows, batches, queries, accepted_seats, forced in (
+        ("A", 3, 2, 0, (6, 0, 0, 0), (3, 0, 0, 0)),
+        ("B", 1, 1, 0, (0, 0, 1, 0), (0, 0, 0, 0)),
+        ("T", 0, 0, 3, (0, 4, 0, 0), (0, 1, 0, 0)),
+    ):
+        policy_stats = stats.policies[policy]
+        assert astuple(policy_stats)[:-1] == (
+            accepted_seats,
+            forced,
+            rows,
+            batches,
+            queries,
+        )
+
+
+@pytest.mark.parametrize("count", [1, 2])
+def test_fast_forward_completes_plan_without_selector(count):
+    log = EnvLog()
+    policy = "T" if count > 1 else "ordinary"
+    plan = [game("second-id", 2, policy), game("first-id", 1, policy)]
+    result = execute_games(
+        plan,
+        policies={
+            "T": NativeTeacher(),
+            "ordinary": Selector(lambda _: pytest.fail("selector called")),
+        },
+        concurrent_games=2,
+        schedule="fast_forward",
+        diagnostics=True,
+        teacher_cache=object(),
+        env_factory=make_env_factory(
+            log, [script(seed, [(0, 0, count)] * 2) for seed in (1, 2)]
+        ),
+    )
+    assert [item.game_id for item in result.games] == [item.game_id for item in plan]
+    assert log.max_active == 1
+    assert result.diagnostics.policies["T"].teacher_queries == (4 if count > 1 else 0)
+    assert result.diagnostics.policies["ordinary"].selector_batches == 0
+
+
+@pytest.mark.parametrize("second", [(0, 2, 1), (0, 2, 2), (1, 2, 2)])
+def test_fast_forward_checks_limit_before_selection(second):
+    log = EnvLog()
+    plan = [game("valid", 0, "A"), GameSpec("limited", 1, ("A", "T", "A", "A"))]
+    with pytest.raises(
+        ExecutionError, match=r"decision limit 1.*game 'limited'.*seed 1.*seat"
+    ):
+        execute_games(
+            plan,
+            policies={
+                "T": NativeTeacher(),
+                "A": Selector(lambda _: pytest.fail("selector called")),
+            },
+            schedule="fast_forward",
+            concurrent_games=2,
+            decision_limit=1,
+            teacher_cache=object(),
+            env_factory=make_env_factory(
+                log, [script(0, [(0, 2, 2)]), script(1, [(0, 0, 1), second])]
+            ),
+        )
+    assert log.steps == [(1, 0, 0)]
+    assert not log.cache_ids
+
+
+def test_fast_forward_prevalidates_all_neural_chunks_before_stepping():
+    log = EnvLog()
+    plan = [game("first", 0), game("invalid", 1)]
+    with pytest.raises(
+        ExecutionError, match=r"outside.*game 'invalid'.*seed 1.*policy 'actor'"
+    ):
+        execute_games(
+            plan,
+            policies={"actor": Selector(lambda requests: [requests[0].seed + 1])},
+            schedule="fast_forward",
+            batch_size=1,
+            concurrent_games=2,
+            env_factory=make_env_factory(
+                log, [script(seed, [(0, 0, 1), (0, 2, 2)]) for seed in (0, 1)]
+            ),
+        )
+    assert log.steps == [(0, 0, 0), (1, 0, 0)]
+
+
+@pytest.mark.parametrize("failure", ["step", "observer"])
+def test_fast_forward_fails_contextually_without_refill_or_terminal(failure):
+    log = EnvLog()
+    item = script(1, [(0, 0, 1), (0, 1, 1)])
+    if failure == "step":
+        item.fail_on_step = 0
+
+    def observe(_):
+        raise ValueError("observer failed")
+
+    with pytest.raises(
+        ExecutionError,
+        match=r"(step|callback) failed.*game 'bad'.*seed 1.*stage 0.*candidates 1",
+    ) as exc:
+        execute_games(
+            [game("bad", 1), game("not-started", 2)],
+            policies={"actor": Selector(lambda _: pytest.fail("selector called"))},
+            schedule="fast_forward",
+            env_factory=make_env_factory(log, [item]),
+            on_decision=observe,
+            on_terminal=lambda _: pytest.fail("terminal callback called"),
+        )
+    assert exc.value.game_id == "bad"
+    assert log.envs == 1
+    assert log.steps == ([(1, 0, 0)] if failure == "observer" else [])
 
 
 def test_group_order_chunking_refill_routing_and_observers():
@@ -286,7 +489,8 @@ def test_invalid_choice_prevents_the_entire_round_from_stepping(values, message)
         ({"winners": (True, True, True, False)}, "fewer than three winners"),
     ],
 )
-def test_invalid_terminal_is_never_published(change, message):
+@pytest.mark.parametrize("schedule", ["lockstep", "fast_forward"])
+def test_invalid_terminal_is_never_published(change, message, schedule):
     log = EnvLog()
     observed = []
     base_factory = make_env_factory(log, [script(0, [(0, 0, 1)])])
@@ -314,6 +518,7 @@ def test_invalid_terminal_is_never_published(change, message):
             on_decision=observed.append,
             on_terminal=lambda _: pytest.fail("invalid terminal"),
             concurrent_games=1,
+            schedule=schedule,
         )
     assert len(observed) == 1 and log.envs == 1
 
@@ -355,7 +560,10 @@ def test_failures_stop_immediately_without_fabricating_completion(failure):
     assert len(log.steps) == len(observed) and log.envs == 2
 
 
-def test_refill_releases_finished_handles_and_does_not_retain_metadata():
+@pytest.mark.parametrize(
+    ("schedule", "count"), [("lockstep", 2), ("fast_forward", 2), ("fast_forward", 1)]
+)
+def test_refill_releases_finished_handles_and_does_not_retain_metadata(schedule, count):
     handles = WeakSet()
     metadata = WeakSet()
 
@@ -367,7 +575,7 @@ def test_refill_releases_finished_handles_and_does_not_retain_metadata():
         def reset(self, seed):
             self.seed = seed
             return SimpleNamespace(
-                actor_seat=0, stage=0, decision_id=1, candidate_count=2
+                actor_seat=0, stage=0, decision_id=1, candidate_count=count
             )
 
         def step(self, decision_id, index):
@@ -388,6 +596,7 @@ def test_refill_releases_finished_handles_and_does_not_retain_metadata():
         env_factory=Env,
         decision_limit=1,
         concurrent_games=1,
+        schedule=schedule,
     )
     assert len(result.games) == 2
     assert not handles and not metadata

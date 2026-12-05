@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
@@ -13,11 +13,13 @@ import numpy as np
 import torch
 from mahjong_bc.constants import (
     ACTION_KIND_NAMES,
+    ACTION_KIND_WIDTH,
     CANDIDATE_WIDTH,
     STAGE_NAMES,
     STATE_WIDTH,
 )
-from mahjong_bc.data import derive_target_kind, pad_decision_inputs
+from mahjong_bc.data import pad_decision_inputs
+from mahjong_bc.errors import DataError
 from mahjong_bc.policy import CandidatePolicy
 from mahjong_eval.execution import (
     AcceptedDecision,
@@ -36,6 +38,7 @@ from .model import Critic, legal_log_probs
 from .planning import LEARNER, SEATS, TEACHER, PlannedGame
 
 if TYPE_CHECKING:
+    from ._rollout_runtime import RolloutRuntime
     from .profiling import IterationProfile
 
 HU = ACTION_KIND_NAMES.index("hu")
@@ -65,6 +68,7 @@ class LearnerSelector:
         version: int,
         *,
         profiler: IterationProfile | None = None,
+        runtime: RolloutRuntime | None = None,
     ) -> None:
         self.actor = actor
         self.critic = critic
@@ -72,9 +76,30 @@ class LearnerSelector:
         self.generator = generator
         self.version = version
         self.profiler = profiler
+        self._runtime = runtime
 
     @torch.no_grad()
     def select(self, requests: Sequence[DecisionRequest]) -> list[Choice]:
+        if self._runtime is None:
+            indices, logs, values = self._select_standalone(requests)
+        else:
+            indices, logs, values = self._runtime.sample_learner(
+                requests, self.profiler
+            )
+        return [
+            Choice(
+                index,
+                Behavior(decision_key(request), self.version, index, log_prob, value),
+            )
+            for request, index, log_prob, value in zip(
+                requests, indices, logs, values, strict=True
+            )
+        ]
+
+    def _select_standalone(
+        self, requests: Sequence[DecisionRequest]
+    ) -> tuple[list[int], list[float], list[float]]:
+        # Direct callers retain validation of array-like inputs and model outputs.
         profiler = self.profiler
         section = profiler.rollout_section if profiler is not None else nullcontext
         with section("learner_pad"):
@@ -94,18 +119,7 @@ class LearnerSelector:
         with section("learner_critic"):
             values = self.critic(inputs.states)
         with section("learner_readback"):
-            indices_host = indices.squeeze(1).tolist()
-            logs_host = selected.tolist()
-            values_host = values.tolist()
-        return [
-            Choice(
-                index,
-                Behavior(decision_key(request), self.version, index, log_prob, value),
-            )
-            for request, index, log_prob, value in zip(
-                requests, indices_host, logs_host, values_host, strict=True
-            )
-        ]
+            return indices.squeeze(1).tolist(), selected.tolist(), values.tolist()
 
 
 @dataclass(frozen=True)
@@ -159,7 +173,16 @@ class Collector:
             CANDIDATE_WIDTH,
         ) or not 0 <= stage < len(STAGE_NAMES):
             raise ValueError("learner decision candidate shape or stage is invalid")
-        kind = derive_target_kind(features, index)
+        if index < 0 or index >= decision.candidate_count:
+            raise DataError(
+                f"target {index} is outside {decision.candidate_count} candidates"
+            )
+        kinds = features[index, :ACTION_KIND_WIDTH].tolist()
+        if kinds.count(1.0) != 1:
+            raise DataError(
+                "the target candidate does not contain exactly one one-hot action kind"
+            )
+        kind = kinds.index(1.0)
         category = "forced" if event.forced else "eligible"
         self.stages[category][STAGE_NAMES[stage]] += 1
         self.action_kinds[category][ACTION_KIND_NAMES[kind]] += 1
@@ -193,7 +216,7 @@ class Collector:
         features.setflags(write=False)
         key = request.game_id, request.seat
         self.steps.setdefault(key, []).append(Step(state, features, stage, old))
-        if np.any(features[:, HU] == 1):
+        if 1.0 in features[:, HU].tolist():
             self.hu_opportunities += 1
             self.hu_declines += kind != HU
 
@@ -284,7 +307,7 @@ class _TracedSelector:
 def collect(
     plan: Sequence[PlannedGame],
     learner: LearnerSelector,
-    history: dict[str, Selector],
+    history: Mapping[str, Selector],
     config: TrainConfig,
     phase: str,
     teacher_cache: mahjong_eval.TeacherCache | None,
@@ -317,6 +340,7 @@ def collect(
         batch_size=config.batch_size,
         concurrent_games=config.concurrent_games,
         decision_limit=config.decision_limit,
+        schedule=config.rollout_schedule,
         on_decision=on_decision,
         diagnostics=profiler is not None,
     )
