@@ -7,7 +7,11 @@ from dataclasses import asdict
 
 import torch
 from mahjong_bc.data import DecisionInputs
-from mahjong_bc.policy import CandidatePolicy, _masked_log_softmax, masked_log_probs
+from mahjong_bc.policy import (
+    CandidatePolicy,
+    _masked_log_softmax,
+    masked_log_probs,
+)
 from torch import Tensor, nn
 
 from .config import AdamWConfig
@@ -47,12 +51,15 @@ class Critic(nn.Module):
         )
 
     def forward(self, states: Tensor, *, checks: FiniteChecks | None = None) -> Tensor:
-        values = self.head(self.state_encoder(states)).squeeze(-1)
+        values = self._value_from_encoded(self.state_encoder(states))
         if checks is None:
             require_finite(values, "Critic values")
         else:
             checks.add(values, "Critic values must be finite")
         return values
+
+    def _value_from_encoded(self, encoded: Tensor) -> Tensor:
+        return self.head(encoded).squeeze(-1)
 
 
 def frozen(actor: CandidatePolicy) -> CandidatePolicy:

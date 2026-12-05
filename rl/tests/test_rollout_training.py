@@ -114,6 +114,7 @@ def test_complete_settlement_supplies_each_learner_seats_return():
     assert first.state[0] == first.candidate_features[0, -1] == 0.25
     assert second.candidate_features[0, -1] == 0.5
     assert not first.state.flags.writeable
+    assert not first.candidate_features.flags.writeable
     inputs = pad_decision_inputs([first, second, rollout.trajectories[1].steps[0]])
     assert torch.equal(inputs.mask[0], inputs.mask[1])
     assert not torch.equal(inputs.candidates[0], inputs.candidates[1])
@@ -153,6 +154,27 @@ def test_collector_rejects_bad_metadata_features_and_empty_rollouts():
     )
     with pytest.raises(ValueError, match="no eligible"):
         collector.complete([item], [game])
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"stage": -1}, "shape or stage"),
+        ({"candidate_count": 3}, "shape or stage"),
+        ({"state": np.zeros(1013, dtype=np.float64)}, "shape and dtype"),
+        ({"state": np.zeros(1, dtype=np.float32)}, "shape and dtype"),
+        (
+            {"candidate_features": np.zeros((2, 39), dtype=np.float32)},
+            "one-hot action kind",
+        ),
+    ],
+)
+def test_collector_preserves_shape_dtype_and_kind_validation(change, message):
+    spec = GameSpec("g", 12, ("N",) * 4)
+    req = request(spec, 0, 1, [2, 2])
+    vars(req.decision).update(change)
+    with pytest.raises(ValueError, match=message):
+        Collector(1, "warmup").accept(eligible(req, 0, 0.0))
 
 
 def test_learner_sampling_log_prob_matches_recollated_ppo(small_model):

@@ -129,20 +129,29 @@ records. The CLI owns checkpoint identity, run persistence and summary publicati
 ## RL self-play and PPO
 
 [mahjong-rl](../../rl/README.md) depends on BC for models, collation and checkpoint
-I/O, and on online evaluation for synchronous execution and frozen inference.
+I/O, and on online evaluation for synchronous execution.
 It assigns complete train-split games to the current Actor, historical Actors
 and the native teacher. The learner keeps only accepted, multi-candidate
 decisions, grouped into player-scoped trajectories. The final game settlement
-supplies each seat's return, including changes after an early Hu.
+supplies each seat's return, including changes after an early Hu. RL defaults
+to fast-forward scheduling so forced and native Teacher turns do not occupy
+inference rounds; online comparison retains lockstep.
 
 An independent Critic starts from a copy of the Actor's state encoder and
 warms up against Monte Carlo returns. PPO updates the two models with
 separate optimizers, using targets fixed for the complete collection and a
 permanent BC reference to regularize the Actor.
-[CUDA rollout staging](../../rl/README.md#recovery-and-diagnostics) preserves
+Rollout shares host staging and suit/rank feature preparation. Its
+invocation-local runtime binds verified v3 historical snapshots to reusable
+slots. CUDA Graphs replay bucketed inference for the learner and eligible
+historical slots against live parameter storage, leaving sampling outside
+capture. CPU and out-of-grid batches use eager inference, as do historical
+opponents when the configured pool exceeds the graph-slot cap. Trace windows
+pre-capture graphs outside the profiler.
+
+[CUDA Optimize staging](../../rl/README.md#recovery-and-diagnostics) preserves
 shuffle order and local minibatch shapes. Optimize checks gradients before
-each step and model and AdamW state after it. Historical opponents are
-sampled from a bounded pool of immutable v3 policy artifacts.
+each step and model and AdamW state after it.
 
 One recovery file commits each completed iteration, including the lightweight
 game records and RNG state. Snapshot publication precedes the commit, so resume

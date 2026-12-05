@@ -29,6 +29,7 @@ from mahjong_rl.planning import (
         ("history_capacity", 0),
         ("publication_interval", 0),
         ("device", "mps"),
+        ("rollout_cuda_graphs", "false"),
         ("gae_lambda", 1.1),
         ("clip_epsilon", 1),
         ("kl_coef", -0.01),
@@ -54,10 +55,23 @@ def test_invalid_configuration(key, value):
 
 def test_resolved_config_round_trips():
     config = TrainConfig.from_dict(
-        {"critic_optimizer": {"amsgrad": True}, "device": "cpu:0"}
+        {
+            "critic_optimizer": {"amsgrad": True},
+            "device": "cpu:0",
+            "rollout_cuda_graphs": False,
+        }
     )
     assert config.device == "cpu"
+    assert config.concurrent_games == 64
+    assert config.rollout_schedule == "fast_forward"
+    assert config.rollout_cuda_graphs is False
     assert TrainConfig.from_dict(config.to_dict()) == config
+
+
+@pytest.mark.parametrize("schedule", ["async", None, False, ["lockstep"]])
+def test_invalid_rollout_schedule(schedule):
+    with pytest.raises(ValueError, match="rollout_schedule"):
+        TrainConfig(rollout_schedule=schedule)
 
 
 def test_largest_remainder_uses_exact_weights_and_stable_ties():

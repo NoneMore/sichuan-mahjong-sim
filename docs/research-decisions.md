@@ -108,6 +108,14 @@ gates conflicted. Adoption requires a newly fixed complete performance study.
 
 ## Decisions against the tested candidates
 
+### PPO round-level history waits
+
+Batching waits for consecutive historical CUDA selections preserved replay and
+reduced CUDA waits, but did not reliably improve wall time. Keep per-batch
+pinned readback. The [paired comparison](../specs/archive/rl-rollout-optimization/verification.md#same-round-history-waits-not-adopted)
+records the fixed workloads, drift gate and warm-process check for revisiting
+this decision.
+
 ### Batch Needed-mask bidirectional sensitivity
 
 **Hypothesis.** Joint forward/reverse co-occurrence analysis can replace
