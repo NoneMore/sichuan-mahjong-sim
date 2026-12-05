@@ -269,6 +269,8 @@ refilling the freed concurrency slot.
 Cold capture and memory measurements in [verification.md](verification.md)
 compare four C buckets with a `[32, 128]` grid and measure the eight-slot cap.
 The smaller capture set reduces trace setup cost, but drops relatively little
-peak reserved memory and has no verified steady-state advantage. Keep the
-four-bucket grid and eight-slot cap while investigating the fixed-input
-log-probability limit.
+peak reserved memory and has no verified steady-state advantage. The
+four-bucket grid and eight-slot cap are retained; bounded exact-shape Graphs
+were also tested to eliminate shape-dependent FP32 GEMM rounding (`5.91e-5` vs.
+unpadded eager), but hit only ~9% of Learner batches and regressed Rollout to
+568–594 ms.

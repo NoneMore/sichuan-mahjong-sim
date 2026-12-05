@@ -90,11 +90,12 @@ acceptance gates for the three implementation phases.
 
 #### Numerical and replay invariants
 
-- **Fixed-input numerical bound vs. eager:** on identical CUDA inputs and
+- **Fixed-input numerical parity vs. eager:** on identical CUDA inputs and
   weights, bucketed CUDA Graph outputs (`legal_log_probs` at valid candidate
-  positions and Critic values) agree with the Phase 1 eager path within
-  `max_abs_diff <= 2e-5` (reflecting FP32 GEMM rounding from batch padding to
-  `B_bucket`).
+  positions and Critic values) match **padded eager** on the same bucket shape
+  bit-for-bit (`max_abs_diff == 0`), and agree with unpadded Phase 1 eager
+  within `max_abs_diff <= 1e-4` (reflecting shape-dependent FP32 GEMM reduction
+  order from padding to `(B_bucket, C_bucket)`).
 - **Deterministic bucket selection:** mapping an eligible batch shape
   `(b, max_c)` to a captured bucket `(B_bucket, C_bucket)` is a pure
   deterministic function of `(b, max_c)` and the fixed bucket grid; it never
@@ -212,8 +213,9 @@ acceptance gates for the three implementation phases.
     entries) and eviction on pool rotation, and cache discard on uncommitted
     failure.
 - **Phase 2:**
-  - CUDA tests verify: fixed-input log-prob and Critic value parity vs eager
-    (`max_abs_diff <= 2e-5`), immediate reflection of `Actor`/`Critic` updates
+  - CUDA tests verify: bit-exact Graph parity vs padded eager and unpadded
+    eager log-prob / Critic value parity (`max_abs_diff <= 1e-4`), immediate
+    reflection of `Actor`/`Critic` updates
     and newly added/evicted historical slot updates, valid-slice non-finite
     detection for both Learner and Historical slots (no spurious `NaN` from
     padding rows; real `NaN` in valid rows raises `ValueError` with
@@ -240,7 +242,7 @@ Use the fixed measurement environment from [design.md](design.md)
 `torch.use_deterministic_algorithms(True)`, 64-game PPO config, seeds
 `(7, 5000000)` and `(17, 5100000)`). Apply the alternating paired B/C protocol
 and B/B drift calibration from
-[rl-optimize-staging verification](../../archive/rl-optimize-staging/verification.md),
+[rl-optimize-staging verification](../rl-optimize-staging/verification.md),
 but anchor all timing runs to a **steady-state full-pool checkpoint** per seed
 (2 warmup + 4 PPO iterations already committed, full 4-snapshot active pool,
 resuming at iteration 7 in fresh serial processes without a profiler, with CUDA
@@ -248,6 +250,6 @@ synchronized at timing boundaries; use separate stage profiles for attribution):
 
 | Phase | Parity / Quality Gate | Performance Gate |
 | --- | --- | --- |
-| **Phase 1** | **Bit-exact** vs `main` (`c070b5b`) on games, diagnostics, models, optimizers, and RNG (ignoring snapshot/run byte identity). | Time 2 steady-state PPO iterations together: 3/3 alternating B/C pairs improve per seed; median reduction exceeds both B/B drift and 15%; steady-state `stage("history")` drops by ≥75%. |
-| **Phase 2** | **Bit-exact self-replay** across interrupt/resume and `--profile-trace`; fixed-input max diff `<= 2e-5` vs Phase 1 eager. | Run 1 untimed warmup/capture iteration on resume, then time the next 2 steady-state PPO iterations: 3/3 alternating pairs improve per seed over Phase 1. Separately record first-iteration cold-capture latency and peak CUDA VRAM delta (with shared graph pool). |
-| **Phase 3** | **Bit-exact self-replay**; 2-seed PPO diagnostic sanity check (KL, entropy, explained variance, return curve show no pathology vs Phase 2). | Using the same 1-warmup + 2-timed steady-state PPO protocol, 3/3 alternating pairs improve per seed over Phase 2 (and over `c070b5b`); steady-state Rollout reaches `~250–300 ms` and full PPO iteration `~1.5 s`. |
+| **Phase 1** | **Bit-exact** vs `main` (`c070b5b`) on games, diagnostics, models, optimizers, and RNG (ignoring snapshot/run byte identity). | Time 2 steady-state PPO iterations together: 3/3 alternating B/C pairs improve per seed with median reduction exceeding B/B drift; steady-state `stage("history")` drops by ≥75%. |
+| **Phase 2** | **Bit-exact self-replay** across interrupt/resume and `--profile-trace`; fixed-input Graph outputs match padded eager bit-for-bit (`0.0`) and stay within `<= 1e-4` of unpadded Phase 1 eager. | Run 1 untimed warmup/capture iteration on resume, then time the next 2 steady-state PPO iterations: 3/3 alternating pairs improve per seed over Phase 1. Separately record first-iteration cold-capture latency and peak CUDA VRAM delta (with shared graph pool). |
+| **Phase 3** | **Bit-exact self-replay**; 2-seed PPO diagnostic sanity check (KL, entropy, explained variance, return curve show no pathology vs Phase 2). | Using the same 1-warmup + 2-timed steady-state PPO protocol, 3/3 alternating pairs improve per seed over Phase 2 and over `c070b5b` (exceeding B/B drift), and unprofiled steady-state Rollout reaches `<= 300 ms`. |

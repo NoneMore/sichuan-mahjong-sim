@@ -123,7 +123,7 @@ pairs to improve and their median to exceed the B/B drift at both seeds.
 Use separate traces to attribute CUDA waits. A warm comparison with the same
 plan, weights, cache, and sampler state isolates Rollout from Optimize and
 startup. See “Same-round history waits” in the
-[verification record](../specs/active/rl-rollout-optimization/verification.md).
+[verification record](../specs/archive/rl-rollout-optimization/verification.md).
 
 **Decision.** Retain per-batch pinned readback. The tested kernel seam reduced
 waits but did not give a stable wall-time gain; warming one process did not

@@ -111,14 +111,24 @@ def test_graph_outputs_match_eager_and_reflect_weight_updates(small_model):
     def compare(network, batch):
         inputs = pad_decision_inputs([req.decision for req in batch]).to("cuda:0")
         score = network.score(rt.padder, batch)
+        rows, columns = inputs.mask.shape
+        bucket = network.bucket(rows, columns)
+        assert bucket is not None
+        padded_eager = network.eager(bucket.inputs)
+        torch.testing.assert_close(
+            score.logs, padded_eager.logs[:rows, :columns], rtol=0, atol=0
+        )
         actual = score.logs[inputs.mask].cpu()
         expected = legal_log_probs(network.actor, inputs)[inputs.mask].cpu()
-        torch.testing.assert_close(actual, expected, rtol=0, atol=2e-5)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-4)
         values = None
         if network.critic is not None:
+            torch.testing.assert_close(
+                score.values, padded_eager.values[:rows], rtol=0, atol=0
+            )
             values = score.values.cpu()
             torch.testing.assert_close(
-                values, network.critic(inputs.states).cpu(), rtol=0, atol=2e-5
+                values, network.critic(inputs.states).cpu(), rtol=0, atol=1e-4
             )
         return actual, values
 
