@@ -5,11 +5,10 @@
 Source: `251b8e6`. The BC checkpoint matches the Baseline v1 manifest. We
 used the repository packages and the local release native binding on Windows
 10 (build 19045, WDDM), RTX 2070 (driver 591.74), PyTorch `2.14.1+cu126`, and
-cuDNN `9.10.2`. The run used the [64-game workload](roadmap.md#workload-and-bottleneck)
-with fast-forward Rollout, two
-warmup iterations, one OMP/MKL thread, deterministic algorithms explicitly
-enabled, and `CUBLAS_WORKSPACE_CONFIG=:4096:8`. The run/deal-start seed pairs
-were `(7, 5000000)` and `(17, 5100000)`.
+cuDNN `9.10.2`. The [64-game workload](roadmap.md#workload-and-bottleneck) used
+fast-forward Rollout, two warmup iterations, one OMP/MKL thread, deterministic
+algorithms explicitly enabled, and `CUBLAS_WORKSPACE_CONFIG=:4096:8`.
+The run/deal-start seed pairs were `(7, 5000000)` and `(17, 5100000)`.
 
 ## Baseline
 
@@ -113,7 +112,7 @@ for seed in 7 17; do
   cp -r "$out/det-anchor-$seed" "$out/profile-run-$seed"
   "$py" -c "$cli" resume --run-dir "$out/profile-run-$seed" --iteration-limit 3 \
     --profile-out "$out/profile-$seed" --profile-iterations 3
-  "$py" specs/active/rl-optimize-optimization/replay.py "$out/det-anchor-$seed" \
+  "$py" specs/archive/rl-optimize-optimization/replay.py "$out/det-anchor-$seed" \
     > "$out/replay-$seed.json"
 done
 cp -r "$out/det-anchor-7" "$out/trace-run-7"

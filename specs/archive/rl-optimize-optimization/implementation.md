@@ -1,6 +1,6 @@
 # CUDA Optimize implementation verification
 
-The research branch implements three CUDA modes: `exact` keeps the original
+PR #54 introduced three CUDA modes: `exact` keeps the original
 training arithmetic and evaluation shapes; `eager` enables the NCHW encoder,
 cached reference, split scorer and vectorized AdamW; `graphs` adds joint PPO
 and Critic-only warmup replay. `graphs` is the default on CUDA. None of these
@@ -29,7 +29,8 @@ drift; do not treat a wall-time sample as a GPU kernel measurement.
 ## Timing results
 
 Each cell is **Optimize / full iteration** in ms, the median of three
-same-seed pair means. The first screen preceded the final graph tuning.
+same-seed pair means. These are pre-review measurements; the first screen
+preceded the final graph tuning.
 
 | Screen | Arm | Seed 7 | Seed 17 |
 | --- | --- | ---: | ---: |
@@ -92,6 +93,15 @@ Critic bit-exact.
   diagnostic deselected. The RL suite covers short and oversized batches,
   the residency-budget fallback, trace attribution and CPU execution.
 
+During review, the verifier reproduced exact CUDA parity against the actual
+`251b8e6` code and same-mode traced recovery for both seeds. A short paired
+check of the original and reviewed Graph implementations did not show a
+consistent regression, but both exceeded the original latency gates in some
+pairs; it does not establish that the merged revision meets those gates.
+The final RL suite passed 90 tests. A real CUDA capture invalidation left the
+previous commit unchanged, and a fresh `resume --no-cuda-graphs` completed
+the interrupted iteration.
+
 ## Reproduce
 
 Make a release native extension from the current checkout for regression
@@ -104,8 +114,8 @@ repo=$(pwd -W)
 export PYTHONPATH="$repo/online;$repo/python;$repo/rl"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
 py=.venv/Scripts/python.exe
-spec=specs/active/rl-optimize-optimization
-anchors=artifacts/rl-optimize-roadmap-251b8e6
+spec=specs/archive/rl-optimize-optimization
+anchors=artifacts/rl-optimize-roadmap-replay
 base=artifacts/rl-optimize-implementation/main
 
 "$py" "$spec/benchmark.py" --baseline "$base" --anchors "$anchors" \
@@ -116,5 +126,6 @@ base=artifacts/rl-optimize-implementation/main
   --basetemp artifacts/rl-optimize-repro-pytest
 ```
 
-Raw timing, recovery comparisons and logs are under
-`artifacts/rl-optimize-implementation/`.
+The local result manifests and logs, when retained, are under
+`artifacts/rl-optimize-implementation/`. The commands regenerate the benchmark
+inputs and do not need the disposable worker copies.
