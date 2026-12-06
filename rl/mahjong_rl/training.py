@@ -98,22 +98,26 @@ def policy_terms(
     old_logs: Tensor,
     *,
     checks: FiniteChecks,
+    section=None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    logs = legal_log_probs(actor, inputs, checks=checks)
-    with torch.no_grad():
+    timed = section if section is not None else nullcontext
+    with timed("actor_forward"):
+        logs = legal_log_probs(actor, inputs, checks=checks)
+    with timed("actor_reference"), torch.no_grad():
         reference_logs = legal_log_probs(reference, inputs, checks=checks)
-    zero_padded_logs = logs.masked_fill(~inputs.mask, 0)
-    reference_logs = reference_logs.masked_fill(~inputs.mask, 0)
-    probabilities = logs.exp()
-    new_logs = logs.gather(1, selected[:, None]).squeeze(1)
-    checks.add(new_logs, "selected log probabilities must be finite")
-    delta = new_logs - old_logs
-    ratio = delta.exp()
-    checks.add(ratio, "PPO ratios must be finite")
-    kl = (probabilities * (zero_padded_logs - reference_logs)).sum(dim=1)
-    entropy = -(probabilities * zero_padded_logs).sum(dim=1)
-    checks.add(kl, "reference KL must be finite")
-    checks.add(entropy, "entropy must be finite")
+    with timed("actor_terms"):
+        zero_padded_logs = logs.masked_fill(~inputs.mask, 0)
+        reference_logs = reference_logs.masked_fill(~inputs.mask, 0)
+        probabilities = logs.exp()
+        new_logs = logs.gather(1, selected[:, None]).squeeze(1)
+        checks.add(new_logs, "selected log probabilities must be finite")
+        delta = new_logs - old_logs
+        ratio = delta.exp()
+        checks.add(ratio, "PPO ratios must be finite")
+        kl = (probabilities * (zero_padded_logs - reference_logs)).sum(dim=1)
+        entropy = -(probabilities * zero_padded_logs).sum(dim=1)
+        checks.add(kl, "reference KL must be finite")
+        checks.add(entropy, "entropy must be finite")
     return ratio, delta, kl, entropy
 
 
@@ -190,20 +194,29 @@ def update(
     maximum: float,
     *,
     checks: FiniteChecks,
+    section=None,
+    prefix: str = "",
 ) -> Tensor:
-    checks.add(loss, "training loss must be finite")
-    checks.validate()
-    optimizer.zero_grad(set_to_none=True)
-    loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(
-        model.parameters(), maximum, error_if_nonfinite=True
-    )
-    optimizer.step()
-    # AdamW updates the slot tensors, not the validated options.
-    _validate_states(
-        (model.state_dict(), "updated model"), (optimizer.state, "updated optimizer")
-    )
-    optimizer.zero_grad(set_to_none=True)
+    timed = section if section is not None else nullcontext
+    with timed(f"{prefix}_check"):
+        checks.add(loss, "training loss must be finite")
+        checks.validate()
+    with timed(f"{prefix}_backward"):
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+    with timed(f"{prefix}_clip"):
+        norm = torch.nn.utils.clip_grad_norm_(
+            model.parameters(), maximum, error_if_nonfinite=True
+        )
+    with timed(f"{prefix}_step"):
+        optimizer.step()
+    with timed(f"{prefix}_validate"):
+        # AdamW updates the slot tensors, not the validated options.
+        _validate_states(
+            (model.state_dict(), "updated model"),
+            (optimizer.state, "updated optimizer"),
+        )
+        optimizer.zero_grad(set_to_none=True)
     return norm.detach()
 
 
@@ -291,7 +304,8 @@ def optimize(
     *,
     profiler: IterationProfile | None = None,
 ) -> dict:
-    section = profiler.optimize_section if profiler is not None else nullcontext
+    opt_section = profiler.optimize_section if profiler is not None else None
+    section = opt_section if opt_section is not None else nullcontext
     with section("prepare_targets"):
         targets = prepare_targets(rollout, version, config)
     ppo = phase == "ppo"
@@ -326,30 +340,37 @@ def optimize(
                         policy.selected,
                         policy.old_logs,
                         checks=checks,
+                        section=opt_section,
                     )
-                    loss = actor_loss(ratio, policy.advantages, kl, entropy, config)
+                    with section("actor_terms"):
+                        loss = actor_loss(ratio, policy.advantages, kl, entropy, config)
                     norm = update(
                         actor,
                         actor_optimizer,
                         loss,
                         config.actor_max_grad_norm,
                         checks=checks,
+                        section=opt_section,
+                        prefix="actor",
                     )
                     actor_updates.append((norm, loss.detach(), size))
             with section("critic_update"):
                 checks = FiniteChecks()
                 assert batch.critic_targets is not None
-                loss = F.huber_loss(
-                    critic(batch.states, checks=checks),
-                    batch.critic_targets,
-                    delta=config.huber_delta,
-                )
+                with section("critic_forward"):
+                    loss = F.huber_loss(
+                        critic(batch.states, checks=checks),
+                        batch.critic_targets,
+                        delta=config.huber_delta,
+                    )
                 norm = update(
                     critic,
                     critic_optimizer,
                     loss,
                     config.critic_max_grad_norm,
                     checks=checks,
+                    section=opt_section,
+                    prefix="critic",
                 )
                 critic_updates.append((norm, loss.detach(), size))
     with section("evaluate_rollout"):

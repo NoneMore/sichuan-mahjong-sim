@@ -363,7 +363,11 @@ def test_warmup_ordinals_and_an_exhausted_seed_cursor(
     assert record["phase"] == "warmup" and record["trace"] is None
     opt = record["optimize"]
     assert opt["actor_updates"] == opt["actor_update_seconds"] == 0
+    assert opt["actor_forward_seconds"] == opt["actor_step_seconds"] == 0
     assert opt["critic_updates"] == opt["minibatches"] > 0
+    assert opt["critic_forward_seconds"] > 0
+    assert opt["critic_step_seconds"] > 0
+    assert opt["critic_validate_seconds"] > 0
     assert [
         (i["diagnostics"]["phase"], i["diagnostics"]["collection_version"])
         for i in second["iterations"]
@@ -525,6 +529,23 @@ def test_profile_window_and_replay_equivalence(
         <= opt["valid_candidates"]
         <= opt["padded_candidates"]
     )
+    for field in (
+        "actor_forward_seconds",
+        "actor_reference_seconds",
+        "actor_terms_seconds",
+        "actor_check_seconds",
+        "actor_backward_seconds",
+        "actor_clip_seconds",
+        "actor_step_seconds",
+        "actor_validate_seconds",
+        "critic_forward_seconds",
+        "critic_check_seconds",
+        "critic_backward_seconds",
+        "critic_clip_seconds",
+        "critic_step_seconds",
+        "critic_validate_seconds",
+    ):
+        assert opt[field] > 0
     trace_name = "iteration-000003.trace.json.gz"
     assert record["trace"] == trace_name
     with gzip.open(output / trace_name, "rt", encoding="utf-8") as stream:
@@ -538,7 +559,13 @@ def test_profile_window_and_replay_equivalence(
         "rl.optimize.stage_rollout",
         "rl.optimize.collate",
         "rl.optimize.actor_update",
+        "rl.optimize.actor_forward",
+        "rl.optimize.actor_reference",
+        "rl.optimize.actor_step",
+        "rl.optimize.actor_validate",
         "rl.optimize.critic_update",
+        "rl.optimize.critic_step",
+        "rl.optimize.critic_validate",
         "rl.optimize.evaluate_rollout",
         "rl.commit",
     } <= {event.get("name") for event in events}

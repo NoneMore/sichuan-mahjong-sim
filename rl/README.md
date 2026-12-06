@@ -184,7 +184,9 @@ The output directory contains:
   action; the padded count includes graph bucket padding. Graph replay runs
   both models and is attributed to `learner_actor_seconds`.
   The `optimize` section reports target preparation, rollout staging,
-  collation, Actor/Critic updates and evaluation (including diagnostic reads).
+  collation, Actor/Critic updates (and their forward, reference, terms,
+  pre-backward check, backward, gradient clip, optimizer step and post-step
+  state-validation sub-stages), and evaluation (including diagnostic reads).
   `staged_rollout_bytes` counts the resident payload, or zero without staging.
   Optimize candidate counts cover Actor minibatches across all epochs and are
   zero in warmup. In both sections, padded counts include valid candidates.
