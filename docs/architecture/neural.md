@@ -146,8 +146,8 @@ invocation-local runtime binds verified v3 historical snapshots to reusable
 slots. CUDA Graphs replay bucketed inference for the learner and eligible
 historical slots against live parameter storage, leaving sampling outside
 capture. CPU and out-of-grid batches use eager inference, as do historical
-opponents when the configured pool exceeds the graph-slot cap. Trace windows
-pre-capture graphs outside the profiler.
+opponents when the configured pool exceeds the graph-slot cap. Rollout and
+Optimize capture on first use, including under a trace.
 
 [Optimize](../../rl/README.md#recovery-and-diagnostics) uses one shuffle,
 minibatch and diagnostics flow across CPU and CUDA. CPU and CUDA `exact`

@@ -46,6 +46,11 @@ def main(argv: list[str] | None = None) -> int:
     recovery.add_argument(
         "--ppo-iterations", type=int, help="extend the total PPO budget"
     )
+    recovery.add_argument(
+        "--no-cuda-graphs",
+        action="store_true",
+        help="skip CUDA Graphs for this invocation without changing the run configuration",
+    )
     export = commands.add_parser(
         "export", help="export the committed Actor as a v3 policy"
     )
@@ -99,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
                 ppo_iterations=args.ppo_iterations,
                 iteration_limit=args.iteration_limit,
                 profiling=_profile_options(args),
+                cuda_graphs=not args.no_cuda_graphs,
             )
         elif args.command == "export":
             result = export_policy(args.run_dir, args.out)

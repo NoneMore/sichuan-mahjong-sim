@@ -115,6 +115,14 @@ new run, set `{"device": "cuda:0", "optimize_cuda": "eager"}`. This keeps the
 fast eager optimizations and leaves Rollout unchanged. To also disable Rollout
 graphs, set `"rollout_cuda_graphs": false`.
 
+**Breaking change for existing CUDA training configs:** The new `graphs` default
+rejects explicit `fused: false` or `capturable: false` in either optimizer.
+This includes JSON copied from an older resolved config, even though those
+values were valid before. For a new run with the old optimizer and arithmetic,
+add `"optimize_cuda": "exact"`. To opt into Graphs, remove both options from
+both optimizers so the new defaults apply. This does not migrate an existing
+`rl_last.pt`: resume older commits with the version that created them.
+
 ## Recovery and diagnostics
 
 `rl_last.pt` is the RL recovery commit. The initial commit contains the
@@ -145,6 +153,15 @@ minibatches up to 256 rows, with PPO candidate buckets of 32, 64 and 128;
 larger widths and the short last minibatch use eager. The residency cap
 excludes graph intermediates and is not a total VRAM budget. No staging or
 graph state is saved in recovery.
+
+If CUDA Graph capture fails, start a fresh process and run
+`mahjong-rl resume --run-dir runs/rl --no-cuda-graphs`. The invocation retries
+from the last commit using eager Rollout and Optimize, without changing the
+saved configuration. Disabling Graphs can change FP32 results and sampled
+trajectories; iterations using this override record `cuda_graphs_disabled` in
+their diagnostics. Pass the flag again on later resumes if needed. In-process
+retry after an invalidated capture is unsafe because the CUDA context or
+PyTorch allocator may no longer be usable.
 
 `train` and `resume` print progress and the latest committed diagnostics.
 `status` includes the resolved configuration and all committed iteration and
@@ -204,8 +221,9 @@ The output directory contains:
   trace export requires an ASCII-only resolved output path.
 
 The measured window excludes initialization, resume validation, and profile
-export. Traced CUDA iterations pre-capture graphs before measurement when enabled.
-CUDA synchronizes at stage boundaries; sub-stage timers measure host elapsed
+export. Graphs are captured only when a batch first needs a bucket, with or
+without a trace. Measured iterations include any first-use capture cost. CUDA
+synchronizes at stage boundaries; sub-stage timers measure host elapsed
 time, including waits for results, not kernel time.
 Use timing without traces to locate slow stages and unprofiled wall time for
 throughput comparisons.

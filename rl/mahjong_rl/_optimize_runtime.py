@@ -21,6 +21,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from . import training
+from ._cuda_graph import capture_graph
 from ._optimize_batches import (
     CANDIDATE_BUCKETS,
     OptimizeBatch,
@@ -141,20 +142,14 @@ class _GraphBucket:
         )
         self.output = torch.empty(4 if width else 2, **options)
         self.width = width
-        self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.device(runtime.device):
-            stream = torch.cuda.current_stream()
-            capture_stream = runtime.capture_stream
-            capture_stream.wait_stream(stream)
-            with torch.cuda.stream(capture_stream):
+            self.graph = capture_graph(
+                runtime.capture_stream,
+                runtime.graph_pool,
                 # Warm libraries without advancing weights or optimizer slots.
-                self._record(runtime, dry=True)
-                self.graph.capture_begin(runtime.graph_pool)
-                try:
-                    self._record(runtime)
-                finally:
-                    self.graph.capture_end()
-            stream.wait_stream(capture_stream)
+                lambda: self._record(runtime, dry=True),
+                lambda: self._record(runtime),
+            )
 
     def _record(self, runtime: OptimizeRuntime, *, dry: bool = False) -> None:
         actor, critic = runtime._fast_batch(
@@ -177,7 +172,9 @@ class _GraphBucket:
 class OptimizeRuntime:
     """Keep all CUDA-only Optimize state outside the recovery commit."""
 
-    def __init__(self, models: Models, config: TrainConfig) -> None:
+    def __init__(
+        self, models: Models, config: TrainConfig, *, cuda_graphs: bool = True
+    ) -> None:
         self.models = models
         self.config = config
         self.device = torch.device(config.device)
@@ -192,7 +189,8 @@ class OptimizeRuntime:
         self.format = torch.contiguous_format if self.fast else torch.channels_last
         self.graphs: dict[int, _GraphBucket] = {}
         self.graph_enabled = (
-            self.fast
+            cuda_graphs
+            and self.fast
             and config.optimize_cuda == "graphs"
             and config.minibatch_size <= _MAX_GRAPH_ROWS
         )
@@ -200,17 +198,6 @@ class OptimizeRuntime:
             with torch.cuda.device(self.device):
                 self.capture_stream = torch.cuda.Stream(device=self.device)
                 self.graph_pool = torch.cuda.graph_pool_handle()
-
-    def _bucket(self, width: int) -> _GraphBucket:
-        if width not in self.graphs:
-            self._init_updates(ppo=bool(width))
-            self.graphs[width] = _GraphBucket(self, width)
-        return self.graphs[width]
-
-    def ensure_captured(self, phase: str) -> None:
-        if self.graph_enabled:
-            for width in CANDIDATE_BUCKETS if phase == "ppo" else (0,):
-                self._bucket(width)
 
     def _bucket_width(self, batches, positions, ppo):
         if (
@@ -505,12 +492,10 @@ class OptimizeRuntime:
                 size = len(positions)
                 width = self._bucket_width(batches, positions, ppo)
                 if width is not None:
-                    with (
-                        section("graph_capture")
-                        if width not in self.graphs
-                        else nullcontext()
-                    ):
-                        bucket = self._bucket(width)
+                    bucket = self.graphs.get(width)
+                    if bucket is None:
+                        with section("graph_capture"):
+                            bucket = self.graphs[width] = _GraphBucket(self, width)
                     with section("collate"):
                         batches.gather_into(bucket.batch, device_positions)
                     with section("graph_replay"):

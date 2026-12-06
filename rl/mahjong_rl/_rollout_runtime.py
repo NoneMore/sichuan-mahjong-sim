@@ -19,6 +19,7 @@ from mahjong_bc.policy import (
 from mahjong_eval.execution import DecisionRequest
 from torch import Tensor
 
+from ._cuda_graph import capture_graph
 from .model import Critic, frozen
 
 if TYPE_CHECKING:
@@ -168,21 +169,12 @@ class _Bucket:
                 if self.history_result is None
                 else self.history_result.finite,
             )
-            stream = torch.cuda.current_stream()
-            pool.stream.wait_stream(stream)
-            with torch.cuda.stream(pool.stream):
-                # Initialize library workspaces before capturing the forward.
-                network.eager(self.inputs)
-                self.graph = torch.cuda.CUDAGraph()
-                # Use the already selected stream and warmed allocator. The
-                # public graph context also flushes the CUDA and pinned caches
-                # on each entry, which is unnecessary for these small buckets.
-                self.graph.capture_begin(pool.handle)
-                try:
-                    self._record(network)
-                finally:
-                    self.graph.capture_end()
-            stream.wait_stream(pool.stream)
+            self.graph = capture_graph(
+                pool.stream,
+                pool.handle,
+                lambda: network.eager(self.inputs),
+                lambda: self._record(network),
+            )
 
     def _record(self, network: _Network) -> None:
         scores = network.eager(self.inputs)
@@ -283,12 +275,6 @@ class _Network:
         if bucket_rows is None or bucket_columns is None:
             return None
         return self._capture((bucket_rows, bucket_columns))
-
-    def ensure_captured(self) -> None:
-        if self.graphs is not None:
-            for rows in self.row_grid:
-                for columns in _COLUMNS:
-                    self._capture((rows, columns))
 
     def stage(
         self,
@@ -408,11 +394,6 @@ class RolloutRuntime:
             for snapshot, slot in self.history.items()
             if snapshot in needed
         }
-
-    def ensure_captured(self) -> None:
-        self.learner.ensure_captured()
-        for selector in self.history.values():
-            selector.network.ensure_captured()
 
     @torch.no_grad()
     def sample_learner(
