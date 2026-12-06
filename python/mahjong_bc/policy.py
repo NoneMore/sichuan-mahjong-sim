@@ -136,8 +136,14 @@ class _SuitRankEncoder(nn.Module):
     def forward(self, states: Tensor) -> Tensor:
         return self._encode_features(*_suit_rank_features(states))
 
-    def _encode_features(self, planes: Tensor, global_features: Tensor) -> Tensor:
-        local = self.ranks(planes.contiguous(memory_format=torch.channels_last))
+    def _encode_features(
+        self,
+        planes: Tensor,
+        global_features: Tensor,
+        *,
+        memory_format: torch.memory_format = torch.channels_last,
+    ) -> Tensor:
+        local = self.ranks(planes.contiguous(memory_format=memory_format))
         # Fuse the full rank maps in canonical suit order. The teacher can use
         # suit identity for ties, while neighboring ranks share the local weights.
         local = local.permute(0, 2, 3, 1).flatten(1)

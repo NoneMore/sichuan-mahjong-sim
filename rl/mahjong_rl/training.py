@@ -7,21 +7,17 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
-from mahjong_bc.policy import CandidatePolicy
 from torch import Tensor, nn
-from torch.nn import functional as F
 
-from ._optimize_batches import OptimizeBatches, PolicyBatch
-from .config import TrainConfig
-from .model import Critic, FiniteChecks, legal_log_probs, require_finite
-from .rollout import Rollout, Step
+from .model import FiniteChecks, require_finite
 
 if TYPE_CHECKING:
-    from .profiling import IterationProfile
+    from ._optimize_batches import PolicyBatch
+    from .config import TrainConfig
+    from .rollout import Rollout, Step
 
 
 type _Section = Callable[[str], AbstractContextManager[object]]
@@ -141,24 +137,6 @@ def _floating_tensors(value: object) -> Iterator[Tensor]:
         raise ValueError("nonfinite scalar in training state")
 
 
-def _state_chunks(group: list[Tensor]) -> Iterator[Tensor]:
-    # Amortize CUDA reductions for small tensors without copying wide weights.
-    limit = 2**20
-    pending, size = [], 0
-    for tensor in group:
-        count = tensor.numel()
-        if pending and size + count > limit:
-            yield torch.cat(pending)
-            pending, size = [], 0
-        if count >= limit:
-            yield tensor
-        else:
-            pending.append(tensor.reshape(-1))
-            size += count
-    if pending:
-        yield torch.cat(pending)
-
-
 def _validate_states(*states: tuple[object, str]) -> None:
     checks = defaultdict(FiniteChecks)
     groups: dict[tuple[torch.device, torch.dtype, str], list[Tensor]] = defaultdict(
@@ -167,14 +145,13 @@ def _validate_states(*states: tuple[object, str]) -> None:
     for state, label in states:
         message = f"{label} contains nonfinite state"
         for tensor in _floating_tensors(state):
-            if tensor.is_cuda:
+            if tensor.is_cuda and tensor.numel() and not tensor.is_complex():
                 groups[tensor.device, tensor.dtype, message].append(tensor)
             else:
                 checks[tensor.device].add(tensor, message)
     for (device, _, message), group in groups.items():
-        device_checks = checks[device]
-        for chunk in _state_chunks(group):
-            device_checks.add(chunk, message)
+        norms = torch._foreach_norm(group, ord=float("inf"))
+        checks[device].add(torch.stack(norms), message)
     for device_checks in checks.values():
         device_checks.validate()
 
@@ -195,101 +172,53 @@ def update(
     with section("check"):
         checks.add(loss, "training loss must be finite")
         checks.validate()
-    optimizer.zero_grad(set_to_none=True)
-    with section("backward"):
-        loss.backward()
-    with section("clip"):
-        norm = torch.nn.utils.clip_grad_norm_(
-            model.parameters(), maximum, error_if_nonfinite=True
-        )
-    with section("step"):
-        optimizer.step()
-    with section("validate"):
-        # AdamW updates the slot tensors, not the validated options.
-        _validate_states(
-            (model.state_dict(), "updated model"),
-            (optimizer.state, "updated optimizer"),
-        )
-    optimizer.zero_grad(set_to_none=True)
+    # No gradients survive an update, including when backward or clipping fails.
+    try:
+        with section("backward"):
+            loss.backward()
+        with section("clip"):
+            norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), maximum, error_if_nonfinite=True
+            )
+        with section("step"):
+            optimizer.step()
+    finally:
+        optimizer.zero_grad(set_to_none=True)
     return norm.detach()
 
 
-def _update_actor(
-    actor: CandidatePolicy,
-    reference: CandidatePolicy,
-    optimizer: torch.optim.AdamW,
+def evaluation_rows(
+    values: Tensor,
     policy: PolicyBatch,
+    logs: Tensor,
+    reference_logs: Tensor,
     config: TrainConfig,
-    section: _Section,
-) -> tuple[Tensor, Tensor]:
-    assert policy.advantages is not None
-    checks = FiniteChecks()
-    with section("forward"):
-        logs = legal_log_probs(actor, policy.inputs, checks=checks)
-    with section("reference"), torch.no_grad():
-        reference_logs = legal_log_probs(reference, policy.inputs, checks=checks)
-    with section("terms"):
-        ratio, _, kl, entropy = policy_terms(
-            logs,
-            reference_logs,
-            policy.inputs.mask,
-            policy.selected,
-            policy.old_logs,
-            checks=checks,
-        )
-        loss = actor_loss(ratio, policy.advantages, kl, entropy, config)
-    norm = update(
-        actor,
-        optimizer,
-        loss,
-        config.actor_max_grad_norm,
+    checks: FiniteChecks,
+) -> Tensor:
+    ratio, delta, kl, entropy = policy_terms(
+        logs,
+        reference_logs,
+        policy.inputs.mask,
+        policy.selected,
+        policy.old_logs,
         checks=checks,
-        section=section,
     )
-    return norm, loss.detach()
+    delta = delta.double()
+    return torch.stack(
+        (
+            values.double(),
+            kl.double(),
+            entropy.double(),
+            (ratio.sub(1).abs() > config.clip_epsilon).double(),
+            delta.expm1() - delta,
+        )
+    )
 
 
-@torch.no_grad()
-def evaluate_rollout(
-    actor: CandidatePolicy,
-    critic: Critic,
-    reference: CandidatePolicy,
-    targets: Targets,
-    batches: OptimizeBatches,
-    config: TrainConfig,
-) -> dict:
-    metrics = []
-    for positions in torch.arange(len(targets.rows)).split(config.minibatch_size):
-        batch = batches.batch(positions, training=False)
-        checks = FiniteChecks()
-        values = critic(batch.states, checks=checks).double()
-        if batch.policy is not None:
-            policy = batch.policy
-            ratio, delta, kl, entropy = policy_terms(
-                legal_log_probs(actor, policy.inputs, checks=checks),
-                legal_log_probs(reference, policy.inputs, checks=checks),
-                policy.inputs.mask,
-                policy.selected,
-                policy.old_logs,
-                checks=checks,
-            )
-            delta = delta.double()
-            values = torch.stack(
-                (
-                    values,
-                    kl.double(),
-                    entropy.double(),
-                    (ratio.sub(1).abs() > config.clip_epsilon).double(),
-                    delta.expm1() - delta,
-                )
-            )
-        checks.validate()
-        # Keep only one minibatch of evaluation diagnostics on the device.
-        metrics.append(values.cpu())
-    metrics = torch.cat(metrics, dim=-1)
+def evaluation_summary(metrics: Tensor, mc: Tensor) -> dict:
     ppo = metrics.ndim == 2
     values = metrics[0] if ppo else metrics
-    mc = targets.mc.double()
+    mc = mc.double()
     variance = mc.var(correction=0).item()
     ev = 1 - (mc - values).var(correction=0).item() / variance if variance else None
     policy_metrics = metrics[1:].mean(dim=1).tolist() if ppo else [None] * 4
@@ -319,85 +248,16 @@ def _update_metrics(
     return stats[: len(norms)], total
 
 
-def optimize(
-    actor: CandidatePolicy,
-    critic: Critic,
-    reference: CandidatePolicy,
-    actor_optimizer: torch.optim.AdamW,
-    critic_optimizer: torch.optim.AdamW,
-    rollout: Rollout,
-    version: int,
-    phase: str,
-    config: TrainConfig,
-    shuffle: torch.Generator,
-    *,
-    profiler: IterationProfile | None = None,
+def update_summary(
+    diagnostics: dict,
+    actor_updates: list[tuple[Tensor, Tensor, int]],
+    critic_updates: list[tuple[Tensor, Tensor, int]],
+    occurrences: int,
 ) -> dict:
-    if profiler is None:
-        section = actor_section = critic_section = nullcontext
-    else:
-        section = profiler.optimize_section
-        actor_section = partial(section, prefix="actor_")
-        critic_section = partial(section, prefix="critic_")
-    with section("prepare_targets"):
-        targets = prepare_targets(rollout, version, config)
-    ppo = phase == "ppo"
-    with section("stage_rollout"):
-        batches = OptimizeBatches(targets, config.device, ppo=ppo)
-    if profiler is not None:
-        profiler.staged_rollout_bytes = batches.staged_bytes
-        if ppo:
-            profiler.valid_candidates = (
-                sum(step.candidate_features.shape[0] for step in targets.rows)
-                * config.epochs
-            )
-    actor_updates, critic_updates = [], []
-    occurrences = len(targets.rows) * config.epochs
-    for _ in range(config.epochs):
-        order = torch.randperm(len(targets.rows), generator=shuffle)
-        for positions in order.split(config.minibatch_size):
-            with section("collate"):
-                batch = batches.batch(positions, training=True)
-            size = len(positions)
-            if batch.policy is not None:
-                if profiler is not None:
-                    profiler.padded_candidates += batch.policy.inputs.mask.numel()
-                with actor_section("update"):
-                    norm, loss = _update_actor(
-                        actor,
-                        reference,
-                        actor_optimizer,
-                        batch.policy,
-                        config,
-                        actor_section,
-                    )
-                    actor_updates.append((norm, loss, size))
-            with critic_section("update"):
-                checks = FiniteChecks()
-                assert batch.critic_targets is not None
-                with critic_section("forward"):
-                    loss = F.huber_loss(
-                        critic(batch.states, checks=checks),
-                        batch.critic_targets,
-                        delta=config.huber_delta,
-                    )
-                norm = update(
-                    critic,
-                    critic_optimizer,
-                    loss,
-                    config.critic_max_grad_norm,
-                    checks=checks,
-                    section=critic_section,
-                )
-                critic_updates.append((norm, loss.detach(), size))
-    with section("evaluate_rollout"):
-        diagnostics = evaluate_rollout(
-            actor, critic, reference, targets, batches, config
-        )
-        actor_norms, actor_total = _update_metrics(actor_updates)
-        critic_norms, critic_total = _update_metrics(critic_updates)
+    actor_norms, actor_total = _update_metrics(actor_updates)
+    critic_norms, critic_total = _update_metrics(critic_updates)
     diagnostics.update(
-        actor_loss=actor_total / occurrences if ppo else None,
+        actor_loss=actor_total / occurrences if actor_norms else None,
         critic_loss=critic_total / occurrences,
         actor_grad_norms=actor_norms,
         critic_grad_norms=critic_norms,

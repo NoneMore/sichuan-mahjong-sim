@@ -13,6 +13,7 @@ from mahjong_bc.checkpoint import save_checkpoint
 from mahjong_bc.constants import ROLE_POLICY, SPLIT_ALGORITHM
 from mahjong_bc.policy import CandidatePolicy
 
+from ._optimize_runtime import OptimizeRuntime
 from ._rollout_runtime import RolloutRuntime
 from .config import TrainConfig, integer
 from .planning import MIXED_MODES, Snapshot, build_plan
@@ -37,7 +38,7 @@ from .recovery import (
     write_commit,
 )
 from .rollout import LearnerSelector, collect
-from .training import finite_state, optimize
+from .training import finite_state
 
 
 def _iteration_limit(value: int | None) -> None:
@@ -62,6 +63,8 @@ def _run_iterations(
     iteration_limit: int | None,
     profiler: InvocationProfile | None,
     initial_history: dict[Snapshot, CandidatePolicy],
+    *,
+    cuda_graphs: bool = True,
 ) -> dict:
     if profiler is not None:
         profiler.write_plan(commit, iteration_limit)
@@ -79,6 +82,7 @@ def _run_iterations(
     with (
         torch.enable_grad(),
         torch.device("cpu"),
+        torch.cuda.device(device) if device.type == "cuda" else nullcontext(),
         torch.autocast(device.type, enabled=False),
     ):
         runtime = RolloutRuntime(
@@ -87,8 +91,9 @@ def _run_iterations(
             device,
             streams.sample,
             config.history_capacity,
-            cuda_graphs=config.rollout_cuda_graphs,
+            cuda_graphs=cuda_graphs and config.rollout_cuda_graphs,
         )
+        optimizer = OptimizeRuntime(models, config, cuda_graphs=cuda_graphs)
         for snapshot in tuple(initial_history):
             runtime.adopt(snapshot, initial_history.pop(snapshot))
         while phase is not None and (
@@ -97,8 +102,6 @@ def _run_iterations(
             ordinal = progress["version"] + 1
             measured = profiler.select(completed + 1) if profiler is not None else None
             stage = measured.stage if measured is not None else nullcontext
-            if measured is not None and measured.trace is not None:
-                runtime.ensure_captured()
             with measured.measure() if measured is not None else nullcontext():
                 with stage("plan"):
                     plan, seed_cursor, placements = build_plan(
@@ -132,18 +135,8 @@ def _run_iterations(
                         profiler=measured,
                     )
                 with stage("optimize"):
-                    metrics = optimize(
-                        models.actor,
-                        models.critic,
-                        models.reference,
-                        models.actor_optimizer,
-                        models.critic_optimizer,
-                        rollout,
-                        ordinal,
-                        phase,
-                        config,
-                        streams.shuffle,
-                        profiler=measured,
+                    metrics = optimizer.optimize(
+                        rollout, ordinal, phase, streams.shuffle, profiler=measured
                     )
 
                 progress = {
@@ -168,6 +161,8 @@ def _run_iterations(
                         commit["pool"] = [asdict(entry) for entry in runtime.history]
                 with stage("commit"):
                     diagnostics = {**rollout.diagnostics, **metrics}
+                    if device.type == "cuda" and not cuda_graphs:
+                        diagnostics["cuda_graphs_disabled"] = True
                     commit["iterations"].append(
                         {"diagnostics": diagnostics, "games": rollout.games}
                     )
@@ -254,8 +249,9 @@ def resume(
     ppo_iterations: int | None = None,
     iteration_limit: int | None = None,
     profiling: ProfileOptions | None = None,
+    cuda_graphs: bool = True,
 ) -> dict:
-    """Restore a run and optionally extend its total PPO budget before collection."""
+    """Restore a run, optionally extending its budget or skipping CUDA Graphs."""
     _iteration_limit(iteration_limit)
     directory = Path(directory).resolve()
     commit = read_commit(directory)
@@ -299,6 +295,7 @@ def resume(
         iteration_limit,
         profiler,
         initial_history,
+        cuda_graphs=cuda_graphs,
     )
 
 

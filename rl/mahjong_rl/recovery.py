@@ -204,12 +204,15 @@ class Models:
             critic = Critic(actor).to(config.device)
         actor.to(config.device).eval().requires_grad_(True)
         reference = frozen(actor)
+        if config.fast_optimize:
+            for model in (actor, critic, reference):
+                model.state_encoder.ranks.to(memory_format=torch.contiguous_format)
         return cls(
             actor,
             critic.eval(),
             reference,
-            make_optimizer(actor, config.actor_optimizer),
-            make_optimizer(critic, config.critic_optimizer),
+            make_optimizer(actor, config.resolved_optimizer("actor_optimizer")),
+            make_optimizer(critic, config.resolved_optimizer("critic_optimizer")),
         )
 
     def capture(self, commit: dict) -> None:

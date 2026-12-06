@@ -111,6 +111,7 @@ class IterationProfile:
         self.rollout_valid_candidates = 0
         self.rollout_padded_candidates = 0
         self.staged_rollout_bytes = 0
+        self.optimize_graph_minibatches = 0
         self.trace = (
             profile(activities=invocation.activities) if invocation.activities else None
         )
@@ -239,6 +240,9 @@ class IterationProfile:
                     "rows": eligible,
                     "minibatches": critic_updates,
                     "actor_updates": len(diagnostics["actor_grad_norms"]),
+                    "graph_minibatches": self.optimize_graph_minibatches,
+                    "eager_minibatches": critic_updates
+                    - self.optimize_graph_minibatches,
                     "critic_updates": critic_updates,
                     "valid_candidates": self.valid_candidates,
                     "padded_candidates": self.padded_candidates,
@@ -250,7 +254,15 @@ class IterationProfile:
                         for name in (
                             "prepare_targets",
                             "stage_rollout",
+                            "cache_reference",
                             "collate",
+                            "graph_capture",
+                            "graph_replay",
+                            "check",
+                            "backward",
+                            "clip",
+                            "step",
+                            "validate_iteration",
                             "actor_update",
                             "actor_forward",
                             "actor_reference",
@@ -259,14 +271,12 @@ class IterationProfile:
                             "actor_backward",
                             "actor_clip",
                             "actor_step",
-                            "actor_validate",
                             "critic_update",
                             "critic_forward",
                             "critic_check",
                             "critic_backward",
                             "critic_clip",
                             "critic_step",
-                            "critic_validate",
                             "evaluate_rollout",
                         )
                     },

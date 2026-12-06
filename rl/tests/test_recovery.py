@@ -14,7 +14,15 @@ import pytest
 import torch
 from mahjong_bc.policy import build_policy
 from mahjong_eval.execution import ExecutionError
-from mahjong_rl import _optimize_batches, _rollout_runtime, cli, profiling, rollout, run
+from mahjong_rl import (
+    _optimize_batches,
+    _optimize_runtime,
+    _rollout_runtime,
+    cli,
+    profiling,
+    rollout,
+    run,
+)
 from mahjong_rl.config import U64_MAX, TrainConfig
 from mahjong_rl.planning import Snapshot
 from mahjong_rl.recovery import COMMIT_NAME, SNAPSHOT_DIR, read_commit, write_commit
@@ -161,7 +169,7 @@ def test_nonfinite_adam_state_preserves_ppo_boundary(
     run.train(
         bc_checkpoint,
         interrupted,
-        config=replace(small_run, device=device),
+        config=replace(small_run, device=device, optimize_cuda="exact"),
         iteration_limit=1,
     )
     shutil.copytree(interrupted, control)
@@ -187,6 +195,139 @@ def test_nonfinite_adam_state_preserves_ppo_boundary(
     actual = read_commit(interrupted)
     verify_pool(interrupted, actual)
     equal(logical_state(read_commit(control)), logical_state(actual))
+
+
+@CUDA
+@pytest.mark.parametrize("fault", ["forward", "loss", "gradient", "moment"])
+def test_optimize_graph_failure_does_not_publish(
+    fault, tmp_path, bc_checkpoint, small_run, monkeypatch
+):
+    config = replace(
+        small_run, device="cuda", minibatch_size=8, rollout_cuda_graphs=False
+    )
+    interrupted, control = tmp_path / "interrupted", tmp_path / "control"
+    run.train(bc_checkpoint, interrupted, config=config, iteration_limit=1)
+    shutil.copytree(interrupted, control)
+    boundary = (interrupted / COMMIT_NAME).read_bytes()
+    # Capture the runtime so we can compare the first failed replay in device memory.
+    runtime_init = _optimize_runtime.OptimizeRuntime.__init__
+    invocations = []
+
+    def remember(self, *args, **kwargs):
+        runtime_init(self, *args, **kwargs)
+        invocations.append(self)
+
+    real_replay = _optimize_runtime._GraphBucket.replay
+    replays = 0
+
+    def replay_with_injection(bucket):
+        nonlocal replays
+        replays += 1
+        if replays != 1:
+            return real_replay(bucket)
+        runtime = invocations[-1]
+        actor, critic = runtime.actor_update, runtime.critic_update
+        if fault == "forward":
+            bucket.batch.policy.inputs.candidates[0, 0, 0] = float("nan")
+        tensors = [
+            tensor
+            for optimizer in (actor, critic)
+            for tensor in (
+                *optimizer.params,
+                *optimizer.steps,
+                *optimizer.moments,
+                *optimizer.squares,
+            )
+        ]
+        before = [tensor.detach().clone() for tensor in tensors]
+        result = real_replay(bucket)
+        if fault == "moment":
+            actor.moments[0].fill_(float("inf"))
+        else:
+            assert all(torch.equal(a, b) for a, b in zip(before, tensors, strict=True))
+        return result
+
+    step = _optimize_runtime.OptimizeRuntime._fast_batch
+
+    def with_invalid_gradient(self, batch, *args, **kwargs):
+        if batch.policy is None:
+            return step(self, batch, *args, **kwargs)
+        param = self.actor_update.params[0]
+        hook = param.register_hook(lambda grad: torch.full_like(grad, float("inf")))
+        try:
+            return step(self, batch, *args, **kwargs)
+        finally:
+            hook.remove()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_optimize_runtime.OptimizeRuntime, "__init__", remember)
+        patch.setattr(_optimize_runtime._GraphBucket, "replay", replay_with_injection)
+        if fault == "loss":
+            actor_loss = _optimize_runtime.training.actor_loss
+            patch.setattr(
+                _optimize_runtime.training,
+                "actor_loss",
+                lambda *args: actor_loss(*args) + float("inf"),
+            )
+        if fault == "gradient":
+            patch.setattr(
+                _optimize_runtime.OptimizeRuntime, "_fast_batch", with_invalid_gradient
+            )
+        message = (
+            "updated optimizer" if fault == "moment" else "nonfinite CUDA Optimize"
+        )
+        with pytest.raises(ValueError, match=message):
+            run.resume(interrupted)
+    assert replays > 0
+    assert (interrupted / COMMIT_NAME).read_bytes() == boundary
+    assert len(list((interrupted / SNAPSHOT_DIR).glob("*.pt"))) == 1
+    run.resume(interrupted)
+    run.resume(control)
+    equal(read_commit(interrupted), read_commit(control))
+
+
+@CUDA
+@pytest.mark.parametrize("stage", ["rollout", "optimize"])
+def test_resume_without_graphs_after_capture_failure(
+    tmp_path, bc_checkpoint, small_run, monkeypatch, capsys, stage
+):
+    directory = tmp_path / "run"
+    config = replace(small_run, device="cuda", minibatch_size=8)
+    run.train(bc_checkpoint, directory, config=config, iteration_limit=1)
+    boundary = (directory / COMMIT_NAME).read_bytes()
+    bucket = (
+        _rollout_runtime._Bucket
+        if stage == "rollout"
+        else _optimize_runtime._GraphBucket
+    )
+    original = bucket._record
+
+    def fail_during_capture(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("injected capture failure")
+
+    monkeypatch.setattr(bucket, "_record", fail_during_capture)
+    resume_args = ["resume", "--run-dir", str(directory)]
+    assert cli.main(resume_args) == 1
+    assert "resume --no-cuda-graphs" in capsys.readouterr().err
+    assert (directory / COMMIT_NAME).read_bytes() == boundary
+    assert len(list((directory / SNAPSHOT_DIR).glob("*.pt"))) == 1
+
+    monkeypatch.setattr(
+        _rollout_runtime, "_Bucket", lambda *args: pytest.fail("Rollout graph captured")
+    )
+    monkeypatch.setattr(
+        _optimize_runtime,
+        "_GraphBucket",
+        lambda *args: pytest.fail("Optimize graph captured"),
+    )
+    assert cli.main([*resume_args, "--no-cuda-graphs"]) == 0
+    committed = read_commit(directory)
+    assert committed["config"] == config.to_dict()
+    assert committed["progress"]["ppo"] == config.ppo_iterations
+    assert committed["iterations"][-1]["diagnostics"]["cuda_graphs_disabled"] is True
+    verify_pool(directory, committed)
 
 
 def test_exhausted_extension_matches_uninterrupted_longer_budget(
@@ -415,15 +556,24 @@ def test_accepts_compatible_best_checkpoint(
 
 
 @pytest.mark.parametrize(
-    ("device", "cuda_graphs"),
+    ("device", "cuda_graphs", "optimize_cuda", "stage_rollout"),
     [
-        pytest.param("cpu", True, id="cpu"),
-        pytest.param("cuda:0", True, marks=CUDA, id="cuda-graphs"),
-        pytest.param("cuda:0", False, marks=CUDA, id="cuda-eager"),
+        pytest.param("cpu", True, "graphs", True, id="cpu"),
+        pytest.param("cuda:0", True, "graphs", True, marks=CUDA, id="cuda-graphs"),
+        pytest.param("cuda:0", False, "eager", True, marks=CUDA, id="cuda-eager"),
+        pytest.param("cuda:0", True, "exact", True, marks=CUDA, id="cuda-exact"),
+        pytest.param("cuda:0", True, "graphs", False, marks=CUDA, id="cuda-unstaged"),
     ],
 )
 def test_profile_window_and_replay_equivalence(
-    tmp_path, bc_checkpoint, small_run, device, cuda_graphs, monkeypatch
+    tmp_path,
+    bc_checkpoint,
+    small_run,
+    device,
+    cuda_graphs,
+    optimize_cuda,
+    stage_rollout,
+    monkeypatch,
 ):
     config = replace(
         small_run,
@@ -431,8 +581,17 @@ def test_profile_window_and_replay_equivalence(
         games_per_iteration=3,
         mode_weights=(1, 1, 1),
         epochs=2,
+        minibatch_size=16 if device != "cpu" else small_run.minibatch_size,
         rollout_cuda_graphs=cuda_graphs,
+        optimize_cuda=optimize_cuda,
     )
+    if not stage_rollout:
+        monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
+        monkeypatch.setattr(
+            _optimize_runtime,
+            "_GraphBucket",
+            lambda *args: pytest.fail("Optimize captured an unstaged minibatch"),
+        )
     if not cuda_graphs:
         monkeypatch.setattr(
             _rollout_runtime, "_GraphPool", lambda _: pytest.fail("graphs disabled")
@@ -456,6 +615,11 @@ def test_profile_window_and_replay_equivalence(
     traces[:] = traces[:1]
 
     output = tmp_path / "profile"
+    graphs_configured = config.fast_optimize and optimize_cuda == "graphs"
+    expect_capture = graphs_configured and stage_rollout
+    skipped = 0 if graphs_configured else 1
+    trace_version = 2 + skipped
+    stem = f"iteration-{trace_version:06d}"
     args = [
         "resume",
         "--run-dir",
@@ -465,9 +629,9 @@ def test_profile_window_and_replay_equivalence(
         "--profile-out",
         str(output),
         "--profile-skip",
-        "1",
+        str(skipped),
         "--profile-iterations",
-        "3",
+        "1" if graphs_configured else "3",
         "--iteration-limit",
         "2",
         "--profile-trace",
@@ -483,8 +647,9 @@ def test_profile_window_and_replay_equivalence(
     assert plan["starting_progress"] == start["progress"]
     assert plan["starting_pool"] == start["pool"]
     assert plan["config"]["ppo_iterations"] == 2
-    record = json.loads((output / "iteration-000003.json").read_text(encoding="utf-8"))
-    assert record["iteration"] == 3 and record["invocation_iteration"] == 2
+    record = json.loads((output / f"{stem}.json").read_text(encoding="utf-8"))
+    assert record["iteration"] == trace_version
+    assert record["invocation_iteration"] == 1 + skipped
     stages = record["stage_seconds"]
     assert {"rollout", "optimize", "publish_snapshot", "commit"} <= stages.keys()
     assert all("." not in stage for stage in stages)
@@ -532,20 +697,23 @@ def test_profile_window_and_replay_equivalence(
         <= opt["valid_candidates"]
         <= opt["padded_candidates"]
     )
-    trace_name = "iteration-000003.trace.json.gz"
+    trace_name = f"{stem}.trace.json.gz"
     assert record["trace"] == trace_name
     with gzip.open(output / trace_name, "rt", encoding="utf-8") as stream:
         events = json.load(stream)["traceEvents"]
-    ranges = Counter(event["name"] for event in events if event.get("ph") == "X")
-    common = ("forward", "check", "backward", "clip", "step", "validate")
-    for model, substages in (
-        ("actor", (*common, "reference", "terms")),
-        ("critic", common),
-    ):
-        for substage in substages:
-            name = f"{model}_{substage}"
-            assert opt[f"{name}_seconds"] > 0
-            assert ranges[f"rl.optimize.{name}"] == minibatches
+    ranges = Counter(
+        event["name"]
+        for event in events
+        if event.get("ph") == "X" and event.get("cat") == "user_annotation"
+    )
+    captured = (
+        config.epochs * (eligible // config.minibatch_size) if expect_capture else 0
+    )
+    assert opt["graph_minibatches"] == ranges["rl.optimize.graph_replay"] == captured
+    assert opt["eager_minibatches"] == minibatches - captured
+    assert bool(ranges["rl.optimize.graph_capture"]) == expect_capture
+    for model in ("actor", "critic"):
+        assert ranges[f"rl.optimize.{model}_forward"] == minibatches - captured
     assert {
         "rl.rollout.learner_select",
         "rl.rollout.learner_actor",
@@ -554,14 +722,12 @@ def test_profile_window_and_replay_equivalence(
         "rl.optimize.prepare_targets",
         "rl.optimize.stage_rollout",
         "rl.optimize.collate",
-        "rl.optimize.actor_update",
-        "rl.optimize.critic_update",
         "rl.optimize.evaluate_rollout",
         "rl.commit",
     } <= ranges.keys()
     assert {item.name for item in output.iterdir()} == {
         "plan.json",
-        "iteration-000003.json",
+        f"{stem}.json",
         trace_name,
     }
 

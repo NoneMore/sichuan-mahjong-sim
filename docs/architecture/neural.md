@@ -146,12 +146,19 @@ invocation-local runtime binds verified v3 historical snapshots to reusable
 slots. CUDA Graphs replay bucketed inference for the learner and eligible
 historical slots against live parameter storage, leaving sampling outside
 capture. CPU and out-of-grid batches use eager inference, as do historical
-opponents when the configured pool exceeds the graph-slot cap. Trace windows
-pre-capture graphs outside the profiler.
+opponents when the configured pool exceeds the graph-slot cap. Rollout and
+Optimize capture on first use, including under a trace.
 
-[CUDA Optimize staging](../../rl/README.md#recovery-and-diagnostics) preserves
-shuffle order and local minibatch shapes. Optimize checks gradients before
-each step and model and AdamW state after it.
+[Optimize](../../rl/README.md#recovery-and-diagnostics) uses one shuffle,
+minibatch and diagnostics flow across CPU and CUDA. CPU and CUDA `exact`
+retain the original batch shapes and check forward results before backward.
+CUDA staging and graph buffers are invocation-local; feature and frozen
+reference caches belong to one rollout. The fast path uses contiguous
+convolutions and a factored scorer for Optimize without changing the BC
+checkpoint layout. Joint PPO graphs bind persistent parameters and AdamW slots;
+gradients stay inside each replay. A device flag skips both steps on a non-finite
+forward result, loss or gradient norm. The iteration validates updated parameters
+and moments before publishing a snapshot or committing recovery.
 
 One recovery file commits each completed iteration, including the lightweight
 game records and RNG state. Snapshot publication precedes the commit, so resume

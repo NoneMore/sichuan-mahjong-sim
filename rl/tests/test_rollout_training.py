@@ -13,6 +13,7 @@ from mahjong_eval.execution import (
     GameSpec,
 )
 from mahjong_rl import _optimize_batches, training
+from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl.config import TrainConfig
 from mahjong_rl.model import FiniteChecks, legal_log_probs
 from mahjong_rl.planning import PlannedGame
@@ -241,10 +242,16 @@ def test_cuda_batches_match_host_layout(ppo, monkeypatch):
     collector, plan, games = complete_example()
     rollout = collector.complete(plan, games)
     targets = training.prepare_targets(rollout, 1, TrainConfig())
-    staged = _optimize_batches.OptimizeBatches(targets, "cuda", ppo=ppo)
+    device = torch.device("cuda")
+    staging = _optimize_batches.StagingBuffer(device)
+    staged = _optimize_batches.OptimizeBatches(
+        targets, "cuda", ppo=ppo, staging=staging
+    )
     assert staged.staged_bytes > 0
     monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
-    fallback = _optimize_batches.OptimizeBatches(targets, "cuda", ppo=ppo)
+    fallback = _optimize_batches.OptimizeBatches(
+        targets, "cuda", ppo=ppo, staging=staging
+    )
     assert fallback.staged_bytes == 0
 
     def assert_same(actual, expected):
@@ -272,6 +279,42 @@ def test_cuda_batches_match_host_layout(ppo, monkeypatch):
                 assert metrics.policy.advantages is None
             else:
                 assert batch.policy is metrics.policy is None
+
+
+@CUDA
+@pytest.mark.parametrize("case", ["short", "wide", "budget"])
+def test_optimize_graph_fallbacks(case, small_model, monkeypatch):
+    collector, plan, games = complete_example()
+    rollout = collector.complete(plan, games)
+    config = TrainConfig(device="cuda", minibatch_size=2, epochs=1)
+    if case == "budget":
+        monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
+    if case == "wide":
+        rollout = replace(
+            rollout,
+            trajectories=tuple(
+                replace(
+                    trajectory,
+                    steps=tuple(
+                        replace(
+                            step,
+                            candidate_features=np.repeat(
+                                step.candidate_features[:1], 129, axis=0
+                            ),
+                        )
+                        for step in trajectory.steps
+                    ),
+                )
+                for trajectory in rollout.trajectories
+            ),
+        )
+    models = Models.create(small_model, config)
+    runtime = OptimizeRuntime(models, config)
+    result = runtime.optimize(rollout, 1, "ppo", torch.Generator().manual_seed(7), None)
+    assert len(result["actor_grad_norms"]) == len(result["critic_grad_norms"]) == 2
+    assert bool(runtime.graphs) == (case == "short")
+    for optimizer in (models.actor_optimizer, models.critic_optimizer):
+        assert all(slot["step"].item() == 2 for slot in optimizer.state.values())
 
 
 class Logits(nn.Module):
@@ -350,6 +393,7 @@ def test_invalid_policy_terms_abort_before_backward(failure):
         # Clipping can hide an overflowing ratio in an otherwise finite loss.
         assert loss.isfinite()
     optimizer = torch.optim.AdamW(actor.parameters())
+    loss.register_hook(lambda _: pytest.fail("invalid policy terms reached backward"))
     with pytest.raises(ValueError, match=match):
         training.update(actor, optimizer, loss, 0.5, checks=checks)
     assert not optimizer.state
@@ -412,17 +456,8 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
         return real_update(model, optimizer, loss, maximum, **kwargs)
 
     monkeypatch.setattr(training, "update", observe)
-    result = training.optimize(
-        models.actor,
-        models.critic,
-        models.reference,
-        models.actor_optimizer,
-        models.critic_optimizer,
-        rollout,
-        1,
-        "ppo",
-        config,
-        torch.Generator().manual_seed(7),
+    result = OptimizeRuntime(models, config).optimize(
+        rollout, 1, "ppo", torch.Generator().manual_seed(7)
     )
     assert len(calls) == 1
     for old, new in zip(
