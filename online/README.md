@@ -193,10 +193,6 @@ the extension's build-time source hash for `crates/python`, `src` and
 `crates/neural`. `source_complete` flags missing inputs. Git metadata requires
 an actual source checkout. The neural crate records collection provenance separately.
 
-The [historical matched refactor comparison](https://github.com/NoneMore/sichuan-mahjong-sim/blob/f8a0fa3a5ba6d78f3d4e24cbc944fbd11e8f976f/specs/archive/online-evaluation-refactor/verification.md)
-records the fixed CPU/CUDA trace and timing workload; it is evidence for
-that revision, not a current throughput guarantee.
-
 ## Build and verify
 
 [`crates/python`](../crates/python/Cargo.toml) is a standalone workspace excluded

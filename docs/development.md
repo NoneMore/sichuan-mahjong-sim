@@ -10,9 +10,9 @@ documentation that materially helps understanding, development or verification;
 remove repetition, unnecessary defensive caveats and stale details. Keep shared
 conventions discoverable from the [project README](../README.md).
 
-Working materials serve the work at hand. Preserve useful findings in their
-natural context, including necessary research evidence; do not require past
-work to understand or use the current development baseline.
+Working materials serve the work at hand. Keep findings only while they help
+understand, develop or verify the current system; do not require past work
+to understand or use the current development baseline.
 
 ## Running
 
@@ -76,7 +76,8 @@ a commit manifest and SHA-256 checksum.
 
 Run the relevant checks locally before submitting changes. A successful CI run
 verifies that specific source revision; it does not establish a performance
-guarantee or replay equivalence to earlier revisions. For game changes, verify legality, information isolation, tile conservation,
+guarantee or replay equivalence to earlier revisions. For game changes, verify legality,
+information isolation, tile conservation,
 zero-sum settlement and replay as applicable. For Rust/Python protocol changes,
 update producer/consumer tests, validate real handoffs and revise compatibility
 versions when semantics require it.
@@ -84,6 +85,5 @@ versions when semantics require it.
 For strategy or performance conclusions, fix revisions, seeds, workloads,
 measurement conditions, statistical units and acceptance criteria before
 collecting results. Use controlled paired measurements outside shared CI
-runners for performance claims. Preserve the evidence and provenance needed
-to support consequential conclusions; verify retention and recovery needs
-before discarding experiment outputs.
+runners for performance claims. Preserve evidence and provenance needed for current research claims and
+applicable retention or recovery requirements.

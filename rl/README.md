@@ -11,14 +11,12 @@ checkpoint and use two Critic warmup iterations and 128 PPO iterations at
 64 games per iteration. Use each checkpoint as an individual policy. Panel
 comparisons give the three policies equal weight within each deal block.
 
-Pilot 04 confirmed the panel on 4,096 held-out Test deals. Each policy and
-the original BC played all six greedy 2N2T seat placements against the native
-Heuristic Teacher, for 98,304 games in total. The panel gained **0.1512
-points per seat per game** over BC (paired 95% CI [0.1288, 0.1736]) and scored
-**+0.0838** net against the Teacher (95% CI [0.0652, 0.1024]). All three
-individual gains over BC had positive lower bounds. The confirmation
-applies to these frozen models. Reserve this Test cohort for confirmation
-records and use validation deals for policy and hyperparameter selection.
+The frozen panel was confirmed against BC and the native Heuristic Teacher
+on 4,096 held-out Test deals at the evaluator revision recorded in the
+manifest. Those results characterize the frozen models on that evaluator;
+recheck comparability when evaluation semantics change. Reserve this Test
+cohort for confirmation and use validation deals for policy and
+hyperparameter selection.
 
 The [manifest](reference/baseline-v1/manifest.json) records the
 checkpoint hashes, training settings, evaluator identity and confirmation
@@ -38,9 +36,6 @@ after [installation](#install).
 mahjong-eval compare --checkpoint artifacts/rl-baseline-v1/models/seed-7.pt \
   --split validation --seeds 2,10 --out runs/rl-baseline-v1-validation
 ```
-
-For targeted experimental findings and reproducible comparisons, see
-[RL research](research.md).
 
 ## Install
 
