@@ -6,7 +6,7 @@ Offline behavior cloning for Sichuan mahjong: Rust
 No Rust bindings or original corpus are needed after preparation. Online play
 is outside this package.
 
-For the complete collection-to-evaluation sequence, see the [BC pipeline guide](../docs/guides/bc-pipeline.md).
+For the complete collection-to-evaluation sequence, see the [BC pipeline guide](../docs/bc-pipeline.md).
 
 ## Setup and commands
 
@@ -157,7 +157,7 @@ their total capacity is `2*(4060*B + 165*B*C)` bytes for training and
 `2*(4076*B + 165*B*C)` for evaluation. It excludes ordinary gathered batches,
 temporary indices, Tensor objects and allocator caches—not an OS locked-memory
 limit. Empty/all-forced evaluation creates no slots or producer. See
-[transfer ownership and scheduling](../docs/architecture/neural.md#offline-python-data-and-training)
+[transfer ownership and scheduling](mahjong_bc/_input_pipeline.py)
 for the producer, stream and cleanup boundaries.
 
 ## Training, metrics, and checkpoints
@@ -170,7 +170,7 @@ canonical-first; categorical sampling uses the same masked logits.
 
 Compatible built-in packed paths score only valid candidates. Public inputs
 and batches retain their padded contracts; see
-[batching and fallbacks](../docs/architecture/neural.md#offline-python-data-and-training).
+[batching and fallbacks](mahjong_bc/data.py).
 
 Each seeded epoch visits every eligible decision (more than one candidate)
 once in shuffled order, including the final partial batch. Masked cross-entropy
@@ -263,3 +263,27 @@ Use `--mode host` for inclusive host spans including gathering, staging and
 consumer waits. Use `--mode cuda-trace` for a Chrome trace and GPU activity
 summary over the training window selected by `--trace-wait`, `--trace-warmup`
 and `--trace-steps`. Use uninstrumented timing runs for throughput comparisons.
+
+## BC baseline training recipe
+
+Use Suit/Rank ResNet to initialize RL self-play. The flat MLP is the BC
+comparison model.
+
+Start with the frozen prepared cache of 50,000 `HeuristicPolicy` games
+(game seeds 0–49,999). Verify that its cache ID is
+`6ab386e2ee421fd9fa0c6f733ca6300d1e7f9a9f9317ec53521325be847e97b7`.
+For setup and cache preparation, follow the [BC pipeline](../docs/bc-pipeline.md).
+
+```sh
+for seed in 7 17 29; do
+  python -m mahjong_bc train --dataset ../bc-cache --output "../bc-resnet-${seed}" \
+    --architecture suit-rank-resnet --state-hidden 256 --scorer-hidden 128 --activation relu \
+    --seed "$seed" --epochs 50 --batch-size 1024 --learning-rate 0.001 --weight-decay 0.01 \
+    --device cuda --data-storage ram --ram-limit-mib 14336 \
+    --batch-transfer cuda-prefetch --pinned-limit-mib 64
+done
+```
+
+The recipe uses AdamW with betas 0.9 and 0.999 and a fixed learning rate. Use each
+run's `best.pt`, selected by minimum mean validation NLL. For the MLP control,
+use `--architecture mlp` and fresh output directories.

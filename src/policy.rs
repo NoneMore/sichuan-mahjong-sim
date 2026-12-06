@@ -33,6 +33,22 @@
 //!
 //! No policy reads privileged game state; none is a search or evaluation
 //! engine in the rollout sense.
+//!
+//! # Explicit shared heuristic cache
+//!
+//! ```
+//! use sichuan_mahjong_sim::policy::{HeuristicCache, HeuristicPolicy, Policy};
+//! use sichuan_mahjong_sim::runner::Runner;
+//!
+//! let cache = HeuristicCache::new(27_787_264)?; // selected 26.5 MiB budget
+//! let policies = std::array::from_fn(|_| {
+//!     Box::new(HeuristicPolicy::with_cache(cache.clone())) as Box<dyn Policy>
+//! });
+//! let mut runner = Runner::new(policies);
+//! let report = runner.run_new(7)?;
+//! let status = cache.status();
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 mod analysis;
 mod cache;

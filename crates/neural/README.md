@@ -5,7 +5,7 @@ offline NumPy cache preparation. This workspace crate consumes
 `sichuan-mahjong-sim` through its public interfaces; serialization, hashing, and
 filesystem dependencies remain on the neural side.
 
-For the end-to-end Rust → Python workflow, see the [BC pipeline guide](../../docs/guides/bc-pipeline.md).
+For the end-to-end Rust → Python workflow, see the [BC pipeline guide](../../docs/bc-pipeline.md).
 
 ## Decision encoding
 
@@ -52,7 +52,7 @@ Reusable collection requires a **clean, committed build**. The binary embeds
 build-time Git provenance and rejects dirty or unavailable source identity.
 Keep corpus and report outputs outside the source tree, or in an ignored directory.
 
-Create a corpus with the [BC pipeline collection step](../../docs/guides/bc-pipeline.md#1-collect-teacher-episodes-in-rust).
+Create a corpus with the [BC pipeline collection step](../../docs/bc-pipeline.md#1-collect-teacher-episodes-in-rust).
 To append four games and inspect the corpus:
 
 ```text
@@ -113,7 +113,7 @@ revision directly checks text form only and leaves source attestation to the cal
 through the collection validator into a self-contained, split-specific NumPy
 cache. Later appends do not change the captured membership.
 
-Run [preparation and verification](../../docs/guides/bc-pipeline.md#2-prepare-and-verify-the-numpy-cache)
+Run [preparation and verification](../../docs/bc-pipeline.md#2-prepare-and-verify-the-numpy-cache)
 using the BC pipeline commands.
 
 Preparation prints `dataset.json`; verification prints an `ok:` summary and
@@ -188,4 +188,4 @@ cargo doc -p sichuan-mahjong-neural --no-deps --locked
 
 `cargo test -p sichuan-mahjong-sim` tests the core independently. See the
 [development guide](../../docs/development.md) for workspace checks and CI, and
-the [architecture guide](../../docs/architecture/neural.md) for subsystem boundaries.
+the [architecture guide](../../docs/architecture.md#neural-pipeline) for subsystem boundaries.

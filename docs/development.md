@@ -1,9 +1,18 @@
 # Development and verification
 
-This guide covers workspace setup and verification. The
-[developer governance](governance.md) defines contribution conventions;
-the [documentation map](README.md) links to runnable workflows. Module
-READMEs own detailed CLI options and artifact contracts.
+Code is the primary evidence of implemented behavior; tests express executable
+expectations and verify invariants. The [fixed gameplay rules](baseline-rules.md)
+define intended game semantics. Resolve discrepancies with focused tests.
+
+Keep useful knowledge near its context. Prefer clear code, tests and local
+comments for non-obvious semantics, constraints and rationale. Maintain only
+documentation that materially helps understanding, development or verification;
+remove repetition, unnecessary defensive caveats and stale details. Keep shared
+conventions discoverable from the [project README](../README.md).
+
+Working materials serve the work at hand. Preserve useful findings in their
+natural context, including necessary research evidence; do not require past
+work to understand or use the current development baseline.
 
 ## Running
 
@@ -22,7 +31,7 @@ cargo fmt --all -- --check
 
 ## Neural and Python workflows
 
-The [BC pipeline](guides/bc-pipeline.md) provides the runnable
+The [BC pipeline](bc-pipeline.md) provides the runnable
 collection → preparation → training → evaluation sequence. Each stage links to
 its module README for flags, format contracts, and recovery procedures.
 
@@ -67,6 +76,14 @@ a commit manifest and SHA-256 checksum.
 
 Run the relevant checks locally before submitting changes. A successful CI run
 verifies that specific source revision; it does not establish a performance
-guarantee or replay equivalence to earlier revisions. For behavior-changing
-work, use focused invariant and deterministic-replay tests; for performance
-claims, use paired, controlled measurements outside shared CI runners.
+guarantee or replay equivalence to earlier revisions. For game changes, verify legality, information isolation, tile conservation,
+zero-sum settlement and replay as applicable. For Rust/Python protocol changes,
+update producer/consumer tests, validate real handoffs and revise compatibility
+versions when semantics require it.
+
+For strategy or performance conclusions, fix revisions, seeds, workloads,
+measurement conditions, statistical units and acceptance criteria before
+collecting results. Use controlled paired measurements outside shared CI
+runners for performance claims. Preserve the evidence and provenance needed
+to support consequential conclusions; verify retention and recovery needs
+before discarding experiment outputs.

@@ -5,7 +5,7 @@ execution order and the artifacts passed between components, not their complete
 CLI references or file schemas. Run commands from the repository root and
 consult the linked module guides for supported flags and recovery behavior.
 For versioned handoffs and contract owners, see the
-[data contract map](../reference/data-contracts.md).
+[data contract map](architecture.md#cross-language-handoffs).
 
 ## Prerequisites and workspace
 
@@ -33,7 +33,7 @@ immutable JSONL shards. Source revision, encoding version, seeds, and split
 membership are part of the corpus contract. To resume or append, use the
 collector's supported append behavior rather than editing shards manually.
 
-See [teacher data collection](../../crates/neural/README.md#teacher-data-collection)
+See [teacher data collection](../crates/neural/README.md#teacher-data-collection)
 for locking, retry, append, and reporting details.
 
 ## 2. Prepare and verify the NumPy cache
@@ -50,7 +50,7 @@ prepared snapshot, independent of later corpus appends. `--out` must not
 already exist; after failed preparation, select a fresh output directory
 or follow the preparation guide's cleanup instructions.
 
-The [preparation guide](../../crates/neural/README.md#dataset-preparation)
+The [preparation guide](../crates/neural/README.md#dataset-preparation)
 defines the array protocol, checksums, cache identity, and publication rules.
 
 ## 3. Install and inspect the offline dataset
@@ -67,12 +67,12 @@ python -m mahjong_bc cache-info --dataset ../bc-cache
 The Python loader consumes the prepared cache, not the original Rust corpus.
 If `.venv/` already exists, reuse it instead of recreating it. On Windows Git
 Bash, activate with `source .venv/Scripts/activate` instead of the POSIX
-command. See the [offline BC package guide](../../python/README.md) for dataset
+command. See the [offline BC package guide](../python/README.md) for dataset
 access and cache validation details.
 
 ## 4. Train, select, and evaluate a frozen policy
 
-For the 50,000-game configuration, see the [BC baseline recipe](bc-baseline.md).
+For the 50,000-game configuration, see the [BC baseline recipe](../python/README.md#bc-baseline-training-recipe).
 
 ```sh
 python -m mahjong_bc train --dataset ../bc-cache --output ../bc-run \
@@ -88,7 +88,7 @@ a small corpus for a smoke run.
 Training requires the dataset to contain usable training and validation
 examples; collect more games if a split has insufficient support.
 
-See [training, metrics, and checkpoints](../../python/README.md#training-metrics-and-checkpoints)
+See [training, metrics, and checkpoints](../python/README.md#training-metrics-and-checkpoints)
 for checkpoint compatibility, resume constraints, and evaluation semantics.
 
 ## 5. Compare frozen policies in the online environment
@@ -109,8 +109,8 @@ Use seeds belonging to the requested split. This example uses validation
 seeds `2,10` and the `best.pt` selected during training. Compare also accepts
 compatible `policy` exports. The caller chooses the checkpoint for each run.
 
-See [online install and run](../../online/README.md#install-and-run)
-and [records and provenance](../../online/README.md#records-and-provenance)
+See [online install and run](../online/README.md#install-and-run)
+and [records and provenance](../online/README.md#records-and-provenance)
 for the full command contract and incomplete-run behavior.
 
-For component ownership, see the [neural architecture guide](../architecture/neural.md).
+For component ownership, see the [neural architecture guide](architecture.md).

@@ -20,9 +20,9 @@ individual gains over BC had positive lower bounds. The confirmation
 applies to these frozen models. Reserve this Test cohort for confirmation
 records and use validation deals for policy and hyperparameter selection.
 
-The [manifest](../docs/reference/rl-baseline-v1/manifest.json) records the
+The [manifest](reference/baseline-v1/manifest.json) records the
 checkpoint hashes, training settings, evaluator identity and confirmation
-rule. The [Test block data](../docs/reference/rl-baseline-v1/test-blocks.csv)
+rule. The [Test block data](reference/baseline-v1/test-blocks.csv)
 store the signed sum of the twelve neural-seat scores per model and seed.
 Divide each sum by twelve to obtain points per seat per game. Pair models
 within each seed and compute the SE from the resulting 4,096 block values.
@@ -38,6 +38,9 @@ after [installation](#install).
 mahjong-eval compare --checkpoint artifacts/rl-baseline-v1/models/seed-7.pt \
   --split validation --seeds 2,10 --out runs/rl-baseline-v1-validation
 ```
+
+For targeted experimental findings and reproducible comparisons, see
+[RL research](research.md).
 
 ## Install
 
@@ -142,7 +145,7 @@ results. The original BC file is unnecessary after initialization.
 Keep CPU thread settings stable across invocations, for example
 `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` in the environment.
 
-See the [rollout architecture](../docs/architecture/neural.md#rl-self-play-and-ppo)
+See the [rollout runtime](mahjong_rl/_rollout_runtime.py)
 for CUDA Graph and history-cache behavior.
 
 On CUDA, Optimize reuses pinned staging storage and caches the suit/rank

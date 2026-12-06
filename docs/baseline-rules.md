@@ -8,7 +8,7 @@ gameplay, not required reading for ordinary setup or policy experiments.
 
 These rules define intended behavior; they do **not** prove what current code
 does. Check [the implementation](../src/game.rs) and tests for actual behavior
-and report discrepancies using [project governance](governance.md).
+and report discrepancies using [development conventions](development.md).
 This document does not define Rust APIs, internal tile ownership, strategy,
 runner behavior, or other local mahjong variants.
 

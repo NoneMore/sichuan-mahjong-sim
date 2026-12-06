@@ -1,13 +1,81 @@
-# Unimplemented research decisions
+# Compare policies and benchmark heuristics
 
-Keep research methods only for choices that remain unimplemented. Each entry
-records the hypothesis, comparison, measurement method, acceptance rule, and
-decision. Current contracts are in [code and tests](../src/) and
-[architecture](architecture/overview.md).
+Run these examples from the repository root. Their experiment-specific
+options are separate from the root self-play CLI.
 
-## Common performance protocol
+## Policy A/B comparison example
 
-For the four DP candidates below:
+`policy_ab` plays six balanced 2A2B placements for each seed, with
+fresh policies and Runner per game. Options `--a` and `--b` accept
+`first`, `random`, `heuristic` or `missing-only` (defaults:
+`first` versus `random`). All heuristic seats share one explicit
+cache context during the invocation. Random seat streams derive from
+`random_seat_seed(game_seed ^ policy_seed, seat)`.
+
+```sh
+cargo run --release --example policy_ab -- \
+  --seeds 1,2,3,4 --policy-seed 0 --decision-limit 10000 \
+  --a heuristic --b first --out ../ab-heuristic
+
+cargo run --release --example policy_ab -- \
+  --seeds 1,2,3,4 --policy-seed 0 --decision-limit 10000 \
+  --a missing-only --b heuristic --out ../ab-missing
+```
+
+Run `cargo run --release --example policy_ab -- --help` for options.
+
+The directory contains `run.txt` (revision, options and seed plan),
+`games.tsv` (one validated game per row), optional `cache.txt`
+(context and allocation diagnostics), and `summary.txt` (published on
+successful completion). Individual records remain after a failed game.
+
+For each seed, average the difference between the two A-seat and B-seat
+mean terminal scores over six placements. The summary reports the
+mean Delta across seed blocks and the between-block standard error;
+a positive Delta favors A. The independent sample unit is the seed
+block, not an individual seat or game.
+
+## Heuristic benchmark example
+
+`heuristic_bench` times complete batches of HeuristicPolicy self-play,
+with all seats sharing one cache context. Run cold and warm cache
+lifecycles separately.
+
+```sh
+cargo run --release --example heuristic_bench -- \
+  --games 200 --seed 7 --warmup 20 --lifecycle cold
+
+cargo run --release --example heuristic_bench -- \
+  --games 200 --seed 7 --warmup 20 --lifecycle warm \
+  --cache-budget-bytes 55574528
+```
+
+Run `cargo run --release --example heuristic_bench -- --help` for options.
+
+Cold uses a separate warmup runner/cache and measures a fresh context.
+Warm reuses the warmup runner/cache, shifting initialization to the
+warmup phase. Measured games use seeds `S + i`; warmup uses the
+preceding W seeds.
+
+The report includes workload and cache identity, measured games and
+decisions, cache counters, total/policy/rules time, throughput and
+terminal summaries. Total batch time includes game creation and
+aggregation; process startup, warmup and report output are measured
+separately. For optimization decisions, compare repeated runs using
+the same toolchain, workload, seeds and cache lifecycle.
+
+
+[Architecture](../docs/architecture.md)
+
+## Heuristic research
+
+The following controlled comparisons inform future work on the heuristic.
+They describe specific tested candidates, not constraints on future design.
+[Original research record](https://github.com/NoneMore/sichuan-mahjong-sim/blob/f8a0fa3a5ba6d78f3d4e24cbc944fbd11e8f976f/docs/research-decisions.md).
+
+### Common performance protocol
+
+For DP optimization comparisons:
 
 1. Freeze baseline B and single-change candidate C; build both with the same
    toolchain, inputs and uninstrumented Release settings.
@@ -23,35 +91,8 @@ For the four DP candidates below:
 5. Decide from complete-game timings. Use counters, memory measurements and
    microbenchmarks to explain costs. Fix the acceptance rule before testing.
 
-The experiments used seeds 7 and 10007. Variant-specific workloads and
+The DP experiments used seeds 7 and 10007. Variant-specific workloads and
 additional rules follow.
-
-## Open decisions
-
-### PPO rollout size
-
-**Hypothesis.** Collecting 128 games per PPO iteration improves net score
-over 64 games per iteration at the same total of 8,192 PPO games. The
-[confirmed RL reference](../rl/README.md#rl-baseline-v1) uses 64. Pilot 03's
-P64-to-P128 gain varied in sign across training seeds and missed the
-criterion for a staged increase in total budget.
-
-**Method.** Pair the two configurations within five new independent
-training seeds and deal sequences. Share the BC initialization and the
-committed 128-game Critic warmup boundary within each pair. At 8,192 PPO
-games, compare 128 iterations of 64 games with 64 iterations of 128 games.
-Keep PPO settings and iteration-based opponent publication fixed, so the
-comparison includes the change in update and publication cadence per game.
-The current recovery contract needs support for branching the rollout size
-at the shared warmup boundary. Evaluate on 2,048 newly frozen validation
-deals with all six 2N2T placements. Report paired deal-block uncertainty
-and training-seed dispersion separately. Keep the baseline's Test cohort
-reserved for its confirmation record.
-
-**Proposed acceptance.** At 8,192 games, require a mean gain of at least
-+0.03 points per seat per game, a positive lower paired 95% bound, and
-positive estimates in at least four of the five training-seed pairs.
-Freeze the protocol before collection. The decision remains open.
 
 ### Exchange-three structural proxy
 
@@ -106,16 +147,6 @@ B/B noise bound, again for both seeds.
 **Decision.** Correctness checks passed, but the short and long performance
 gates conflicted. Adoption requires a newly fixed complete performance study.
 
-## Decisions against the tested candidates
-
-### PPO round-level history waits
-
-Batching waits for consecutive historical CUDA selections preserved replay and
-reduced CUDA waits, but did not reliably improve wall time. Keep per-batch
-pinned readback. The [paired comparison](../specs/archive/rl-rollout-optimization/verification.md#same-round-history-waits-not-adopted)
-records the fixed workloads, drift gate and warm-process check for revisiting
-this decision.
-
 ### Batch Needed-mask bidirectional sensitivity
 
 **Hypothesis.** Joint forward/reverse co-occurrence analysis can replace
@@ -144,8 +175,8 @@ costs separately. Use 10,000 games per seed, warmup 20 and the common
 three B/B plus five alternating B/C pairs.
 
 **Acceptance / decision.** Apply the paired gate independently to **both
-total and policy time**, for each seed. The candidate failed; retain the u32
-layout unless a new candidate meets a new preregistered gate.
+total and policy time**, for each seed. The candidate failed; the tested u16 layout was not adopted. A future candidate needs its own
+controlled comparison.
 
 ### Shared needed/surplus suit DP
 
