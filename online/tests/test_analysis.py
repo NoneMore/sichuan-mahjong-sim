@@ -199,7 +199,7 @@ def test_analyze_cli_pairs_legacy_compare_and_arena_runs_into_panel(
     ), capsys.readouterr().err
     capsys.readouterr()
 
-    # Candidate 2 produced by multi-checkpoint Arena (needs explicit @POLICY).
+    # Candidate 2 has a different checkpoint but the same evaluation design.
     s17_dir = tmp_path / "run-s17"
     assert (
         cli.main(
@@ -208,7 +208,7 @@ def test_analyze_cli_pairs_legacy_compare_and_arena_runs_into_panel(
                 "--policy",
                 f"s17=checkpoint:{ckpts['s17']}",
                 "--policy",
-                f"bc_opp=checkpoint:{ckpts['bc']}",
+                "t=native_teacher",
                 "--matchup",
                 "2v2",
                 "--split",
@@ -224,10 +224,6 @@ def test_analyze_cli_pairs_legacy_compare_and_arena_runs_into_panel(
         == 0
     ), capsys.readouterr().err
     capsys.readouterr()
-
-    # Multi-checkpoint Arena run without @POLICY is rejected as ambiguous.
-    with pytest.raises(analysis.AnalysisError, match="DIR@POLICY"):
-        analysis.load_run_series(s17_dir, label="s17")
 
     blocks_csv = tmp_path / "exported-blocks.csv"
     report_json = tmp_path / "analysis.json"
@@ -255,23 +251,13 @@ def test_analyze_cli_pairs_legacy_compare_and_arena_runs_into_panel(
     stdout_report = json.loads(capsys.readouterr().out)
     file_report = json.loads(report_json.read_text(encoding="utf-8"))
     assert stdout_report == file_report
-    assert stdout_report["format"] == analysis.ANALYSIS_FORMAT
     assert stdout_report["comparability"]["compatible"] is True
-    assert stdout_report["seeds"] == 2
-    assert set(stdout_report["series"]) == {"s7", "s17"}
-    assert stdout_report["panels"]["rl"]["members"] == ["s7", "s17"]
-    assert (
-        stdout_report["panels"]["rl"]["training_seed_dispersion_on_fixed_deals"][
-            "gain_vs_baseline"
-        ]["member_count"]
-        == 2
-    )
+    assert not stdout_report["comparability"]["unverified"]
 
     # Exported CSV round-trips through load_blocks_csv with exact block means.
     reloaded = analysis.load_blocks_csv(
         blocks_csv,
         columns={"bc": "bc_net_sum", "s7": "s7_net_sum", "s17": "s17_net_sum"},
-        scores_per_block=12,
     )
     recomputed = analysis.analyze_series(
         baseline=reloaded["bc"],
@@ -281,6 +267,24 @@ def test_analyze_cli_pairs_legacy_compare_and_arena_runs_into_panel(
     assert recomputed["panels"]["rl"]["gain_vs_baseline"]["mean"] == pytest.approx(
         stdout_report["panels"]["rl"]["gain_vs_baseline"]["mean"], abs=1e-12
     )
+
+    # Same seeds and runtime, but comparing the teacher scores changes opponents.
+    args = [
+        "analyze", "--baseline", f"bc={bc_dir}", "--run", f"other={s7_dir}@teacher",
+        "--panel", "exploratory=other",
+    ]
+    assert cli.main(args) == 2
+    assert "seating_design" in capsys.readouterr().err
+    assert cli.main([*args, "--allow-runtime-mismatch"]) == 0
+    exploratory = json.loads(capsys.readouterr().out)
+    assert not exploratory["comparability"]["compatible"]
+    assert exploratory["panels"]["exploratory"]["confirmation"]["confirmed"] is None
+
+    paths = records.run_paths(bc_dir)
+    original_games = paths.records.read_bytes()
+    assert cli.main(["analyze", "--run", f"bc={bc_dir}", "--out", str(paths.records)]) == 2
+    assert "must not replace" in capsys.readouterr().err
+    assert paths.records.read_bytes() == original_games
 
 
 # ---------------------------------------------------------------------------

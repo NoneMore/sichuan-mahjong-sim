@@ -70,16 +70,33 @@ mahjong-eval analyze \
   --export-blocks blocks.csv
 ```
 
-- `arena` accepts `--policy`, `--matchup`, `--split`, `--seeds` or
-  `--seeds-file`, `--schedule fast_forward|lockstep` (default `fast_forward`),
-  and `--config FILE` for JSON-defined plans (including `custom` `placements`
-  or explicit per-game `games`).
-- `finalize DIR` validates `state.json`, `plan.json` and `games.jsonl` and
-  publishes `summary.json` for either a legacy `compare` run or an Arena run.
-- `analyze` loads completed `compare` runs and Arena runs (`LABEL=DIR` or
-  `LABEL=DIR@POLICY`), enforces seed and runtime comparability, computes
-  deal-paired differences and equal-weight multi-seed Panel estimates with
-  fixed-deal Student's t dispersion, and optionally exports aligned block CSVs.
+The first policy takes the solo seat in `1v3` and the three-seat side in `3v1`.
+`4way` rotates seats; `4way_full` plays all permutations; `round_robin` runs
+`2v2` for each pair. In JSON config, `policies` maps IDs to the same policy
+spec strings without `ID=` (or objects with `kind` and, for checkpoints,
+`checkpoint`). Policy order follows the flags or the config object; a config
+`policy_order` array can set it explicitly. Checkpoint and `seeds_file` paths
+in config are relative to the config file.
+
+For `"matchup": "custom"`, supply either `placements` (four policy IDs per row,
+reused for each seed) or `games` (objects with `game_id`, `seed` and
+`seat_policies`). Explicit games supply their own seeds; any separately supplied
+seed list must match. In a seed file, use one seed per line; `#` starts a comment.
+`--schedule lockstep` is available when the default `fast_forward` is unsuitable.
+
+`finalize DIR` republishes a summary from the saved plan and records of a
+cleanly closed run. `analyze` loads either run format as `LABEL=DIR[@POLICY]`.
+By default it selects the neural side of `compare`, or the sole policy/sole
+checkpoint of an Arena; otherwise specify the Arena policy explicitly.
+Paired analysis requires the same evaluated seeds and per-seed seating design
+(including opponent identities and repeated placements), plus matching runtime
+provenance. For example, compare separate `2v2` runs against the same teacher to
+estimate a checkpoint change; use an Arena's `head_to_head` summary for a direct
+matchup. `--allow-runtime-mismatch` allows exploratory analysis without claiming
+confirmation. The panel weights member runs equally; the training-seed t
+interval holds evaluation deals fixed. Block CSV exports include seat counts
+alongside net sums so custom schedules can be reanalyzed without assuming
+12 scores per seed. CSV-only inputs cannot verify run provenance.
 
 ## Environment and teacher API
 
@@ -218,8 +235,10 @@ The checkpoint SHA-256 identifies the bytes loaded for the run.
 - `costs.json`: atomic timing/count report after persisted results are checked
   against the games actually played, while the writer is still open.
 - `summary.json`: recomputed from persisted plan/records after successful close.
-  Primary metric is mean neural-seat terminal net score; uncertainty uses seed
-  blocks, with SE unavailable for one seed.
+  Arena reports both the pooled seat mean and the equally weighted deal mean.
+  A head-to-head block only uses tables shared by the two policies. `compare`
+  reports the mean neural-seat net score. Standard errors use seed blocks and
+  are unavailable for one seed.
 
 Game, inference, record or costs failures retain completed records and leave state
 incomplete without publishing a summary. `records.finalize_run(directory)` refuses

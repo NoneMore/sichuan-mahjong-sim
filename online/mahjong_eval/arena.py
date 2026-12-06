@@ -15,12 +15,12 @@ import math
 import re
 import statistics
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from . import execution, records
-from ._terminal import END_REASONS, SEAT_COUNT, U64_MAX, is_int, validate_settlement
+from ._terminal import SEAT_COUNT, U64_MAX, validate_settlement
 
 ARENA_PLAN_FORMAT = "mahjong-arena-plan"
 ARENA_PLAN_FORMAT_VERSION = 1
@@ -28,7 +28,7 @@ ARENA_SUMMARY_FORMAT = "mahjong-arena-summary"
 ARENA_SUMMARY_FORMAT_VERSION = 1
 ARENA_COSTS_FORMAT = "mahjong-arena-costs"
 ARENA_COSTS_FORMAT_VERSION = 1
-COSTS_FILENAME = "costs.json"
+COSTS_FILENAME = records.COSTS_FILENAME
 
 POLICY_KIND_TEACHER = "native_teacher"
 POLICY_KIND_CHECKPOINT = "checkpoint"
@@ -111,7 +111,6 @@ __all__ = [
     "ArenaRecordWriter",
     "ArenaRunResult",
     "PolicySpec",
-    "build_arena_metadata",
     "build_matchup",
     "compute_arena_summary",
     "create_arena_run",
@@ -124,7 +123,6 @@ __all__ = [
     "seeds_sha256",
     "summarize_arena_run",
     "validate_arena_record",
-    "write_arena_plan",
 ]
 
 
@@ -155,7 +153,7 @@ def parse_seeds_file(path: Path | str) -> list[int]:
     source = Path(path)
     try:
         text = source.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise ArenaError(f"cannot read seeds file {source}: {exc}") from exc
 
     seeds: list[int] = []
@@ -220,9 +218,12 @@ def parse_policy_spec(text: str) -> PolicySpec:
         raise ArenaError(
             f"invalid --policy {text!r}; expected ID=native_teacher or ID=checkpoint:PATH"
         )
-    policy_id, raw_spec = text.split("=", 1)
-    policy_id = policy_id.strip()
-    raw_spec = raw_spec.strip()
+    policy_id, source = text.split("=", 1)
+    return parse_policy_source(policy_id.strip(), source)
+
+
+def parse_policy_source(policy_id: str, source: str, *, base_dir: Path | None = None) -> PolicySpec:
+    raw_spec = source.strip()
     if raw_spec == POLICY_KIND_TEACHER:
         return PolicySpec(policy_id=policy_id, kind=POLICY_KIND_TEACHER)
     if raw_spec.startswith(f"{POLICY_KIND_CHECKPOINT}:"):
@@ -231,11 +232,10 @@ def parse_policy_spec(text: str) -> PolicySpec:
             raise ArenaError(
                 f"policy {policy_id!r} has an empty checkpoint path"
             )
-        return PolicySpec(
-            policy_id=policy_id,
-            kind=POLICY_KIND_CHECKPOINT,
-            checkpoint=Path(path_text),
-        )
+        path = Path(path_text)
+        if base_dir is not None and not path.is_absolute():
+            path = base_dir / path
+        return PolicySpec(policy_id, POLICY_KIND_CHECKPOINT, path)
     raise ArenaError(
         f"invalid policy spec for {policy_id!r}: {raw_spec!r}; "
         "expected 'native_teacher' or 'checkpoint:PATH'"
@@ -321,27 +321,65 @@ def load_arena_policies(
 # Matchup templates and seat-assignment generation
 
 
-def _pair_2v2_placements(
-    policy_a: str, policy_b: str
-) -> list[tuple[str, str, str, str]]:
-    placements: list[tuple[str, str, str, str]] = []
-    for pair in records.PLACEMENTS:
-        placements.append(
-            tuple(
-                policy_a if seat in pair else policy_b
-                for seat in range(SEAT_COUNT)
-            )
-        )
-    return placements
+def _standard_placements(mode: str, order: Sequence[str]) -> list[list[str]]:
+    if mode == "round_robin":
+        if len(order) < 2:
+            raise ArenaError("matchup 'round_robin' requires at least 2 policies")
+    else:
+        required = SEAT_COUNT if mode in ("4way", "4way_full") else 2
+        if len(order) != required:
+            raise ArenaError(f"matchup {mode!r} requires exactly {required} policies")
 
-
-def _single_vs_three_placements(
-    solo: str, trio: str
-) -> list[tuple[str, str, str, str]]:
+    if mode == "4way":
+        return [
+            [order[(seat - shift) % SEAT_COUNT] for seat in range(SEAT_COUNT)]
+            for shift in range(SEAT_COUNT)
+        ]
+    if mode == "4way_full":
+        return [list(row) for row in itertools.permutations(order)]
+    if mode in ("1v3", "3v1"):
+        solo, trio = order if mode == "1v3" else order[::-1]
+        return [[solo if seat == i else trio for seat in range(SEAT_COUNT)] for i in range(SEAT_COUNT)]
     return [
-        tuple(solo if seat == solo_seat else trio for seat in range(SEAT_COUNT))
-        for solo_seat in range(SEAT_COUNT)
+        [left if seat in pair else right for seat in range(SEAT_COUNT)]
+        for left, right in itertools.combinations(order, 2)
+        for pair in records.PLACEMENTS
     ]
+
+
+def _custom_placements(placements: Any, known: set[str]) -> list[list[str]]:
+    if not isinstance(placements, (list, tuple)) or not placements:
+        raise ArenaError("custom placements must be a nonempty list")
+    used = set()
+    for index, row in enumerate(placements):
+        if not isinstance(row, (list, tuple)) or len(row) != SEAT_COUNT:
+            raise ArenaError(f"custom placement {index} must contain {SEAT_COUNT} policy IDs")
+        for pid in row:
+            if not isinstance(pid, str) or pid not in known:
+                raise ArenaError(f"custom placement {index} references unregistered policy {pid!r}")
+            used.add(pid)
+    if known - used:
+        raise ArenaError(f"custom placements leave policies unused: {sorted(known - used)}")
+    return [list(row) for row in placements]
+
+
+def _custom_games(games: Sequence[execution.GameSpec], known: set[str]) -> tuple[execution.GameSpec, ...]:
+    if not isinstance(games, (list, tuple)) or not games:
+        raise ArenaError("custom games must be a nonempty list")
+    ids = set()
+    used = set()
+    for spec in games:
+        if not isinstance(spec, execution.GameSpec):
+            raise ArenaError("custom games must be execution.GameSpec instances")
+        if spec.game_id in ids:
+            raise ArenaError(f"duplicate custom game_id {spec.game_id!r}")
+        ids.add(spec.game_id)
+        used.update(spec.seat_policies)
+    if used - known:
+        raise ArenaError(f"custom games reference unregistered policies: {sorted(used - known)}")
+    if known - used:
+        raise ArenaError(f"custom games leave policies unused: {sorted(known - used)}")
+    return tuple(games)
 
 
 def build_matchup(
@@ -351,155 +389,23 @@ def build_matchup(
     placements: Sequence[Sequence[str]] | None = None,
     games: Sequence[execution.GameSpec] | None = None,
 ) -> tuple[dict[str, Any], tuple[execution.GameSpec, ...] | None]:
-    """Validate and expand a matchup definition into canonical seat placements.
-
-    For template modes (and custom placement templates), returns
-    ``(matchup_dict, None)`` where ``matchup_dict["placements"]`` holds the
-    per-seed 4-seat templates. For explicit custom per-game plans, returns
-    ``(matchup_dict, tuple(games))``.
-    """
-
+    """Expand a seating template or validate a custom schedule."""
     if mode not in MATCHUP_MODES:
-        raise ArenaError(
-            f"unsupported matchup mode {mode!r}; expected one of {list(MATCHUP_MODES)}"
-        )
-    order = tuple(policy_ids)
-    if not order:
-        raise ArenaError("matchup requires at least one registered policy")
-    if len(set(order)) != len(order):
-        raise ArenaError("policy_ids must be unique")
+        raise ArenaError(f"unsupported matchup mode {mode!r}; expected one of {MATCHUP_MODES}")
+    order = list(policy_ids)
     known = set(order)
-
-    if mode != "custom":
+    if not order or len(known) != len(order):
+        raise ArenaError("matchup requires unique registered policy IDs")
+    if mode == "custom":
+        if (placements is None) == (games is None):
+            raise ArenaError("custom matchup requires exactly one of 'placements' or 'games'")
+        table = _custom_placements(placements, known) if games is None else None
+        games = _custom_games(games, known) if games is not None else None
+    else:
         if placements is not None or games is not None:
-            raise ArenaError(
-                f"matchup mode {mode!r} does not accept custom placements or games"
-            )
-        if mode == "2v2":
-            if len(order) != 2:
-                raise ArenaError(
-                    f"matchup '2v2' requires exactly 2 policies, got {len(order)}"
-                )
-            table = _pair_2v2_placements(order[0], order[1])
-        elif mode == "1v3":
-            if len(order) != 2:
-                raise ArenaError(
-                    f"matchup '1v3' requires exactly 2 policies, got {len(order)}"
-                )
-            table = _single_vs_three_placements(order[0], order[1])
-        elif mode == "3v1":
-            if len(order) != 2:
-                raise ArenaError(
-                    f"matchup '3v1' requires exactly 2 policies, got {len(order)}"
-                )
-            table = _single_vs_three_placements(order[1], order[0])
-        elif mode == "4way":
-            if len(order) != 4:
-                raise ArenaError(
-                    f"matchup '4way' requires exactly 4 policies, got {len(order)}"
-                )
-            table = [
-                tuple(order[(seat - shift) % SEAT_COUNT] for seat in range(SEAT_COUNT))
-                for shift in range(SEAT_COUNT)
-            ]
-        elif mode == "4way_full":
-            if len(order) != 4:
-                raise ArenaError(
-                    f"matchup '4way_full' requires exactly 4 policies, got {len(order)}"
-                )
-            table = list(itertools.permutations(order, SEAT_COUNT))
-        elif mode == "round_robin":
-            if len(order) < 2:
-                raise ArenaError(
-                    f"matchup 'round_robin' requires at least 2 policies, got {len(order)}"
-                )
-            table = []
-            for left, right in itertools.combinations(order, 2):
-                table.extend(_pair_2v2_placements(left, right))
-        else:  # pragma: no cover - guarded by MATCHUP_MODES
-            raise ArenaError(f"unsupported matchup mode {mode!r}")
-
-        return (
-            {
-                "mode": mode,
-                "policy_order": list(order),
-                "placements": [list(row) for row in table],
-            },
-            None,
-        )
-
-    # Custom mode: accept either placement templates or explicit per-game specs.
-    if (placements is None) == (games is None):
-        raise ArenaError(
-            "custom matchup requires exactly one of 'placements' or 'games'"
-        )
-    if placements is not None:
-        normalized: list[list[str]] = []
-        used: set[str] = set()
-        for idx, row in enumerate(placements):
-            if (
-                not isinstance(row, Sequence)
-                or isinstance(row, (str, bytes, bytearray))
-                or len(row) != SEAT_COUNT
-            ):
-                raise ArenaError(
-                    f"custom placement {idx} must contain {SEAT_COUNT} policy IDs"
-                )
-            seats = list(row)
-            for pid in seats:
-                if pid not in known:
-                    raise ArenaError(
-                        f"custom placement {idx} references unregistered policy {pid!r}"
-                    )
-                used.add(pid)
-            normalized.append(seats)
-        if not normalized:
-            raise ArenaError("custom placements must not be empty")
-        unused = sorted(known - used)
-        if unused:
-            raise ArenaError(
-                f"registered policies are unused by custom placements: {unused}"
-            )
-        return (
-            {
-                "mode": "custom",
-                "policy_order": list(order),
-                "placements": normalized,
-            },
-            None,
-        )
-
-    assert games is not None
-    game_list = tuple(games)
-    if not game_list:
-        raise ArenaError("custom games must not be empty")
-    seen_ids: set[str] = set()
-    used = set()
-    for spec in game_list:
-        if not isinstance(spec, execution.GameSpec):
-            raise ArenaError("custom games must be execution.GameSpec instances")
-        if spec.game_id in seen_ids:
-            raise ArenaError(f"duplicate custom game_id {spec.game_id!r}")
-        seen_ids.add(spec.game_id)
-        for pid in spec.seat_policies:
-            if pid not in known:
-                raise ArenaError(
-                    f"custom game {spec.game_id!r} references unregistered policy {pid!r}"
-                )
-            used.add(pid)
-    unused = sorted(known - used)
-    if unused:
-        raise ArenaError(
-            f"registered policies are unused by custom games: {unused}"
-        )
-    return (
-        {
-            "mode": "custom",
-            "policy_order": list(order),
-            "placements": None,
-        },
-        game_list,
-    )
+            raise ArenaError(f"matchup mode {mode!r} does not accept custom placements or games")
+        table = _standard_placements(mode, order)
+    return {"mode": mode, "policy_order": order, "placements": table}, games
 
 
 # ---------------------------------------------------------------------------
@@ -654,51 +560,6 @@ def _validate_arena_metadata(
     return metadata
 
 
-def build_arena_metadata(
-    *,
-    split: str,
-    split_algorithm: str,
-    split_buckets: Mapping[str, int],
-    schedule: str,
-    selection: Mapping[str, Any],
-    teacher_cache: Any,
-    encoding_version: int,
-    rust_runtime: Mapping[str, Any],
-    dependencies: Mapping[str, Any],
-    has_checkpoint: bool,
-    python_source: Mapping[str, Any] | None = None,
-    extra: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Assemble pre-run reproducibility metadata for :class:`ArenaPlan`."""
-
-    sources = (
-        records.collect_python_source(include_offline=has_checkpoint)
-        if python_source is None
-        else copy.deepcopy(dict(records._require_mapping(python_source, "python_source")))
-    )
-    metadata: dict[str, Any] = {
-        "split": split,
-        "split_algorithm": split_algorithm,
-        "split_buckets": dict(split_buckets),
-        "schedule": schedule,
-        "selection": copy.deepcopy(dict(records._require_mapping(selection, "selection"))),
-        "teacher_cache": copy.deepcopy(teacher_cache),
-        "encoding_version": encoding_version,
-        "rust_runtime": copy.deepcopy(dict(records._require_mapping(rust_runtime, "rust_runtime"))),
-        "python_source": sources,
-        "dependencies": copy.deepcopy(dict(records._require_mapping(dependencies, "dependencies"))),
-    }
-    if extra is not None:
-        extra_value = dict(records._require_mapping(extra, "extra metadata"))
-        collisions = sorted(set(extra_value) & set(metadata))
-        if collisions:
-            raise records.RecordError(
-                f"extra metadata cannot replace required keys: {collisions}"
-            )
-        metadata.update(extra_value)
-    return metadata
-
-
 @dataclass(frozen=True)
 class ArenaPlan:
     """Fixed multi-policy Arena plan and pre-run reproducibility metadata."""
@@ -760,101 +621,30 @@ class ArenaPlan:
             frozenset({"mode", "policy_order", "placements"}),
             "matchup",
         )
-        mode = records._require_str(matchup_copy["mode"], "matchup.mode")
-        if mode not in MATCHUP_MODES:
-            raise records.RecordError(
-                f"matchup.mode must be one of {list(MATCHUP_MODES)}, got {mode!r}"
-            )
-        policy_order = matchup_copy["policy_order"]
+        mode = matchup_copy["mode"]
+        order = matchup_copy["policy_order"]
         if (
-            not isinstance(policy_order, Sequence)
-            or isinstance(policy_order, (str, bytes, bytearray))
-            or set(policy_order) != set(policies_copy)
-            or len(policy_order) != len(policies_copy)
+            not isinstance(order, (list, tuple))
+            or any(not isinstance(pid, str) for pid in order)
+            or set(order) != set(policies_copy)
+            or len(order) != len(policies_copy)
         ):
-            raise records.RecordError(
-                "matchup.policy_order must list every registered policy once"
-            )
-        object.__setattr__(self, "matchup", matchup_copy)
+            raise records.RecordError("matchup.policy_order must list every registered policy once")
 
         placements = matchup_copy["placements"]
-        if placements is not None and self.games is not None:
-            raise records.RecordError(
-                "arena plan cannot specify both matchup.placements and explicit games"
+        try:
+            matchup, games = build_matchup(
+                mode, order, placements=placements if mode == "custom" else None,
+                games=self.games,
             )
-        if placements is None and self.games is None:
-            raise records.RecordError(
-                "arena plan requires either matchup.placements or explicit games"
-            )
-
-        known = set(policies_copy)
-        if placements is not None:
-            if (
-                not isinstance(placements, Sequence)
-                or isinstance(placements, (str, bytes, bytearray))
-                or not placements
-            ):
-                raise records.RecordError(
-                    "matchup.placements must be a nonempty sequence"
-                )
-            used: set[str] = set()
-            for idx, row in enumerate(placements):
-                if (
-                    not isinstance(row, Sequence)
-                    or isinstance(row, (str, bytes, bytearray))
-                    or len(row) != SEAT_COUNT
-                ):
-                    raise records.RecordError(
-                        f"matchup.placements[{idx}] must contain {SEAT_COUNT} policy IDs"
-                    )
-                for pid in row:
-                    if pid not in known:
-                        raise records.RecordError(
-                            f"matchup.placements[{idx}] references unknown policy {pid!r}"
-                        )
-                    used.add(pid)
-            if used != known:
-                raise records.RecordError(
-                    f"matchup.placements leaves policies unused: {sorted(known - used)}"
-                )
-            object.__setattr__(self, "games", None)
-        else:
-            assert self.games is not None
-            try:
-                game_specs = tuple(self.games)
-            except TypeError as exc:
-                raise records.RecordError("games must be a sequence") from exc
-            if not game_specs:
-                raise records.RecordError("games must not be empty")
-            seen_ids: set[str] = set()
-            game_seeds: set[int] = set()
-            used = set()
-            for spec in game_specs:
-                if not isinstance(spec, execution.GameSpec):
-                    raise records.RecordError(
-                        "every explicit game must be an execution.GameSpec"
-                    )
-                if spec.game_id in seen_ids:
-                    raise records.RecordError(
-                        f"duplicate game_id {spec.game_id!r}"
-                    )
-                seen_ids.add(spec.game_id)
-                game_seeds.add(spec.seed)
-                for pid in spec.seat_policies:
-                    if pid not in known:
-                        raise records.RecordError(
-                            f"game {spec.game_id!r} references unknown policy {pid!r}"
-                        )
-                    used.add(pid)
-            if game_seeds != set(seeds):
-                raise records.RecordError(
-                    "explicit games seeds must match plan.seeds exactly"
-                )
-            if used != known:
-                raise records.RecordError(
-                    f"explicit games leave policies unused: {sorted(known - used)}"
-                )
-            object.__setattr__(self, "games", game_specs)
+        except ArenaError as exc:
+            raise records.RecordError(str(exc)) from exc
+        if mode != "custom" and placements != matchup["placements"]:
+            raise records.RecordError(f"matchup.placements does not match {mode!r} seating template")
+        if games is not None and {game.seed for game in games} != set(seeds):
+            raise records.RecordError("explicit games seeds must match plan.seeds exactly")
+        object.__setattr__(self, "matchup", matchup)
+        object.__setattr__(self, "games", games)
 
     @property
     def seeds_sha256(self) -> str:
@@ -918,34 +708,7 @@ class ArenaPlan:
                 f"unsupported arena plan format version {version!r}; "
                 f"expected {ARENA_PLAN_FORMAT_VERSION}"
             )
-        raw_games = raw["games"]
-        games: tuple[execution.GameSpec, ...] | None = None
-        if raw_games is not None:
-            if not isinstance(raw_games, Sequence) or isinstance(
-                raw_games, (str, bytes, bytearray)
-            ):
-                raise records.RecordError("arena plan games must be a list or null")
-            parsed: list[execution.GameSpec] = []
-            for idx, item in enumerate(raw_games):
-                entry = records._require_mapping(item, f"games[{idx}]")
-                records._require_exact_keys(
-                    entry,
-                    frozenset({"game_id", "seed", "seat_policies"}),
-                    f"games[{idx}]",
-                )
-                try:
-                    parsed.append(
-                        execution.GameSpec(
-                            game_id=entry["game_id"],
-                            seed=entry["seed"],
-                            seat_policies=tuple(entry["seat_policies"]),
-                        )
-                    )
-                except (execution.ExecutionError, TypeError) as exc:
-                    raise records.RecordError(
-                        f"games[{idx}] is invalid: {exc}"
-                    ) from exc
-            games = tuple(parsed)
+        games = None if raw["games"] is None else parse_game_specs(raw["games"])
 
         plan = cls(
             policies=raw["policies"],
@@ -965,20 +728,19 @@ class ArenaPlan:
         return plan
 
 
-def _revalidate_arena_plan(plan: ArenaPlan) -> None:
-    if not isinstance(plan, ArenaPlan):
-        raise records.RecordError("plan must be an ArenaPlan")
-    ArenaPlan.from_dict(plan.to_dict())
-
-
-def write_arena_plan(plan: ArenaPlan, path: Path | str) -> None:
-    """Atomically publish a validated Arena plan before play starts."""
-
-    _revalidate_arena_plan(plan)
-    try:
-        records._atomic_write_json(path, plan.to_dict())
-    except (OSError, TypeError, ValueError) as exc:
-        raise records.RecordError(f"failed to write arena plan {path}: {exc}") from exc
+def parse_game_specs(value: Any) -> tuple[execution.GameSpec, ...]:
+    if not isinstance(value, (list, tuple)) or not value:
+        raise records.RecordError("games must be a nonempty list")
+    parsed = []
+    for index, item in enumerate(value):
+        label = f"games[{index}]"
+        entry = records._require_mapping(item, label)
+        records._require_exact_keys(entry, frozenset({"game_id", "seed", "seat_policies"}), label)
+        try:
+            parsed.append(execution.GameSpec(**entry))
+        except execution.ExecutionError as exc:
+            raise records.RecordError(f"{label} is invalid: {exc}") from exc
+    return tuple(parsed)
 
 
 def read_arena_plan(path: Path | str) -> ArenaPlan:
@@ -1040,13 +802,12 @@ class ArenaRecord:
                 minimum=0,
                 maximum=U64_MAX,
             )
-            f_count = records._require_int(
+            records._require_int(
                 forced_by_seat[seat],
                 f"forced_by_seat[{seat}]",
                 minimum=0,
                 maximum=d_count,
             )
-            _ = f_count
         if sum(decisions_by_seat) != self.decisions:
             raise records.RecordError(
                 f"sum(decisions_by_seat)={sum(decisions_by_seat)} does not match "
@@ -1139,45 +900,30 @@ def validate_arena_record(
         )
 
 
-class ArenaRecordWriter(records._BaseRecordWriter):
+class ArenaRecordWriter(records._BaseRecordWriter[ArenaPlan, ArenaRecord]):
     """Crash-safe JSONL writer for general Arena runs."""
 
-    def __init__(self, directory: Path, plan: ArenaPlan, handle: Any) -> None:
+    def __init__(self, directory: Path, plan: ArenaPlan, handle: TextIO) -> None:
         super().__init__(directory, plan, handle)
         self._planned_by_id = {spec.game_id: spec for spec in plan.planned_games()}
 
-    @property
-    def plan(self) -> ArenaPlan:
-        return self._plan
-
-    def append(self, record: ArenaRecord | Mapping[str, Any]) -> None:
-        self._ensure_open()
-        try:
-            if isinstance(record, Mapping):
-                record = ArenaRecord.from_dict(record)
-            validate_arena_record(
-                self._plan, record, planned_by_id=self._planned_by_id
-            )
-        except records.RecordError as exc:
-            self._failed = f"{type(exc).__name__}: {exc}"
-            raise
-        label = f"game {record.game_id!r} (seed {record.seed})"
-        self._append_validated(
-            key=record.game_id,
-            duplicate_message=f"duplicate record for {label}",
-            payload=record.to_dict(),
-            write_error_label=label,
-        )
+    def _validated_record(self, record: ArenaRecord | Mapping[str, Any]):
+        if isinstance(record, Mapping):
+            record = ArenaRecord.from_dict(record)
+        validate_arena_record(self.plan, record, planned_by_id=self._planned_by_id)
+        return record.game_id, f"game {record.game_id!r} (seed {record.seed})", record.to_dict()
 
 
 def create_arena_run(directory: Path | str, plan: ArenaPlan) -> ArenaRecordWriter:
-    """Create a fresh Arena run directory, write plan, and open games.jsonl."""
-
-    _revalidate_arena_plan(plan)
+    """Publish the validated plan snapshot and open games.jsonl."""
+    if not isinstance(plan, ArenaPlan):
+        raise records.RecordError("plan must be an ArenaPlan")
+    # Isolate the written/executed snapshot from nested maps owned by the caller.
+    snapshot = replace(plan)
     paths, handle = records._prepare_run_directory(
-        directory, lambda plan_path: write_arena_plan(plan, plan_path)
+        directory, snapshot.to_dict()
     )
-    return ArenaRecordWriter(paths.directory, plan, handle)
+    return ArenaRecordWriter(paths.directory, snapshot, handle)
 
 
 def _index_arena_records(
@@ -1258,12 +1004,15 @@ def compute_arena_summary(
 
     if not isinstance(plan, ArenaPlan):
         raise records.RecordError("plan must be an ArenaPlan")
-    records_list = list(game_records)
-    by_seed = _index_arena_records(plan, records_list, require_complete=True)
-    policy_order: list[str] = list(plan.matchup["policy_order"])
+    by_seed = _index_arena_records(plan, game_records, require_complete=True)
+    return _summarize_seed_blocks(plan, by_seed)
 
-    # Per-policy accumulators
-    all_scores: dict[str, list[int]] = {pid: [] for pid in policy_order}
+
+def _summarize_seed_blocks(
+    plan: ArenaPlan, by_seed: Mapping[int, list[ArenaRecord]]
+) -> dict[str, Any]:
+    policy_order = plan.matchup["policy_order"]
+
     by_seat_scores: dict[str, list[list[int]]] = {
         pid: [[] for _ in range(SEAT_COUNT)] for pid in policy_order
     }
@@ -1272,7 +1021,7 @@ def compute_arena_summary(
     forced_count: dict[str, int] = {pid: 0 for pid in policy_order}
     seed_block_means: dict[str, dict[int, float]] = {pid: {} for pid in policy_order}
 
-    # Head-to-head per-seed diffs for pairs that sit at the same table.
+    policy_rank = {pid: rank for rank, pid in enumerate(policy_order)}
     pairs = list(itertools.combinations(policy_order, 2))
     h2h_seed_diffs: dict[tuple[str, str], dict[int, list[float]]] = {
         pair: {} for pair in pairs
@@ -1292,7 +1041,6 @@ def compute_arena_summary(
             present_scores: dict[str, list[int]] = {}
             for seat, pid in enumerate(record.seat_policies):
                 score = record.scores[seat]
-                all_scores[pid].append(score)
                 by_seat_scores[pid][seat].append(score)
                 seat_sums[pid] += score
                 seat_counts[pid] += 1
@@ -1302,12 +1050,11 @@ def compute_arena_summary(
                 forced_count[pid] += record.forced_by_seat[seat]
                 present_scores.setdefault(pid, []).append(score)
 
-            for left, right in pairs:
-                if left in present_scores and right in present_scores:
-                    diff = statistics.fmean(present_scores[left]) - statistics.fmean(
-                        present_scores[right]
-                    )
-                    h2h_seed_diffs[(left, right)].setdefault(seed, []).append(diff)
+            present = sorted(present_scores, key=policy_rank.__getitem__)
+            table_means = {pid: statistics.fmean(present_scores[pid]) for pid in present}
+            for left, right in itertools.combinations(present, 2):
+                diff = table_means[left] - table_means[right]
+                h2h_seed_diffs[(left, right)].setdefault(seed, []).append(diff)
 
         policy_means: dict[str, float | None] = {}
         for pid in policy_order:
@@ -1336,7 +1083,7 @@ def compute_arena_summary(
 
     policies_summary: dict[str, Any] = {}
     for pid in policy_order:
-        scores = all_scores[pid]
+        scores = list(itertools.chain.from_iterable(by_seat_scores[pid]))
         appearances = len(scores)
         block_vals = [
             seed_block_means[pid][seed]
@@ -1421,13 +1168,15 @@ def compute_arena_summary(
     }
 
 
+def _summarize_arena_records(plan: ArenaPlan, path: Path) -> dict[str, Any]:
+    return compute_arena_summary(plan, records._read_jsonl_records(path, ArenaRecord.from_dict))
+
+
 def summarize_arena_run(directory: Path | str) -> dict[str, Any]:
     """Read persisted Arena plan and records and recompute the summary."""
 
     paths = records.run_paths(directory)
-    plan = read_arena_plan(paths.plan)
-    game_records = read_arena_records(paths.records, plan, require_complete=True)
-    return compute_arena_summary(plan, game_records)
+    return _summarize_arena_records(read_arena_plan(paths.plan), paths.records)
 
 
 # ---------------------------------------------------------------------------
@@ -1476,18 +1225,6 @@ def _wrap_synchronized_policies(
     return wrapped, cuda_synced
 
 
-def _cache_status(cache: Any) -> Any:
-    status = getattr(cache, "status", None)
-    if status is None:
-        return None
-    try:
-        return status()
-    except Exception as exc:
-        raise ArenaError(
-            f"teacher cache status failed: {type(exc).__name__}: {exc}"
-        ) from exc
-
-
 def _arena_costs_document(
     *,
     plan: ArenaPlan,
@@ -1525,7 +1262,7 @@ def _arena_costs_document(
             "games": len(result.games),
             "env_resets": diag.env_resets,
             "env_steps": diag.env_steps,
-            "teacher_cache": _cache_status(teacher_cache),
+            "teacher_cache": teacher_cache.status() if teacher_cache is not None else None,
         },
         "timings": {
             "instrument": "time.perf_counter",
@@ -1572,35 +1309,34 @@ def run_arena(
     ``summary.json`` is not published.
     """
 
-    _revalidate_arena_plan(plan)
-    selection = plan.metadata["selection"]
-    batch_size = int(selection["batch_size"])
-    concurrent_games = int(selection["concurrent_games"])
-    schedule = str(plan.metadata["schedule"])
-    planned_games = plan.planned_games()
+    if set(policies) != set(plan.policies) or any(
+        isinstance(policies[pid], execution.NativeTeacher) != (entry["kind"] == POLICY_KIND_TEACHER)
+        for pid, entry in plan.policies.items()
+    ):
+        raise ArenaError("policy registry must match the plan's policy IDs and kinds")
     wrapped_policies, cuda_synced = _wrap_synchronized_policies(policies)
-
     writer = create_arena_run(out, plan)
-    costs_path = writer.paths.directory / COSTS_FILENAME
+    plan = writer.plan
+    selection = plan.metadata["selection"]
+    costs_path = writer.paths.costs
     try:
         with writer:
             result = execution.execute_games(
-                planned_games,
+                writer._planned_by_id.values(),
                 policies=wrapped_policies,
                 teacher_cache=teacher_cache,
-                batch_size=batch_size,
-                concurrent_games=concurrent_games,
+                batch_size=selection["batch_size"],
+                concurrent_games=selection["concurrent_games"],
                 decision_limit=plan.decision_limit,
-                schedule=schedule,  # type: ignore[arg-type]
+                schedule=plan.metadata["schedule"],
                 on_terminal=lambda game: writer.append(
                     ArenaRecord.from_game_result(game)
                 ),
                 diagnostics=True,
                 env_factory=env_factory,
             )
-            persisted = read_arena_records(
-                writer.paths.records, plan, require_complete=True
-            )
+            persisted = records._read_jsonl_records(writer.paths.records, ArenaRecord.from_dict)
+            by_seed = _index_arena_records(plan, persisted, require_complete=True)
             _verify_persisted_arena(persisted, result.games)
             costs_doc = _arena_costs_document(
                 plan=plan,
@@ -1609,7 +1345,8 @@ def run_arena(
                 cuda_synchronized=cuda_synced,
             )
             records._atomic_write_json(costs_path, costs_doc)
-        summary = records.finalize_run(writer.paths.directory)
+        summary = _summarize_seed_blocks(plan, by_seed)
+        records.write_summary(summary, writer.paths.summary)
     except Exception as exc:
         raise ArenaError(
             f"arena run stopped; completed records are retained in "

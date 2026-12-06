@@ -11,13 +11,14 @@ from __future__ import annotations
 import csv
 import math
 import statistics
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import arena, records
-from ._terminal import SEAT_COUNT, U64_MAX
+from ._terminal import SEAT_COUNT, U64_MAX, is_int
 
 ANALYSIS_FORMAT = "mahjong-arena-analysis"
 ANALYSIS_FORMAT_VERSION = 1
@@ -62,7 +63,8 @@ class DealSeries:
     block_means: Mapping[int, float]
     block_sums: Mapping[int, int] | None = None
     scores_per_block: Mapping[int, int] | None = None
-    provenance: Mapping[str, Any] = None  # type: ignore[assignment]
+    provenance: Mapping[str, Any] = field(default_factory=dict)
+    seat_design: Mapping[int, tuple[tuple[str, ...], ...]] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.label, str) or not self.label.strip():
@@ -85,25 +87,20 @@ class DealSeries:
             means[seed] = float(val)
         object.__setattr__(self, "seeds", seeds)
         object.__setattr__(self, "block_means", means)
-        if self.block_sums is not None:
+        if (self.block_sums is None) != (self.scores_per_block is None):
+            raise AnalysisError("block sums and seat counts must be supplied together")
+        if self.block_sums is not None and self.scores_per_block is not None:
             sums = dict(self.block_sums)
-            if set(sums) != set(seeds):
-                raise AnalysisError(
-                    f"series {self.label!r} block_sums keys do not match seeds"
-                )
-            object.__setattr__(self, "block_sums", sums)
-        if self.scores_per_block is not None:
             counts = dict(self.scores_per_block)
-            if set(counts) != set(seeds):
-                raise AnalysisError(
-                    f"series {self.label!r} scores_per_block keys do not match seeds"
-                )
+            if sums.keys() != means.keys() or counts.keys() != means.keys():
+                raise AnalysisError(f"series {self.label!r} block totals must match seeds")
+            if any(
+                counts[seed] <= 0 or sums[seed] / counts[seed] != means[seed]
+                for seed in seeds
+            ):
+                raise AnalysisError(f"series {self.label!r} block sums/counts disagree with means")
+            object.__setattr__(self, "block_sums", sums)
             object.__setattr__(self, "scores_per_block", counts)
-        object.__setattr__(
-            self,
-            "provenance",
-            {} if self.provenance is None else dict(self.provenance),
-        )
 
     @property
     def seeds_sha256(self) -> str:
@@ -202,15 +199,61 @@ def student_t_critical_95(df: int) -> float:
 # Loading persisted runs and block CSVs
 
 
-def _extract_rust_source_sha(rust_runtime: Any) -> str | None:
-    if not isinstance(rust_runtime, Mapping):
-        return None
-    ext = rust_runtime.get("extension")
-    if isinstance(ext, Mapping):
-        sha = ext.get("source_sha256")
-        if isinstance(sha, str) and sha:
-            return sha
-    return None
+def _run_series(
+    directory: Path,
+    plan: records.EvaluationPlan | arena.ArenaPlan,
+    *,
+    label: str,
+    policy_id: str,
+    policy_identities: Mapping[str, str],
+    games: Iterable[tuple[int, Sequence[str], Sequence[int]]],
+    matchup_mode: str,
+) -> DealSeries:
+    sums: dict[int, int] = defaultdict(int)
+    counts: dict[int, int] = defaultdict(int)
+    design: dict[int, list[tuple[str, ...]]] = defaultdict(list)
+    for seed, seats, scores in games:
+        if policy_id not in seats:
+            continue
+        # Normalize the policy being evaluated, not its opponents or seat roles.
+        design[seed].append(tuple(
+            "evaluated" if pid == policy_id else policy_identities[pid] for pid in seats
+        ))
+        for pid, score in zip(seats, scores):
+            if pid == policy_id:
+                sums[seed] += score
+                counts[seed] += 1
+
+    extension = plan.metadata["rust_runtime"].get("extension")
+    source_sha = None
+    if isinstance(extension, Mapping) and extension.get("source_complete") is not False:
+        digest = extension.get("source_sha256")
+        if isinstance(digest, str) and records._SHA256_RE.fullmatch(digest):
+            source_sha = digest
+    identity = policy_identities[policy_id]
+    is_arena = isinstance(plan, arena.ArenaPlan)
+    split = plan.metadata.get("split")
+    return DealSeries(
+        label=label,
+        seeds=tuple(counts),
+        block_means={seed: sums[seed] / count for seed, count in counts.items()},
+        block_sums=sums,
+        scores_per_block=counts,
+        seat_design={seed: tuple(sorted(tables)) for seed, tables in design.items()},
+        provenance={
+            "source_type": "arena_run" if is_arena else "compare_run",
+            "format": arena.ARENA_PLAN_FORMAT if is_arena else records.PLAN_FORMAT,
+            "directory": str(directory.resolve()),
+            "matchup_mode": matchup_mode,
+            "policy_id": policy_id,
+            "checkpoint_sha256": None if identity == arena.POLICY_KIND_TEACHER else identity,
+            "split": split if split in arena.VALID_SPLITS else None,
+            "split_algorithm": plan.metadata["split_algorithm"],
+            "encoding_version": plan.metadata["encoding_version"],
+            "rust_source_sha256": source_sha,
+            "decision_limit": plan.decision_limit,
+        },
+    )
 
 
 def _load_legacy_compare_series(
@@ -220,59 +263,36 @@ def _load_legacy_compare_series(
     label: str,
     policy_id: str | None,
 ) -> DealSeries:
-    paths = records.run_paths(directory)
     plan = records.EvaluationPlan.from_dict(raw_plan)
-    game_records = records.read_records(paths.records, plan, require_complete=True)
-
-    use_heuristic = False
-    if policy_id is None or policy_id in ("neural", plan.neural_policy):
-        resolved_policy = plan.neural_policy
-    elif policy_id in ("heuristic", plan.heuristic_policy):
-        resolved_policy = plan.heuristic_policy
-        use_heuristic = True
-    else:
+    if plan.neural_policy == plan.heuristic_policy:
+        raise AnalysisError(f"compare run {directory} uses the same ID for both policies")
+    identities = {
+        plan.neural_policy: plan.metadata["checkpoint"]["sha256"],
+        plan.heuristic_policy: arena.POLICY_KIND_TEACHER,
+    }
+    if policy_id is None:
+        policy_id = plan.neural_policy
+    elif policy_id not in identities:
+        aliases = {"neural": plan.neural_policy, "heuristic": plan.heuristic_policy}
+        policy_id = aliases.get(policy_id, policy_id)
+    if policy_id not in identities:
         raise AnalysisError(
             f"compare run {directory} does not contain policy {policy_id!r}; "
-            f"expected {plan.neural_policy!r} or {plan.heuristic_policy!r}"
+            f"available: {sorted(identities)}"
         )
-
-    sums: dict[int, int] = {seed: 0 for seed in plan.seeds}
-    counts: dict[int, int] = {seed: 0 for seed in plan.seeds}
-    for rec in game_records:
-        for seat in range(SEAT_COUNT):
-            is_neural = seat in rec.neural_seats
-            if (not use_heuristic and is_neural) or (use_heuristic and not is_neural):
-                sums[rec.seed] += rec.scores[seat]
-                counts[rec.seed] += 1
-
-    means = {seed: sums[seed] / counts[seed] for seed in plan.seeds}
-    checkpoint_sha = (
-        None
-        if use_heuristic
-        else plan.metadata.get("checkpoint", {}).get("sha256")
+    game_records = records.read_records(
+        records.run_paths(directory).records, plan, require_complete=True
     )
-    provenance = {
-        "source_type": "compare_run",
-        "directory": str(directory.resolve()),
-        "format": records.PLAN_FORMAT,
-        "matchup_mode": "2v2",
-        "policy_id": resolved_policy,
-        "checkpoint_sha256": checkpoint_sha,
-        "split": plan.metadata.get("split"),
-        "split_algorithm": plan.metadata.get("split_algorithm"),
-        "encoding_version": plan.metadata.get("encoding_version"),
-        "rust_source_sha256": _extract_rust_source_sha(
-            plan.metadata.get("rust_runtime")
+    return _run_series(
+        directory, plan, label=label, policy_id=policy_id,
+        policy_identities=identities, matchup_mode="2v2",
+        games=(
+            (rec.seed, tuple(
+                plan.neural_policy if seat in rec.neural_seats else plan.heuristic_policy
+                for seat in range(SEAT_COUNT)
+            ), rec.scores)
+            for rec in game_records
         ),
-        "decision_limit": plan.decision_limit,
-    }
-    return DealSeries(
-        label=label,
-        seeds=plan.seeds,
-        block_means=means,
-        block_sums=sums,
-        scores_per_block=counts,
-        provenance=provenance,
     )
 
 
@@ -308,78 +328,37 @@ def _load_arena_series(
     label: str,
     policy_id: str | None,
 ) -> DealSeries:
-    paths = records.run_paths(directory)
     plan = arena.ArenaPlan.from_dict(raw_plan)
-    game_records = arena.read_arena_records(
-        paths.records, plan, require_complete=True
-    )
     resolved_policy = _resolve_arena_policy_id(plan, directory, policy_id)
-
-    sums: dict[int, int] = {}
-    counts: dict[int, int] = {}
-    for rec in game_records:
-        for seat, pid in enumerate(rec.seat_policies):
-            if pid == resolved_policy:
-                sums[rec.seed] = sums.get(rec.seed, 0) + rec.scores[seat]
-                counts[rec.seed] = counts.get(rec.seed, 0) + 1
-
-    if not counts:
-        raise AnalysisError(
-            f"policy {resolved_policy!r} has no seat appearances in {directory}"
-        )
-    seeds = tuple(sorted(counts))
-    means = {seed: sums[seed] / counts[seed] for seed in seeds}
-    policy_entry = plan.policies[resolved_policy]
-    checkpoint_sha = (
-        policy_entry["checkpoint"]["sha256"]
-        if policy_entry.get("kind") == arena.POLICY_KIND_CHECKPOINT
-        else None
+    game_records = arena.read_arena_records(
+        records.run_paths(directory).records, plan, require_complete=True
     )
-    provenance = {
-        "source_type": "arena_run",
-        "directory": str(directory.resolve()),
-        "format": arena.ARENA_PLAN_FORMAT,
-        "matchup_mode": plan.matchup["mode"],
-        "policy_id": resolved_policy,
-        "checkpoint_sha256": checkpoint_sha,
-        "split": plan.metadata.get("split"),
-        "split_algorithm": plan.metadata.get("split_algorithm"),
-        "encoding_version": plan.metadata.get("encoding_version"),
-        "rust_source_sha256": _extract_rust_source_sha(
-            plan.metadata.get("rust_runtime")
-        ),
-        "decision_limit": plan.decision_limit,
-    }
-    return DealSeries(
-        label=label,
-        seeds=seeds,
-        block_means=means,
-        block_sums=sums,
-        scores_per_block=counts,
-        provenance=provenance,
+    return _run_series(
+        directory, plan, label=label, policy_id=resolved_policy,
+        policy_identities={
+            pid: entry["checkpoint"]["sha256"]
+            if entry["kind"] == arena.POLICY_KIND_CHECKPOINT else arena.POLICY_KIND_TEACHER
+            for pid, entry in plan.policies.items()
+        },
+        matchup_mode=plan.matchup["mode"],
+        games=((rec.seed, rec.seat_policies, rec.scores) for rec in game_records),
     )
-
 
 def load_run_series(
     directory: Path | str,
     *,
     label: str | None = None,
     policy_id: str | None = None,
-    require_complete_state: bool = True,
 ) -> DealSeries:
     """Load one completed legacy ``compare`` or general Arena run as a DealSeries."""
 
     root = Path(directory)
     paths = records.run_paths(root)
-    if require_complete_state:
-        try:
-            records._require_complete_run_state(paths.state)
-        except records.RecordError as exc:
-            raise AnalysisError(str(exc)) from exc
     try:
+        records._require_complete_run_state(paths.state)
         raw_plan = records._read_plan_json(paths.plan)
     except records.RecordError as exc:
-        raise AnalysisError(str(exc)) from exc
+        raise AnalysisError(f"invalid run {root}: {exc}") from exc
     if not isinstance(raw_plan, Mapping):
         raise AnalysisError(f"plan {paths.plan} is not a JSON object")
 
@@ -408,116 +387,89 @@ def load_blocks_csv(
     scores_per_block: int = 12,
     seed_column: str = "seed",
 ) -> dict[str, DealSeries]:
-    """Load integer net-sum block tables (such as RL Baseline v1 ``test-blocks.csv``).
+    """Load exported blocks or legacy net-sum tables with a fixed seat count.
 
-    ``columns`` maps output series labels to CSV column names. When omitted,
-    every non-seed column is loaded under its column name.
+    'columns' maps output labels to CSV value columns. Count columns in an
+    export take precedence over the legacy 'scores_per_block' argument.
     """
 
-    if isinstance(scores_per_block, bool) or not isinstance(scores_per_block, int) or scores_per_block < 1:
+    if not is_int(scores_per_block) or scores_per_block < 1:
         raise AnalysisError("scores_per_block must be a positive integer")
     source = Path(path)
     try:
         with source.open("r", encoding="utf-8", newline="") as handle:
             reader = csv.DictReader(handle)
-            if reader.fieldnames is None:
-                raise AnalysisError(f"blocks CSV {source} has no header row")
-            if seed_column not in reader.fieldnames:
-                raise AnalysisError(
-                    f"blocks CSV {source} is missing seed column {seed_column!r}"
-                )
-            if columns is None:
-                col_map = {
-                    name: name
-                    for name in reader.fieldnames
-                    if name != seed_column
-                }
-            else:
-                col_map = dict(columns)
-                missing = [
-                    col for col in col_map.values() if col not in reader.fieldnames
-                ]
-                if missing:
-                    raise AnalysisError(
-                        f"blocks CSV {source} is missing columns: {missing}"
-                    )
-            if not col_map:
-                raise AnalysisError(f"blocks CSV {source} has no score columns")
-
-            sums_by_label: dict[str, dict[int, int]] = {
-                label: {} for label in col_map
+            headers = reader.fieldnames or []
+            if len(set(headers)) != len(headers):
+                raise AnalysisError(f"blocks CSV {source} has duplicate column names")
+            if seed_column not in headers:
+                raise AnalysisError(f"blocks CSV {source} is missing seed column {seed_column!r}")
+            col_map = dict(columns) if columns is not None else {
+                name: name for name in headers
+                if name != seed_column and not name.endswith("_seat_count")
             }
-            seen_seeds: set[int] = set()
-            for line_num, row in enumerate(reader, 2):
+            if not col_map or not set(col_map.values()) <= set(headers) - {seed_column}:
+                raise AnalysisError(f"blocks CSV {source} has missing or invalid score columns")
+
+            means: dict[str, dict[int, float]] = {label: {} for label in col_map}
+            sums: dict[str, dict[int, int]] = {
+                label: {} for label, column in col_map.items() if not column.endswith("_mean")
+            }
+            counts: dict[str, dict[int, int]] = {label: {} for label in sums}
+            count_columns = {
+                label: col_map[label].removesuffix("_net_sum") + "_seat_count"
+                for label in sums
+            }
+            seeds: set[int] = set()
+            for row in reader:
                 try:
                     seed = int(row[seed_column], 10)
-                except (TypeError, ValueError) as exc:
-                    raise AnalysisError(
-                        f"{source}: line {line_num}: invalid seed {row.get(seed_column)!r}"
-                    ) from exc
-                if seed < 0 or seed > U64_MAX:
-                    raise AnalysisError(
-                        f"{source}: line {line_num}: seed {seed} out of u64 range"
-                    )
-                if seed in seen_seeds:
-                    raise AnalysisError(
-                        f"{source}: line {line_num}: duplicate seed {seed}"
-                    )
-                seen_seeds.add(seed)
-                for label, col_name in col_map.items():
-                    try:
-                        value = int(row[col_name], 10)
-                    except (TypeError, ValueError) as exc:
-                        raise AnalysisError(
-                            f"{source}: line {line_num}: column {col_name!r} has "
-                            f"non-integer value {row.get(col_name)!r}"
-                        ) from exc
-                    sums_by_label[label][seed] = value
-    except OSError as exc:
+                    if not 0 <= seed <= U64_MAX or seed in seeds:
+                        raise ValueError(f"invalid or duplicate seed {seed}")
+                    seeds.add(seed)
+                    if None in row:
+                        raise ValueError("too many fields")
+                    for label, column in col_map.items():
+                        if label not in sums:
+                            means[label][seed] = float(row[column])
+                            continue
+                        value = int(row[column], 10)
+                        count_col = count_columns[label]
+                        count = int(row[count_col], 10) if count_col in headers else scores_per_block
+                        if count < 1:
+                            raise ValueError(f"{count_col!r} must be positive")
+                        sums[label][seed] = value
+                        counts[label][seed] = count
+                        means[label][seed] = value / count
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise AnalysisError(f"{source}: line {reader.line_num}: {exc}") from exc
+    except (OSError, UnicodeError, csv.Error) as exc:
         raise AnalysisError(f"cannot read blocks CSV {source}: {exc}") from exc
 
-    if not seen_seeds:
-        raise AnalysisError(f"blocks CSV {source} contains no data rows")
-
-    ordered_seeds = tuple(sorted(seen_seeds))
-    counts = {seed: scores_per_block for seed in ordered_seeds}
-    result: dict[str, DealSeries] = {}
-    for label, col_name in col_map.items():
-        sums = sums_by_label[label]
-        means = {seed: sums[seed] / scores_per_block for seed in ordered_seeds}
-        result[label] = DealSeries(
+    return {
+        label: DealSeries(
             label=label,
-            seeds=ordered_seeds,
-            block_means=means,
-            block_sums=sums,
-            scores_per_block=counts,
-            provenance={
-                "source_type": "blocks_csv",
-                "path": str(source.resolve()),
-                "column": col_name,
-                "scores_per_block": scores_per_block,
-            },
+            seeds=tuple(seeds),
+            block_means=means[label],
+            block_sums=sums.get(label),
+            scores_per_block=counts.get(label),
+            provenance={"source_type": "blocks_csv", "path": str(source.resolve()), "column": column},
         )
-    return result
+        for label, column in col_map.items()
+    }
 
 
 # ---------------------------------------------------------------------------
 # Comparability and statistical estimators
 
 
-def check_comparability(
-    series: Sequence[DealSeries],
-    *,
-    allow_runtime_mismatch: bool = False,
-) -> dict[str, Any]:
-    """Verify seed alignment and shared evaluation provenance across series."""
-
-    items = list(series)
-    if not items:
-        raise AnalysisError("comparability check requires at least one series")
-
-    reference = items[0]
-    for item in items[1:]:
+def _aligned_seeds(series: Sequence[DealSeries]) -> tuple[int, ...]:
+    if not series:
+        raise AnalysisError("at least one series is required")
+    if len({item.label for item in series}) != len(series):
+        raise AnalysisError("series labels must be unique")
+    reference = series[0]
+    for item in series[1:]:
         if item.seeds != reference.seeds:
             only_ref = len(set(reference.seeds) - set(item.seeds))
             only_item = len(set(item.seeds) - set(reference.seeds))
@@ -526,17 +478,43 @@ def check_comparability(
                 f"and {item.label!r} ({len(item.seeds)} seeds): "
                 f"{only_ref} only in {reference.label!r}, {only_item} only in {item.label!r}"
             )
+    return reference.seeds
 
+
+def check_comparability(
+    series: Sequence[DealSeries],
+    *,
+    allow_runtime_mismatch: bool = False,
+) -> dict[str, Any]:
+    """Verify seed alignment, shared runtime provenance and seating design."""
+    seeds = _aligned_seeds(series)
     mismatches: list[dict[str, Any]] = []
+    unverified: dict[str, list[str]] = {}
     for field in _COMPARABILITY_FIELDS:
-        observed = {
-            item.label: item.provenance[field]
-            for item in items
-            if item.provenance.get(field) is not None
-        }
-        distinct = {val for val in observed.values()}
-        if len(distinct) > 1:
+        observed = {item.label: item.provenance.get(field) for item in series}
+        missing = [label for label, value in observed.items() if value is None]
+        if missing:
+            unverified[field] = missing
+        if len({val for val in observed.values() if val is not None}) > 1 or (
+            len(series) > 1 and any(
+                observed[item.label] is None
+                for item in series if item.seat_design is not None
+            )
+        ):
             mismatches.append({"field": field, "values": observed})
+
+    known = [(item.label, item.seat_design) for item in series if item.seat_design is not None]
+    if len(known) != len(series):
+        unverified["seating_design"] = [item.label for item in series if item.seat_design is None]
+    if known:
+        first_label, first_design = known[0]
+        for label, design in known[1:]:
+            seed = next((s for s in seeds if first_design[s] != design[s]), None)
+            if seed is not None:
+                mismatches.append({
+                    "field": "seating_design",
+                    "values": {"runs": [first_label, label], "first_different_seed": seed},
+                })
 
     if mismatches and not allow_runtime_mismatch:
         details = "; ".join(
@@ -550,31 +528,19 @@ def check_comparability(
     return {
         "compatible": not mismatches,
         "allow_runtime_mismatch": allow_runtime_mismatch,
-        "seed_count": len(reference.seeds),
-        "seeds_sha256": reference.seeds_sha256,
+        "seed_count": len(seeds),
+        "seeds_sha256": series[0].seeds_sha256,
         "mismatches": mismatches,
+        "unverified": unverified,
     }
 
 
 def summarize_deal_values(values: Sequence[float]) -> dict[str, Any]:
     """Compute deal-level mean, SE, and 95% normal CI over per-seed block values."""
 
-    items = list(values)
-    count = len(items)
-    if count == 0:
+    if not values:
         raise AnalysisError("cannot summarize an empty sequence of deal values")
-    mean = statistics.fmean(items)
-    sd = None if count < 2 else statistics.stdev(items)
-    se = None if sd is None else sd / math.sqrt(count)
-    return {
-        "blocks": count,
-        "mean": mean,
-        "deal_sd": sd,
-        "deal_se": se,
-        "deal_ci95_low": None if se is None else mean - Z_95 * se,
-        "deal_ci95_high": None if se is None else mean + Z_95 * se,
-    }
-
+    return arena._deal_ci_summary(values)
 
 def paired_difference(
     candidate: DealSeries,
@@ -652,17 +618,7 @@ def analyze_series(
     if not items and baseline is None:
         raise AnalysisError("analyze_series requires at least one run or baseline")
 
-    all_items: list[DealSeries] = []
-    seen_labels: set[str] = set()
-    if baseline is not None:
-        all_items.append(baseline)
-        seen_labels.add(baseline.label)
-    for item in items:
-        if item.label in seen_labels:
-            raise AnalysisError(f"duplicate series label {item.label!r}")
-        seen_labels.add(item.label)
-        all_items.append(item)
-
+    all_items = [baseline, *items] if baseline is not None else items
     comparability = check_comparability(
         all_items, allow_runtime_mismatch=allow_runtime_mismatch
     )
@@ -778,7 +734,7 @@ def analyze_series(
 
             panel_entry["confirmation"] = {
                 "rule": rule,
-                "confirmed": confirmed,
+                "confirmed": confirmed if comparability["compatible"] else None,
                 "checks": checks,
             }
             panels_report[panel_name] = panel_entry
@@ -803,28 +759,30 @@ def write_blocks_csv(
 ) -> None:
     """Export aligned per-seed block sums (or means) to a deterministic LF CSV."""
 
-    items = list(series)
-    if not items:
-        raise AnalysisError("write_blocks_csv requires at least one series")
-    check_comparability(items, allow_runtime_mismatch=True)
-    seeds = items[0].seeds
-    emit_sums = use_sums_when_available and all(
-        item.block_sums is not None for item in items
-    )
-    suffix = "_net_sum" if emit_sums else "_mean"
-    headers = ["seed", *(f"{item.label}{suffix}" for item in items)]
+    seeds = _aligned_seeds(series)
+    headers = ["seed"]
+    raw_totals = [
+        (item.block_sums, item.scores_per_block) if use_sums_when_available else (None, None)
+        for item in series
+    ]
+    for item, (sums, _) in zip(series, raw_totals):
+        if sums is not None:
+            headers.extend((f"{item.label}_net_sum", f"{item.label}_seat_count"))
+        else:
+            headers.append(f"{item.label}_mean")
 
     destination = Path(path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with destination.open("w", encoding="utf-8", newline="") as handle:
+        with records._atomic_text_writer(destination) as handle:
             writer = csv.writer(handle, lineterminator="\n")
             writer.writerow(headers)
             for seed in seeds:
-                if emit_sums:
-                    row = [seed, *(item.block_sums[seed] for item in items)]  # type: ignore[index]
-                else:
-                    row = [seed, *(repr(item.block_means[seed]) for item in items)]
+                row: list[int | float] = [seed]
+                for item, (sums, counts) in zip(series, raw_totals):
+                    if sums is not None and counts is not None:
+                        row.extend((sums[seed], counts[seed]))
+                    else:
+                        row.append(item.block_means[seed])
                 writer.writerow(row)
     except OSError as exc:
         raise AnalysisError(f"cannot write blocks CSV {destination}: {exc}") from exc

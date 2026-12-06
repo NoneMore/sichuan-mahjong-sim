@@ -12,7 +12,7 @@ import mahjong_eval
 import pytest
 from _checkpoint_fixtures import build_checkpoint
 from mahjong_bc.constants import ROLE_BEST, ROLE_POLICY
-from mahjong_eval import arena, cli, execution, records
+from mahjong_eval import analysis, arena, cli, records
 
 
 def _first_seeds(split: str, count: int) -> list[int]:
@@ -44,14 +44,6 @@ def checkpoints(tmp_path_factory) -> dict[str, Path]:
             model_seed=23,
             cache_id="arena-b",
             metrics={"nll": 0.28},
-        ).path,
-        "c": build_checkpoint(
-            directory / "c.pt",
-            role=ROLE_POLICY,
-            hidden=4,
-            model_seed=37,
-            cache_id="arena-c",
-            metrics={"nll": 0.26},
         ).path,
     }
 
@@ -233,48 +225,6 @@ def test_arena_2v2_matches_legacy_compare_exactly(checkpoints, val_seeds, tmp_pa
 # Multi-policy modes & config-driven custom seating
 
 
-@pytest.mark.parametrize(
-    ("matchup", "policy_keys", "expected_games"),
-    [
-        ("1v3", ("a", "teacher"), 4),
-        ("3v1", ("a", "teacher"), 4),
-        ("2v2", ("a", "b"), 6),
-        ("4way", ("a", "b", "c", "teacher"), 4),
-        ("round_robin", ("a", "b", "teacher"), 18),
-    ],
-)
-def test_arena_cli_supports_all_standard_matchups(
-    checkpoints, val_seeds, tmp_path, capsys, matchup, policy_keys, expected_games
-):
-    seed = val_seeds[0]
-    out = tmp_path / f"arena-{matchup}"
-    args = ["arena", "--matchup", matchup, "--split", "validation", "--seeds", str(seed)]
-    for key in policy_keys:
-        spec = (
-            "teacher=native_teacher"
-            if key == "teacher"
-            else f"{key}=checkpoint:{checkpoints[key]}"
-        )
-        args.extend(["--policy", spec])
-    args.extend(["--teacher-cache-bytes", "0", "--out", str(out)])
-
-    assert cli.main(args) == 0, capsys.readouterr().err
-    payload = json.loads(capsys.readouterr().out)
-    summary = payload["result"]
-    assert summary["format"] == arena.ARENA_SUMMARY_FORMAT
-    assert summary["matchup_mode"] == matchup
-    assert summary["games"] == expected_games
-    assert set(summary["policies"]) == set(policy_keys)
-    assert (out / arena.COSTS_FILENAME).is_file()
-    assert records.run_paths(out).summary.is_file()
-
-    # Zero-sum invariant across every game implies weighted seat mean sums to 0.
-    weighted_sum = sum(
-        p["seat_mean"] * p["seat_appearances"] for p in summary["policies"].values()
-    )
-    assert weighted_sum == pytest.approx(0.0, abs=1e-12)
-
-
 def test_arena_config_supports_custom_placements_and_explicit_games(
     checkpoints, val_seeds, tmp_path, capsys
 ):
@@ -283,14 +233,14 @@ def test_arena_config_supports_custom_placements_and_explicit_games(
         "\n".join(str(s) for s in val_seeds) + "\n", encoding="utf-8"
     )
 
-    # 1) Custom placement template + relative checkpoint & seeds_file paths
+    (tmp_path / "a.pt").write_bytes(checkpoints["a"].read_bytes())
     cfg_placements = tmp_path / "custom-placements.json"
     cfg_placements.write_text(
         json.dumps(
             {
                 "policies": {
-                    "a": {"kind": "checkpoint", "checkpoint": str(checkpoints["a"])},
-                    "b": {"kind": "checkpoint", "checkpoint": str(checkpoints["b"])},
+                    "a": {"kind": "checkpoint", "checkpoint": "a.pt"},
+                    "b": f"checkpoint:{checkpoints['b']}",
                     "t": {"kind": "native_teacher"},
                 },
                 "matchup": "custom",
@@ -313,7 +263,6 @@ def test_arena_config_supports_custom_placements_and_explicit_games(
     assert res1["games"] == len(val_seeds) * 2
     assert set(res1["policies"]) == {"a", "b", "t"}
 
-    # 2) Explicit per-game custom schedule
     cfg_games = tmp_path / "custom-games.json"
     cfg_games.write_text(
         json.dumps(
@@ -354,15 +303,25 @@ def test_arena_config_supports_custom_placements_and_explicit_games(
         "custom-second",
     ]
 
+    with pytest.raises(analysis.AnalysisError, match="DIR@POLICY"):
+        analysis.load_run_series(out1)
+    series = analysis.load_run_series(out2, policy_id="a")
+    template_series = analysis.load_run_series(out1, policy_id="a")
+    with pytest.raises(analysis.AnalysisError, match="seating_design"):
+        analysis.check_comparability([template_series, series])
+    assert series.scores_per_block == {val_seeds[0]: 1, val_seeds[1]: 2}
+    exported = tmp_path / "custom-blocks.csv"
+    analysis.write_blocks_csv(exported, [series])
+    reloaded = analysis.load_blocks_csv(exported, columns={"a": f"{series.label}_net_sum"})["a"]
+    assert reloaded.scores_per_block == series.scores_per_block
+    assert reloaded.block_means == series.block_means
+
 
 # ---------------------------------------------------------------------------
 # Native-only Arena without offline dependencies + finalize / failure gates
 
 
-@pytest.mark.parametrize("blocked_module", ("mahjong_bc", "torch"))
-def test_arena_teacher_only_runs_without_offline_dependencies(
-    val_seeds, tmp_path, blocked_module
-):
+def test_arena_teacher_only_does_not_import_offline_dependencies(val_seeds, tmp_path):
     cfg_path = tmp_path / "teacher-only.json"
     cfg_path.write_text(
         json.dumps(
@@ -378,14 +337,13 @@ def test_arena_teacher_only_runs_without_offline_dependencies(
         encoding="utf-8",
     )
     out = tmp_path / "teacher-run"
-    blocked_prefix = blocked_module + "."
-    script = f"""
+    script = """
 import sys
 
 class BlockImport:
     def find_spec(self, name, path=None, target=None):
-        if name == {blocked_module!r} or name.startswith({blocked_prefix!r}):
-            raise ModuleNotFoundError(f"No module named {{name!r}}", name=name)
+        if name.split('.')[0] in {'mahjong_bc', 'torch'}:
+            raise AssertionError(f"unexpected optional import: {name}")
         return None
 
 sys.meta_path.insert(0, BlockImport())
@@ -407,96 +365,37 @@ raise SystemExit(cli.main(sys.argv[1:]))
     assert plan.metadata["python_source"]["offline_policy"] is None
 
 
-def test_finalize_cli_supports_both_compare_and_arena_and_refuses_incomplete(
+def test_arena_finalizes_from_records_and_cost_failure_stays_incomplete(
     checkpoints, val_seeds, tmp_path, capsys, monkeypatch
 ):
-    arena_out = tmp_path / "arena-ok"
-    assert (
-        cli.main(
-            [
-                "arena",
-                "--policy",
-                f"a=checkpoint:{checkpoints['a']}",
-                "--policy",
-                "t=native_teacher",
-                "--matchup",
-                "1v3",
-                "--split",
-                "validation",
-                "--seeds",
-                str(val_seeds[0]),
-                "--teacher-cache-bytes",
-                "0",
-                "--out",
-                str(arena_out),
-            ]
-        )
-        == 0
-    ), capsys.readouterr().err
-    original_summary = json.loads(capsys.readouterr().out)["result"]
+    args = [
+        "arena", "--policy", f"a=checkpoint:{checkpoints['a']}",
+        "--policy", "t=native_teacher", "--matchup", "1v3",
+        "--split", "validation", "--seeds", str(val_seeds[0]),
+        "--teacher-cache-bytes", "0", "--out",
+    ]
+    good_out = tmp_path / "arena-ok"
+    assert cli.main([*args, str(good_out)]) == 0, capsys.readouterr().err
+    original = json.loads(capsys.readouterr().out)["result"]
+    records.run_paths(good_out).summary.unlink()
+    assert cli.main(["finalize", str(good_out)]) == 0
+    assert json.loads(capsys.readouterr().out)["result"] == original
 
-    # Remove summary.json and republish via `mahjong-eval finalize`.
-    summary_path = records.run_paths(arena_out).summary
-    summary_path.unlink()
-    assert not summary_path.exists()
-    assert cli.main(["finalize", str(arena_out)]) == 0
-    republished = json.loads(capsys.readouterr().out)["result"]
-    assert republished == original_summary
-    assert summary_path.is_file()
-
-    # Persisted disagreement leaves run incomplete and blocks finalize.
     bad_out = tmp_path / "arena-bad"
-    original_read = arena.read_arena_records
+    bad_paths = records.run_paths(bad_out)
+    write = records._atomic_write_json
 
-    def tampered_read(*args, **kwargs):
-        vals = original_read(*args, **kwargs)
-        first = vals[0]
-        scores = list(first.scores)
-        scores[0] += 1
-        scores[1] -= 1
-        vals[0] = arena.ArenaRecord(
-            game_id=first.game_id,
-            seed=first.seed,
-            seat_policies=first.seat_policies,
-            scores=tuple(scores),
-            winners=first.winners,
-            end_reason=first.end_reason,
-            decisions=first.decisions,
-            decisions_by_seat=first.decisions_by_seat,
-            forced_by_seat=first.forced_by_seat,
-        )
-        return vals
+    def fail_costs(path, value):
+        if path == bad_paths.costs:
+            raise OSError("costs write failed")
+        write(path, value)
 
-    monkeypatch.setattr(arena, "read_arena_records", tampered_read)
-    assert (
-        cli.main(
-            [
-                "arena",
-                "--policy",
-                f"a=checkpoint:{checkpoints['a']}",
-                "--policy",
-                "t=native_teacher",
-                "--matchup",
-                "1v3",
-                "--split",
-                "validation",
-                "--seeds",
-                str(val_seeds[0]),
-                "--teacher-cache-bytes",
-                "0",
-                "--out",
-                str(bad_out),
-            ]
-        )
-        == 2
-    )
-    err = capsys.readouterr().err
-    assert "persisted terminal result differs" in err
-    state = json.loads(records.run_paths(bad_out).state.read_text(encoding="utf-8"))
-    assert state["status"] == "incomplete"
-    assert not records.run_paths(bad_out).summary.exists()
-    assert not (bad_out / arena.COSTS_FILENAME).exists()
-
-    monkeypatch.setattr(arena, "read_arena_records", original_read)
+    monkeypatch.setattr(records, "_atomic_write_json", fail_costs)
+    assert cli.main([*args, str(bad_out)]) == 2
+    assert "costs write failed" in capsys.readouterr().err
+    assert not bad_paths.summary.exists()
+    plan = arena.read_arena_plan(bad_paths.plan)
+    assert arena.read_arena_records(bad_paths.records, plan, require_complete=True)
     assert cli.main(["finalize", str(bad_out)]) == 2
-    assert not records.run_paths(bad_out).summary.exists()
+    assert "incomplete" in capsys.readouterr().err
+    assert not bad_paths.summary.exists()

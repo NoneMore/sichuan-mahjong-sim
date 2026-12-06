@@ -21,7 +21,7 @@ from . import analysis, arena, execution, records, scheduler
 
 COSTS_FORMAT = "mahjong-eval-costs"
 COSTS_FORMAT_VERSION = 1
-COSTS_FILENAME = "costs.json"
+COSTS_FILENAME = records.COSTS_FILENAME
 SPLIT_ALGORITHM = "seed-sha256-80-10-10-v1"
 
 _U64_MAX = 2**64 - 1
@@ -58,11 +58,8 @@ def _handled_errors() -> tuple[type[BaseException], ...]:
         records.RecordError,
         OSError,
     )
-    try:
-        from mahjong_bc.errors import MahjongBCError
-    except ImportError:
-        return errors
-    return (*errors, MahjongBCError)
+    offline = sys.modules.get("mahjong_bc.errors")
+    return errors if offline is None else (*errors, offline.MahjongBCError)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -237,7 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_parser.add_argument(
         "--allow-runtime-mismatch",
         action="store_true",
-        help="permit exploratory analysis across runs with differing runtime metadata",
+        help="permit exploratory analysis across runs with differing runtime or seating design",
     )
     analyze_parser.add_argument(
         "--export-blocks",
@@ -399,10 +396,8 @@ def _costs_document(
 def write_costs(path: Path, document: dict[str, Any]) -> None:
     """Atomically publish measured costs; callers run this before closing."""
 
-    from mahjong_bc.checkpoint import atomic_write_json
-
     try:
-        atomic_write_json(path, document)
+        records._atomic_write_json(path, document)
     except (OSError, TypeError, ValueError) as exc:
         raise CompareError(f"failed to write costs {path}: {exc}") from exc
 
@@ -484,7 +479,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     ]
 
     writer = records.create_run(args.out, plan)
-    costs_path = writer.paths.directory / COSTS_FILENAME
+    costs_path = writer.paths.costs
     try:
         with writer:
             result = scheduler.run_games(
@@ -572,11 +567,17 @@ def _resolve_config_path(raw: str, base_dir: Path) -> Path:
 def _load_arena_config_file(path: Path) -> dict[str, Any]:
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise arena.ArenaError(f"cannot read arena config {path}: {exc}") from exc
     data = records._loads_json(text, f"arena config {path}")
     if not isinstance(data, dict):
         raise arena.ArenaError(f"arena config {path} must be a JSON object")
+    unknown = data.keys() - {
+        "policies", "policy_order", "matchup", "placements", "games", "split", "seeds", "seeds_file",
+        "schedule", "batch_size", "concurrent_games", "decision_limit", "teacher_cache_bytes", "device",
+    }
+    if unknown:
+        raise arena.ArenaError(f"unknown arena config keys: {sorted(unknown)}")
     return data
 
 
@@ -588,49 +589,20 @@ def _parse_config_policies(
     specs: list[arena.PolicySpec] = []
     for policy_id, entry in raw_policies.items():
         if isinstance(entry, str):
-            spec = arena.parse_policy_spec(f"{policy_id}={entry}")
-            if spec.checkpoint is not None:
-                spec = arena.PolicySpec(
-                    policy_id=spec.policy_id,
-                    kind=spec.kind,
-                    checkpoint=_resolve_config_path(str(spec.checkpoint), base_dir),
-                )
-            specs.append(spec)
+            specs.append(arena.parse_policy_source(policy_id, entry, base_dir=base_dir))
             continue
-        if not isinstance(entry, dict):
-            raise arena.ArenaError(
-                f"config policy {policy_id!r} must be a string or JSON object"
-            )
+        label = f"config policy {policy_id!r}"
+        entry = records._require_mapping(entry, label)
         kind = entry.get("kind")
         if kind == arena.POLICY_KIND_TEACHER:
-            if set(entry) != {"kind"}:
-                raise arena.ArenaError(
-                    f"config policy {policy_id!r} has unexpected keys: "
-                    f"{sorted(set(entry) - {'kind'})}"
-                )
-            specs.append(arena.PolicySpec(policy_id=policy_id, kind=kind))
+            records._require_exact_keys(entry, frozenset({"kind"}), label)
+            specs.append(arena.PolicySpec(policy_id, kind))
         elif kind == arena.POLICY_KIND_CHECKPOINT:
-            extra = sorted(set(entry) - {"kind", "checkpoint"})
-            if extra:
-                raise arena.ArenaError(
-                    f"config policy {policy_id!r} has unexpected keys: {extra}"
-                )
-            ckpt = entry.get("checkpoint")
-            if not isinstance(ckpt, str) or not ckpt.strip():
-                raise arena.ArenaError(
-                    f"config policy {policy_id!r} requires a nonempty checkpoint path"
-                )
-            specs.append(
-                arena.PolicySpec(
-                    policy_id=policy_id,
-                    kind=kind,
-                    checkpoint=_resolve_config_path(ckpt, base_dir),
-                )
-            )
+            records._require_exact_keys(entry, frozenset({"kind", "checkpoint"}), label)
+            checkpoint = records._require_str(entry["checkpoint"], f"{label}.checkpoint")
+            specs.append(arena.PolicySpec(policy_id, kind, _resolve_config_path(checkpoint, base_dir)))
         else:
-            raise arena.ArenaError(
-                f"config policy {policy_id!r} has unsupported kind {kind!r}"
-            )
+            raise arena.ArenaError(f"{label} has unsupported kind {kind!r}")
     return specs
 
 
@@ -651,32 +623,6 @@ def _parse_config_seeds(raw: Any) -> list[int]:
     if len(set(seeds)) != len(seeds):
         raise arena.ArenaError("config 'seeds' entries must be unique")
     return sorted(seeds)
-
-
-def _parse_config_games(raw_games: Any) -> list[execution.GameSpec]:
-    if not isinstance(raw_games, list) or not raw_games:
-        raise arena.ArenaError("config 'games' must be a nonempty list")
-    specs: list[execution.GameSpec] = []
-    for idx, entry in enumerate(raw_games):
-        if not isinstance(entry, dict):
-            raise arena.ArenaError(f"config games[{idx}] must be a JSON object")
-        missing = sorted({"game_id", "seed", "seat_policies"} - set(entry))
-        extra = sorted(set(entry) - {"game_id", "seed", "seat_policies"})
-        if missing or extra:
-            raise arena.ArenaError(
-                f"config games[{idx}] has invalid keys (missing={missing}, extra={extra})"
-            )
-        try:
-            specs.append(
-                execution.GameSpec(
-                    game_id=entry["game_id"],
-                    seed=entry["seed"],
-                    seat_policies=tuple(entry["seat_policies"]),
-                )
-            )
-        except (execution.ExecutionError, TypeError) as exc:
-            raise arena.ArenaError(f"config games[{idx}] is invalid: {exc}") from exc
-    return specs
 
 
 def _cmd_arena(args: argparse.Namespace) -> int:
@@ -725,7 +671,7 @@ def _cmd_arena(args: argparse.Namespace) -> int:
     custom_placements = cfg.get("placements")
     raw_custom_games = cfg.get("games")
     custom_games = (
-        None if raw_custom_games is None else _parse_config_games(raw_custom_games)
+        None if raw_custom_games is None else arena.parse_game_specs(raw_custom_games)
     )
     matchup_dict, explicit_games = arena.build_matchup(
         matchup_mode,
@@ -742,19 +688,14 @@ def _cmd_arena(args: argparse.Namespace) -> int:
         )
 
     # Seeds
-    cli_seed_sources = sum(
-        opt is not None for opt in (args.seeds, args.seeds_file)
-    )
-    if cli_seed_sources > 1:
+    if args.seeds is not None and args.seeds_file is not None:
         raise arena.ArenaError("specify at most one of --seeds or --seeds-file")
+    if "seeds" in cfg and "seeds_file" in cfg:
+        raise arena.ArenaError("config cannot specify both 'seeds' and 'seeds_file'")
     if args.seeds is not None:
         seeds = _parse_seeds(args.seeds)
     elif args.seeds_file is not None:
         seeds = arena.parse_seeds_file(args.seeds_file)
-    elif "seeds" in cfg and "seeds_file" in cfg:
-        raise arena.ArenaError(
-            "config cannot specify both 'seeds' and 'seeds_file'"
-        )
     elif "seeds" in cfg:
         seeds = _parse_config_seeds(cfg["seeds"])
     elif "seeds_file" in cfg:
@@ -776,46 +717,24 @@ def _cmd_arena(args: argparse.Namespace) -> int:
                 "explicit custom games seeds must match the configured seed list"
             )
 
-    # Runtime options
-    schedule = (
-        args.schedule
-        if args.schedule is not None
-        else cfg.get("schedule", arena.DEFAULT_ARENA_SCHEDULE)
-    )
-    if schedule not in arena.VALID_SCHEDULES:
-        raise arena.ArenaError(
-            f"invalid schedule {schedule!r}; expected one of {list(arena.VALID_SCHEDULES)}"
-        )
+    def option(name: str, default: Any = None) -> Any:
+        value = getattr(args, name)
+        return cfg.get(name, default) if value is None else value
 
-    batch_size = _require_positive(
-        "batch_size",
-        args.batch_size
-        if args.batch_size is not None
-        else cfg.get("batch_size", execution.DEFAULT_BATCH_SIZE),
-    )
+    schedule = option("schedule", arena.DEFAULT_ARENA_SCHEDULE)
+    if schedule not in arena.VALID_SCHEDULES:
+        raise arena.ArenaError(f"invalid schedule {schedule!r}; expected one of {arena.VALID_SCHEDULES}")
+    batch_size = _require_positive("batch_size", option("batch_size", execution.DEFAULT_BATCH_SIZE))
     concurrent_games = _require_positive(
-        "concurrent_games",
-        args.concurrent_games
-        if args.concurrent_games is not None
-        else cfg.get("concurrent_games", execution.DEFAULT_CONCURRENT_GAMES),
+        "concurrent_games", option("concurrent_games", execution.DEFAULT_CONCURRENT_GAMES)
     )
-    raw_limit = (
-        args.decision_limit
-        if args.decision_limit is not None
-        else cfg.get("decision_limit")
-    )
-    if raw_limit is not None:
-        _require_positive("decision_limit", raw_limit)
-    raw_cache = (
-        args.teacher_cache_bytes
-        if args.teacher_cache_bytes is not None
-        else cfg.get("teacher_cache_bytes")
-    )
-    if raw_cache is not None:
-        _require_nonnegative("teacher_cache_bytes", raw_cache)
-    device_arg = (
-        args.device if args.device is not None else cfg.get("device", "cpu")
-    )
+    raw_limit = option("decision_limit")
+    if raw_limit is not None and not 1 <= _require_positive("decision_limit", raw_limit) <= _U64_MAX:
+        raise arena.ArenaError("--decision-limit must fit in an unsigned 64-bit integer")
+    raw_cache = option("teacher_cache_bytes")
+    if raw_cache is not None and _require_nonnegative("teacher_cache_bytes", raw_cache) > 2 * sys.maxsize + 1:
+        raise arena.ArenaError("--teacher-cache-bytes exceeds the native size range")
+    device_arg = option("device", "cpu")
     if not isinstance(device_arg, str) or not device_arg.strip():
         raise arena.ArenaError("--device must be a nonempty string")
 
@@ -825,9 +744,6 @@ def _cmd_arena(args: argparse.Namespace) -> int:
     has_teacher = any(
         spec.kind == arena.POLICY_KIND_TEACHER for spec in policy_specs
     )
-    if has_checkpoint:
-        _require_offline_evaluation()
-
     buckets = _validate_split_seeds(seeds, split)
     compiled = _compiled_source()
     runtime_encoding = int(compiled.get("encoding_version", 0))
@@ -860,28 +776,28 @@ def _cmd_arena(args: argparse.Namespace) -> int:
         else None
     )
 
-    metadata = arena.build_arena_metadata(
-        split=split,
-        split_algorithm=SPLIT_ALGORITHM,
-        split_buckets=buckets,
-        schedule=schedule,
-        selection={
+    metadata = {
+        "command": "arena",
+        "split": split,
+        "split_algorithm": SPLIT_ALGORITHM,
+        "split_buckets": buckets,
+        "schedule": schedule,
+        "selection": {
             "mode": "greedy",
             "device": resolved_device,
             "batch_size": batch_size,
             "concurrent_games": concurrent_games,
         },
-        teacher_cache={
+        "teacher_cache": {
             "scope": "shared" if has_teacher else "unused",
             "budget_bytes": teacher_cache_bytes if has_teacher else 0,
-            "disabled": (not has_teacher) or (teacher_cache_bytes == 0),
+            "disabled": not has_teacher or teacher_cache_bytes == 0,
         },
-        encoding_version=runtime_encoding,
-        rust_runtime=compiled,
-        dependencies=_arena_dependency_record(has_checkpoint=has_checkpoint),
-        has_checkpoint=has_checkpoint,
-        extra={"command": "arena"},
-    )
+        "encoding_version": runtime_encoding,
+        "rust_runtime": compiled,
+        "python_source": records.collect_python_source(include_offline=has_checkpoint),
+        "dependencies": _arena_dependency_record(has_checkpoint=has_checkpoint),
+    }
     plan = arena.ArenaPlan(
         policies=policy_metadata,
         seeds=tuple(seeds),
@@ -985,11 +901,6 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             analysis.load_run_series(run_dir, label=label, policy_id=policy_id)
         )
 
-    if not run_series and baseline_series is None:
-        raise analysis.AnalysisError(
-            "analyze requires at least one --run or --baseline"
-        )
-
     panels: dict[str, list[str]] | None = None
     if args.panel:
         panels = {}
@@ -1006,14 +917,16 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         allow_runtime_mismatch=bool(args.allow_runtime_mismatch),
     )
 
+    sources = [baseline_series, *run_series] if baseline_series is not None else run_series
+    outputs = [Path(path).resolve() for path in (args.out, args.export_blocks) if path is not None]
+    if len(set(outputs)) != len(outputs):
+        raise analysis.AnalysisError("analysis JSON and block CSV require different output paths")
+    for item in sources:
+        paths = records.run_paths(item.provenance["directory"])
+        if any(path.resolve() in outputs for path in paths.artifacts):
+            raise analysis.AnalysisError("analysis outputs must not replace input run artifacts")
     if args.export_blocks is not None:
-        export_list = (
-            [baseline_series, *run_series]
-            if baseline_series is not None
-            else list(run_series)
-        )
-        analysis.write_blocks_csv(args.export_blocks, export_list)
-
+        analysis.write_blocks_csv(args.export_blocks, sources)
     if args.out is not None:
         records._atomic_write_json(args.out, report)
 
@@ -1051,7 +964,6 @@ def _emit(value: Any) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    expected = _handled_errors()
     try:
         if args.command == "compare":
             return _cmd_compare(args)
@@ -1063,7 +975,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_analyze(args)
         if args.command == "version":
             return _cmd_version(args)
-    except expected as exc:
+    except Exception as exc:
+        if not isinstance(exc, _handled_errors()):
+            raise
         print(f"error: {exc}", file=sys.stderr)
         return 2
     parser.error(f"unknown command {args.command!r}")
