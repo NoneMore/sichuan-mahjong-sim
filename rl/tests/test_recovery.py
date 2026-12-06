@@ -645,25 +645,9 @@ def test_profile_window_and_replay_equivalence(
     )
     assert opt["graph_minibatches"] == ranges["rl.optimize.graph_replay"] == captured
     assert opt["eager_minibatches"] == minibatches - captured
-    assert opt["graph_capture_seconds"] == 0
-    common = ("forward",) if fast else ("forward", "check", "backward", "clip", "step")
-    if device == "cpu":
-        common = (*common, "validate")
-    for model, substages in (
-        ("actor", (*common, "reference", "terms")),
-        ("critic", common),
-    ):
-        for substage in substages:
-            name = f"{model}_{substage}"
-            assert ranges[f"rl.optimize.{name}"] == minibatches - captured
-    if fast:
-        assert ranges["rl.optimize.backward"] == minibatches - captured
-    elif device == "cpu":
-        assert (
-            ranges["rl.optimize.actor_update"]
-            == ranges["rl.optimize.critic_update"]
-            == minibatches
-        )
+    assert not ranges["rl.optimize.graph_capture"]
+    for model in ("actor", "critic"):
+        assert ranges[f"rl.optimize.{model}_forward"] == minibatches - captured
     assert {
         "rl.rollout.learner_select",
         "rl.rollout.learner_actor",

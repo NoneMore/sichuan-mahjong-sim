@@ -5,7 +5,8 @@
 Source: `251b8e6`. The BC checkpoint matches the Baseline v1 manifest. We
 used the repository packages and the local release native binding on Windows
 10 (build 19045, WDDM), RTX 2070 (driver 591.74), PyTorch `2.14.1+cu126`, and
-cuDNN `9.10.2`. The run used the roadmap's fast-forward/64 workload, two
+cuDNN `9.10.2`. The run used the [64-game workload](roadmap.md#workload-and-bottleneck)
+with fast-forward Rollout, two
 warmup iterations, one OMP/MKL thread, deterministic algorithms explicitly
 enabled, and `CUBLAS_WORKSPACE_CONFIG=:4096:8`. The run/deal-start seed pairs
 were `(7, 5000000)` and `(17, 5100000)`.

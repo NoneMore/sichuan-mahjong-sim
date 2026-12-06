@@ -149,10 +149,11 @@ capture. CPU and out-of-grid batches use eager inference, as do historical
 opponents when the configured pool exceeds the graph-slot cap. Trace windows
 pre-capture graphs outside the profiler.
 
-[CUDA Optimize](../../rl/README.md#recovery-and-diagnostics) preserves shuffle
-order and keeps host staging, cached features, frozen reference logs and graph
-buffers invocation-local. The exact path retains the original minibatch shapes
-and checks forward results before backward. The fast path uses contiguous
+[Optimize](../../rl/README.md#recovery-and-diagnostics) uses one shuffle,
+minibatch and diagnostics flow across CPU and CUDA. CPU and CUDA `exact`
+retain the original batch shapes and check forward results before backward.
+CUDA staging and graph buffers are invocation-local; feature and frozen
+reference caches belong to one rollout. The fast path uses contiguous
 convolutions and a factored scorer for Optimize without changing the BC
 checkpoint layout. Joint PPO graphs bind persistent parameters and AdamW slots;
 gradients stay inside each replay. A device flag skips both steps on a non-finite

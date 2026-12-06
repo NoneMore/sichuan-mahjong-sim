@@ -38,7 +38,7 @@ from .recovery import (
     write_commit,
 )
 from .rollout import LearnerSelector, collect
-from .training import finite_state, optimize
+from .training import finite_state
 
 
 def _iteration_limit(value: int | None) -> None:
@@ -91,9 +91,7 @@ def _run_iterations(
             config.history_capacity,
             cuda_graphs=config.rollout_cuda_graphs,
         )
-        optimize_runtime = (
-            OptimizeRuntime(models, config) if device.type == "cuda" else None
-        )
+        optimizer = OptimizeRuntime(models, config)
         for snapshot in tuple(initial_history):
             runtime.adopt(snapshot, initial_history.pop(snapshot))
         while phase is not None and (
@@ -104,8 +102,7 @@ def _run_iterations(
             stage = measured.stage if measured is not None else nullcontext
             if measured is not None and measured.trace is not None:
                 runtime.ensure_captured()
-                if optimize_runtime is not None:
-                    optimize_runtime.ensure_captured(phase)
+                optimizer.ensure_captured(phase)
             with measured.measure() if measured is not None else nullcontext():
                 with stage("plan"):
                     plan, seed_cursor, placements = build_plan(
@@ -139,19 +136,8 @@ def _run_iterations(
                         profiler=measured,
                     )
                 with stage("optimize"):
-                    metrics = optimize(
-                        models.actor,
-                        models.critic,
-                        models.reference,
-                        models.actor_optimizer,
-                        models.critic_optimizer,
-                        rollout,
-                        ordinal,
-                        phase,
-                        config,
-                        streams.shuffle,
-                        profiler=measured,
-                        runtime=optimize_runtime,
+                    metrics = optimizer.optimize(
+                        rollout, ordinal, phase, streams.shuffle, profiler=measured
                     )
 
                 progress = {

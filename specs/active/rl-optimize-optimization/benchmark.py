@@ -47,6 +47,18 @@ def rebind(directory, mode):
     return commit, config
 
 
+def worker_env(root):
+    return {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            str(root.resolve() / name) for name in ("online", "python", "rl")
+        ),
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
+    }
+
+
 def worker(source, directory, arm):
     import torch
     from mahjong_rl import run
@@ -55,7 +67,9 @@ def worker(source, directory, arm):
     shutil.copytree(source, directory)
     commit, config = rebind(directory, arm)
     device = config.device
-    original_write, original_optimize = run.write_commit, run.optimize
+    optimize_owner = run if arm == "baseline" else run.OptimizeRuntime
+    original_write = run.write_commit
+    original_optimize = optimize_owner.optimize
     end, starts = [], []
     before = commit["progress"]["version"]
 
@@ -72,7 +86,7 @@ def worker(source, directory, arm):
 
     with (
         patch.object(run, "write_commit", measured_write),
-        patch.object(run, "optimize", measured_optimize),
+        patch.object(optimize_owner, "optimize", measured_optimize),
     ):
         report = run.resume(directory, iteration_limit=3)
     assert report["progress"]["version"] == before + 3 and len(end) == len(starts) == 3
@@ -113,16 +127,7 @@ def main():
     manifest = {}
 
     def trial(seed, name, arm):
-        root = (args.baseline if arm == "baseline" else args.candidate).resolve()
-        env = {
-            **os.environ,
-            "PYTHONPATH": os.pathsep.join(
-                str(root / p) for p in ("online", "python", "rl")
-            ),
-            "OMP_NUM_THREADS": "1",
-            "MKL_NUM_THREADS": "1",
-            "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
-        }
+        root = args.baseline if arm == "baseline" else args.candidate
         folder = args.out / f"{seed}-{name}-{arm}"
         command = [
             sys.executable,
@@ -133,7 +138,7 @@ def main():
             arm,
         ]
         completed = subprocess.run(
-            command, env=env, check=True, stdout=subprocess.PIPE, text=True
+            command, env=worker_env(root), check=True, stdout=subprocess.PIPE, text=True
         )
         result = json.loads(completed.stdout)
         print(seed, name, arm, result, flush=True)

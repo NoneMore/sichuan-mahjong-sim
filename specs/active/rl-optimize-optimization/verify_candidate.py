@@ -3,61 +3,69 @@
 import argparse
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import torch
-from benchmark import rebind
-from mahjong_rl import run, training
-from mahjong_rl._optimize_runtime import OptimizeRuntime
+from benchmark import rebind, worker_env
+from mahjong_rl import run
 from mahjong_rl.profiling import ProfileOptions
 from mahjong_rl.recovery import Models, read_commit
-from replay import capture, deltas
+from replay import capture, deltas, replay
 
 
-def verify(source, out):
-    directories = {}
+def baseline_worker(source, out):
+    directory = out / "baseline"
+    shutil.copytree(source, directory)
+    commit, config = rebind(directory, "baseline")
+    rollout, version, phase, _ = capture(directory)
+    _, state = replay("baseline", commit, rollout, version, phase, config)
+    torch.save((rollout, version, phase, state), out / "baseline.pt")
+
+
+def verify(source, out, baseline_root):
+    out.mkdir()
+    subprocess.run(
+        [sys.executable, __file__, "--baseline-worker", str(source), str(out)],
+        env=worker_env(baseline_root),
+        check=True,
+    )
+    # The private worker ran main and wrote this local benchmark input, not a
+    # recovery artifact. Rollout contains the copied NumPy encoding rows.
+    rollout, version, phase, baseline = torch.load(
+        out / "baseline.pt", map_location="cpu", weights_only=False
+    )
+    from mahjong_rl._optimize_runtime import OptimizeRuntime
+
+    states = {"baseline": baseline}
     for arm in ("exact", "eager", "foreach", "graphs"):
-        directories[arm] = out / arm
-        shutil.copytree(source, directories[arm])
-    rollout, version, phase, _ = capture_after_rebind(directories["exact"])
-    counts = sum(len(trajectory.steps) for trajectory in rollout.trajectories)
-    states = {}
-    for arm in ("baseline", "exact", "eager", "foreach", "graphs"):
-        directory = directories["exact" if arm == "baseline" else arm]
-        commit, config = rebind(directory, "exact" if arm == "baseline" else arm)
+        directory = out / arm
+        shutil.copytree(source, directory)
+        commit, config = rebind(directory, arm)
         models = Models.restore(commit, config)
         shuffle = torch.Generator().set_state(commit["rng"]["shuffle"])
-        with torch.device("cpu"), torch.autocast("cuda", enabled=False):
-            runtime = OptimizeRuntime(models, config) if arm != "baseline" else None
-            metrics = training.optimize(
-                models.actor,
-                models.critic,
-                models.reference,
-                models.actor_optimizer,
-                models.critic_optimizer,
-                rollout,
-                version,
-                phase,
-                config,
-                shuffle,
-                runtime=runtime,
+        with (
+            torch.device("cpu"),
+            torch.cuda.device(config.device),
+            torch.autocast("cuda", enabled=False),
+        ):
+            metrics = OptimizeRuntime(models, config).optimize(
+                rollout, version, phase, shuffle
             )
         state = {"metrics": metrics, "shuffle": shuffle.get_state()}
         models.capture(state)
         states[arm] = state
     return {
-        "rows": counts,
+        "rows": sum(len(trajectory.steps) for trajectory in rollout.trajectories),
         "version": version,
         "versus_baseline": {
-            arm: deltas(states["baseline"], states[arm]) for arm in directories
+            arm: deltas(baseline, state)
+            for arm, state in states.items()
+            if arm != "baseline"
         },
         "graphs_versus_eager": deltas(states["eager"], states["graphs"]),
     }
-
-
-def capture_after_rebind(directory):
-    rebind(directory, "exact")
-    return capture(directory)
 
 
 def _exact_equal(left, right):
@@ -120,18 +128,25 @@ def check_gates(seed, result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--anchors", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--anchors", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--baseline", type=Path, help="target-branch checkout")
+    parser.add_argument("--baseline-worker", nargs=2, type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--recovery", action="store_true", help="also compare traced split resumes"
     )
     args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=False)
     torch.use_deterministic_algorithms(True)
+    if args.baseline_worker:
+        baseline_worker(*args.baseline_worker)
+        return
+    if not (args.anchors and args.out and args.baseline):
+        parser.error("provide --anchors, --out and --baseline")
+    args.out.mkdir(parents=True, exist_ok=False)
     results = {}
     for seed in (7, 17):
         anchor = args.anchors / f"det-anchor-{seed}"
-        results[seed] = verify(anchor, args.out / str(seed))
+        results[seed] = verify(anchor, args.out / str(seed), args.baseline)
         if args.recovery:
             results[seed]["exact_recovery"] = {
                 mode: verify_recovery(

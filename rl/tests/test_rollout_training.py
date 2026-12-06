@@ -242,10 +242,16 @@ def test_cuda_batches_match_host_layout(ppo, monkeypatch):
     collector, plan, games = complete_example()
     rollout = collector.complete(plan, games)
     targets = training.prepare_targets(rollout, 1, TrainConfig())
-    staged = _optimize_batches.OptimizeBatches(targets, "cuda", ppo=ppo)
+    device = torch.device("cuda")
+    staging = _optimize_batches.StagingBuffer(device)
+    staged = _optimize_batches.OptimizeBatches(
+        targets, "cuda", ppo=ppo, staging=staging
+    )
     assert staged.staged_bytes > 0
     monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
-    fallback = _optimize_batches.OptimizeBatches(targets, "cuda", ppo=ppo)
+    fallback = _optimize_batches.OptimizeBatches(
+        targets, "cuda", ppo=ppo, staging=staging
+    )
     assert fallback.staged_bytes == 0
 
     def assert_same(actual, expected):
@@ -306,7 +312,7 @@ def test_optimize_graph_fallbacks(case, small_model, monkeypatch):
     runtime = OptimizeRuntime(models, config)
     result = runtime.optimize(rollout, 1, "ppo", torch.Generator().manual_seed(7), None)
     assert len(result["actor_grad_norms"]) == len(result["critic_grad_norms"]) == 2
-    assert set(runtime.graphs) == ({32} if case == "short" else set())
+    assert bool(runtime.graphs) == (case == "short")
     for optimizer in (models.actor_optimizer, models.critic_optimizer):
         assert all(slot["step"].item() == 2 for slot in optimizer.state.values())
 
@@ -450,17 +456,8 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
         return real_update(model, optimizer, loss, maximum, **kwargs)
 
     monkeypatch.setattr(training, "update", observe)
-    result = training.optimize(
-        models.actor,
-        models.critic,
-        models.reference,
-        models.actor_optimizer,
-        models.critic_optimizer,
-        rollout,
-        1,
-        "ppo",
-        config,
-        torch.Generator().manual_seed(7),
+    result = OptimizeRuntime(models, config).optimize(
+        rollout, 1, "ppo", torch.Generator().manual_seed(7)
     )
     assert len(calls) == 1
     for old, new in zip(

@@ -1,4 +1,4 @@
-"""Invocation-local CUDA Optimize buffers, math and minibatch execution."""
+"""Optimize an iteration and own its invocation-local CUDA buffers."""
 
 from __future__ import annotations
 
@@ -182,14 +182,18 @@ class OptimizeRuntime:
         self.config = config
         self.device = torch.device(config.device)
         self.fast = config.fast_optimize
-        self.staging = StagingBuffer(self.device)
+        self.staging = (
+            StagingBuffer(self.device) if self.device.type == "cuda" else None
+        )
         self.critic_update: _Optimizer | None = None
         self.actor_update: _Optimizer | None = None
-        self.failed = torch.zeros((), dtype=torch.int32, device=self.device)
+        if self.fast:
+            self.failed = torch.zeros((), dtype=torch.bool, device=self.device)
         self.format = torch.contiguous_format if self.fast else torch.channels_last
         self.graphs: dict[int, _GraphBucket] = {}
         self.graph_enabled = (
-            config.optimize_cuda == "graphs"
+            self.fast
+            and config.optimize_cuda == "graphs"
             and config.minibatch_size <= _MAX_GRAPH_ROWS
         )
         if self.graph_enabled:
@@ -277,9 +281,7 @@ class OptimizeRuntime:
             logs = self._logs(
                 self.models.reference, batch.features, batch.policy, checks
             )
-            cache[chunk, : batches.columns].copy_(
-                logs.masked_fill(~batch.policy.inputs.mask, 0)
-            )
+            cache[chunk, : batches.columns].copy_(logs)
         checks.validate()
         batches.reference_logs = cache
 
@@ -331,8 +333,6 @@ class OptimizeRuntime:
                     config.actor_max_grad_norm,
                     checks=checks,
                     section=actor_section,
-                    clean_grad=True,
-                    validate_state=False,
                 )
                 actor = norm, loss.detach()
         with critic_section("update"):
@@ -346,8 +346,6 @@ class OptimizeRuntime:
                 config.critic_max_grad_norm,
                 checks=checks,
                 section=critic_section,
-                clean_grad=True,
-                validate_state=False,
             )
         return actor, (norm, loss.detach())
 
@@ -395,11 +393,14 @@ class OptimizeRuntime:
         with section("step"):
             found_inf = None
             if guarded:
-                found_inf = (~checks.flags().all()).float()
-                if dry:
-                    found_inf.fill_(1)
-                else:
-                    self.failed.add_(found_inf.to(self.failed.dtype))
+                invalid = ~checks.flags().all()
+                if not dry:
+                    self.failed.logical_or_(invalid)
+                found_inf = (
+                    torch.ones_like(invalid, dtype=torch.float32)
+                    if dry
+                    else invalid.float()
+                )
             for update, gradient in zip(updates, grad_lists, strict=True):
                 update.step(gradient, found_inf)
         return (
@@ -451,9 +452,9 @@ class OptimizeRuntime:
         rollout: Rollout,
         version: int,
         phase: str,
-        shuffle,
-        profiler: IterationProfile | None,
-    ):
+        shuffle: torch.Generator,
+        profiler: IterationProfile | None = None,
+    ) -> dict:
         section = profiler.optimize_section if profiler is not None else nullcontext
         actor_section = (
             partial(section, prefix="actor_") if profiler is not None else section
@@ -529,13 +530,9 @@ class OptimizeRuntime:
                             batch, actor_section, critic_section, section
                         )
                     else:
-                        try:
-                            actor, critic = self._exact_batch(
-                                batch, actor_section, critic_section
-                            )
-                        except ValueError:
-                            self._validate_models()
-                            raise
+                        actor, critic = self._exact_batch(
+                            batch, actor_section, critic_section
+                        )
                 if actor is not None:
                     actor_updates.append((*actor, size))
                 critic_updates.append((*critic, size))
@@ -544,14 +541,9 @@ class OptimizeRuntime:
             if self.fast and bool(self.failed):
                 raise ValueError("nonfinite CUDA Optimize forward, loss or gradient")
         with section("evaluate_rollout"):
-            diagnostics = self._evaluate(targets, batches)
-            actor_norms, actor_total = training._update_metrics(actor_updates)
-            critic_norms, critic_total = training._update_metrics(critic_updates)
-        return training.update_summary(
-            diagnostics,
-            actor_norms,
-            critic_norms,
-            actor_total,
-            critic_total,
-            rows * config.epochs,
-        )
+            return training.update_summary(
+                self._evaluate(targets, batches),
+                actor_updates,
+                critic_updates,
+                rows * config.epochs,
+            )

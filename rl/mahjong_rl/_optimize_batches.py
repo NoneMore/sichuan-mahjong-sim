@@ -125,7 +125,7 @@ class OptimizeBatches:
         self.reference_logs: Tensor | None = None
         self.fast = fast
         self.staged_bytes = 0
-        if self._device.type != "cuda":
+        if staging is None:
             return
 
         row_bytes = STATE_WIDTH * 4 + 4  # states and Critic targets
@@ -137,22 +137,17 @@ class OptimizeBatches:
             if graphs:
                 width = next((c for c in CANDIDATE_BUCKETS if width <= c), width)
             row_bytes += width * (CANDIDATE_WIDTH * 4 + 1) + 8 + 2 * 4
-        if staging is not None:
-            row_bytes += (_TILE_PLANES * _SUITS * _RANKS + _GLOBAL_FIELDS) * 4
-            if ppo and fast:
-                row_bytes += width * 4  # Frozen reference log probabilities.
+        row_bytes += (_TILE_PLANES * _SUITS * _RANKS + _GLOBAL_FIELDS) * 4
+        if ppo and fast:
+            row_bytes += width * 4  # Frozen reference log probabilities.
         if len(self._rows) * row_bytes > MAX_STAGED_BYTES:
             return
 
-        if staging is None:
-            self._states, self._inputs = self._load_inputs(self._rows, self._counts)
-        else:
-            self._states, self._inputs = staging.load(self._rows, self._counts, width)
-            self._planes, self._globals = _suit_rank_features(self._states)
-            if not fast:
-                # index_select gathers a contiguous NHWC backing allocation;
-                # indexing a channels_last NCHW view would lose that format.
-                self._planes = self._planes.permute(0, 2, 3, 1).contiguous()
+        self._states, self._inputs = staging.load(self._rows, self._counts, width)
+        self._planes, self._globals = _suit_rank_features(self._states)
+        if not fast:
+            # index_select on a channels-last NCHW view would lose its format.
+            self._planes = self._planes.permute(0, 2, 3, 1).contiguous()
         self._critic_targets = self._critic_targets.to(self._device)
         if ppo:
             self._selected = self._selected.to(self._device)

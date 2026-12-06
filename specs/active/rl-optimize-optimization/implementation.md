@@ -54,9 +54,11 @@ cross-screen ratios.
 
 ## Fixed-rollout parity
 
-The verifier used the same captured iteration-7 rollout, starting weights,
-Adam slots and shuffle RNG for each arm. Seed 7 had 2,234 rows and seed 17
-had 2,258 rows. The maxima below are across both seeds.
+Each mode used the same iteration-7 rollout, starting weights, Adam slots
+and shuffle RNG. Seed 7 had 2,234 rows and seed 17 had 2,258 rows. The
+original fixed-rollout results below used the baseline code path retained
+in the PR; the reproduction command compares against the target-branch
+implementation in a separate process.
 
 | Comparison | Max Actor parameter delta | Max Critic parameter delta | Max Actor / Critic mean-loss delta |
 | --- | ---: | ---: | ---: |
@@ -108,7 +110,7 @@ base=artifacts/rl-optimize-implementation/main
 
 "$py" "$spec/benchmark.py" --baseline "$base" --anchors "$anchors" \
   --out artifacts/rl-optimize-repro-paired
-"$py" "$spec/verify_candidate.py" --anchors "$anchors" --recovery \
+"$py" "$spec/verify_candidate.py" --baseline "$base" --anchors "$anchors" --recovery \
   --out artifacts/rl-optimize-repro-parity
 "$py" -m pytest python/tests online/tests rl/tests -m 'not cuda_diagnostic' \
   --basetemp artifacts/rl-optimize-repro-pytest
