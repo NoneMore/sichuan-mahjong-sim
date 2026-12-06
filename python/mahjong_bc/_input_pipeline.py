@@ -18,7 +18,11 @@ tensor. The consumer keeps at most the delivered batch and one committed
 lookahead batch on the device; both are ordinary allocator tensors whose
 lifetime is tracked with ``record_stream``. Staging capacity is checked and
 allocated before the producer starts, so an over-budget request fails before
-any transfer begins.
+any transfer begins. The consumer never waits for an unready lookahead
+producer before yielding a ready batch. Exhaustion, early exit and errors
+join the producer and finish pending copies before releasing staging or
+closing input datasets. Host errors arrive in batch order; device errors
+terminate the epoch without retry or fallback.
 """
 
 from __future__ import annotations
@@ -54,8 +58,7 @@ MODES = (SYNC, CUDA_PREFETCH)
 #: Slot A is filled while slot B is read by the host-to-device copy.
 _SLOT_COUNT = 2
 
-# Element sizes of the staged dtypes. The pinned budget formula in the
-# specification is ``2 * (4060B + 165BC)`` for training and
+# Element sizes of the staged dtypes. The pinned budget formula ``2 * (4060B + 165BC)`` for training and
 # ``2 * (4076B + 165BC)`` for evaluation, which these widths reproduce from the
 # array shapes instead of hard-coded totals.
 _FLOAT32_BYTES = 4

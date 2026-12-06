@@ -1,4 +1,11 @@
-"""Optimize an iteration and own its invocation-local CUDA buffers."""
+"""Optimize an iteration and own its invocation-local CUDA buffers.
+
+CPU and CUDA exact retain original batch shapes and pre-backward forward
+checks. Fast modes factor scoring without changing the checkpoint layout.
+Joint graphs bind persistent parameters and AdamW slots; a device flag
+skips both updates on invalid forward, loss or gradient norm. The iteration
+validates parameters and moments before publishing recovery state.
+"""
 
 from __future__ import annotations
 

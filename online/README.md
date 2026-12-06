@@ -5,7 +5,7 @@ Rust owns game rules, legal candidates, encoding and settlement. Python
 coordinates game execution, policy selection and 2N2T comparison records.
 Frozen inference uses the independent [`mahjong-bc`](../python/README.md) package.
 
-For the upstream data and checkpoint handoff, see the [BC pipeline guide](../docs/guides/bc-pipeline.md).
+For the upstream data and checkpoint handoff, see the [BC pipeline guide](../docs/bc-pipeline.md).
 
 ## Install and run
 
@@ -18,7 +18,7 @@ python -m pip install -e "./online[evaluation]"
 python -m mahjong_eval version
 ```
 
-Run a [complete online comparison](../docs/guides/bc-pipeline.md#5-compare-frozen-policies-in-the-online-environment)
+Run a [complete online comparison](../docs/bc-pipeline.md#5-compare-frozen-policies-in-the-online-environment)
 with the BC pipeline's example, or use the options below.
 
 Each seed plays six games with greedy neural seats in pairs

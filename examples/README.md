@@ -22,14 +22,7 @@ cargo run --release --example policy_ab -- \
   --a missing-only --b heuristic --out ../ab-missing
 ```
 
-| Option | Meaning |
-| --- | --- |
-| `--seeds LIST` | Nonempty comma-separated distinct game seeds |
-| `--a STYLE`, `--b STYLE` | Policy on each side of the 2A2B comparison |
-| `--policy-seed S` | Random policy stream seed; ignored by deterministic policies |
-| `--decision-limit N` | Positive limit per game |
-| `--cache-budget-bytes B` | Heuristic shared cache budget; 0 disables sharing |
-| `--out DIR` | Fresh output directory; its parent must exist |
+Run `cargo run --release --example policy_ab -- --help` for options.
 
 The directory contains `run.txt` (revision, options and seed plan),
 `games.tsv` (one validated game per row), optional `cache.txt`
@@ -57,10 +50,7 @@ cargo run --release --example heuristic_bench -- \
   --cache-budget-bytes 55574528
 ```
 
-`--games N` and `--seed S` are required; `--warmup W`
-defaults to 0; `--lifecycle cold|warm` defaults to cold.
-Warm requires a positive warmup. The shared cache default is
-27,787,264 bytes (26.5 MiB), and 0 disables it.
+Run `cargo run --release --example heuristic_bench -- --help` for options.
 
 Cold uses a separate warmup runner/cache and measures a fresh context.
 Warm reuses the warmup runner/cache, shifting initialization to the
@@ -74,5 +64,4 @@ aggregation; process startup, warmup and report output are measured
 separately. For optimization decisions, compare repeated runs using
 the same toolchain, workload, seeds and cache lifecycle.
 
-[Experiment ownership](../architecture/experiments.md) ·
-[Rust library and caches](../library.md)
+[Architecture](../docs/architecture.md)

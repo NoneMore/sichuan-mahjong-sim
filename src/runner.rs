@@ -5,6 +5,68 @@
 //! [`Policy`], and submits the chosen action. Policy time and rule-driving time
 //! are measured separately. A rejected action is returned as an error instead
 //! of being replaced or retried.
+//!
+//! # Seeded runs
+//!
+//! A batch retains policy RNG streams across games. Game seeds and policy
+//! seeds are independent in the library.
+//!
+//! ```
+//! use sichuan_mahjong_sim::runner::Runner;
+//!
+//! let mut runner = Runner::random(7);
+//! let report = runner.run_new(42)?;
+//! println!("scores: {:?}", report.scores);
+//! println!("reason: {:?}", report.end_reason);
+//! println!("decisions: {}", report.decisions);
+//! println!("policy time: {:?}", report.policy_time);
+//! println!("rules time: {:?}", report.rules_time);
+//!
+//! let batch = runner.run_batch(100, 1_000)?;
+//! println!("{:.2} games/sec", batch.games_per_sec());
+//! println!("{:.2} decisions/sec", batch.decisions_per_sec());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Checkpoint continuation
+//!
+//! Clone both the Game and the advanced state of each stateful policy.
+//! Stateless policies can be recreated; derived heuristic caches need not
+//! be checkpointed. The following checks identical continuation:
+//!
+//! ```
+//! use sichuan_mahjong_sim::policy::{random_seat_seed, Policy, RandomPolicy};
+//! use sichuan_mahjong_sim::runner::Runner;
+//! use sichuan_mahjong_sim::{Game, Seat};
+//!
+//! let mut game = Game::new(4_242);
+//! let mut policies: [RandomPolicy; 4] = std::array::from_fn(|index| {
+//!     let seat = Seat::new(index).unwrap();
+//!     RandomPolicy::new(random_seat_seed(0x00C0_FFEE, seat))
+//! });
+//!
+//! let mut advanced = 0;
+//! while advanced < 40 {
+//!     let Some(decision) = game.next_decision() else { break };
+//!     let seat = decision.seat;
+//!     let action = policies[seat.index()].choose(&decision);
+//!     game.submit(seat, action)?;
+//!     advanced += 1;
+//! }
+//! assert_eq!(advanced, 40);
+//!
+//! let mut cloned_game = game.clone();
+//! let cloned_policies = policies.clone();
+//! let runner_from = |policies: [RandomPolicy; 4]| {
+//!     Runner::new(policies.map(|p| Box::new(p) as Box<dyn Policy>))
+//! };
+//!
+//! let forward = runner_from(policies).run_game(&mut game)?;
+//! let resumed = runner_from(cloned_policies).run_game(&mut cloned_game)?;
+//! assert_eq!(forward.trace, resumed.trace);
+//! assert_eq!(forward.scores, resumed.scores);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use std::error::Error;
 use std::fmt;

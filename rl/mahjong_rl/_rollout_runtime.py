@@ -1,4 +1,10 @@
-"""Invocation-local staging, inference graphs and historical policy slots."""
+"""Invocation-local staging, inference graphs and historical policy slots.
+
+Graphs bind reusable slots to live parameter storage; sampling stays outside
+capture. CPU, out-of-grid batches and oversized history pools use eager
+inference. Padding can change FP32 scorer logits through shape-dependent
+GEMM even without graph capture, so padded eager is the exact graph oracle.
+"""
 
 from __future__ import annotations
 
