@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+from collections import Counter
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -363,7 +364,13 @@ def test_warmup_ordinals_and_an_exhausted_seed_cursor(
     assert record["phase"] == "warmup" and record["trace"] is None
     opt = record["optimize"]
     assert opt["actor_updates"] == opt["actor_update_seconds"] == 0
+    assert all(
+        seconds == 0
+        for key, seconds in opt.items()
+        if key.startswith("actor_") and key.endswith("_seconds")
+    )
     assert opt["critic_updates"] == opt["minibatches"] > 0
+    assert opt["critic_step_seconds"] > 0
     assert [
         (i["diagnostics"]["phase"], i["diagnostics"]["collection_version"])
         for i in second["iterations"]
@@ -529,6 +536,16 @@ def test_profile_window_and_replay_equivalence(
     assert record["trace"] == trace_name
     with gzip.open(output / trace_name, "rt", encoding="utf-8") as stream:
         events = json.load(stream)["traceEvents"]
+    ranges = Counter(event["name"] for event in events if event.get("ph") == "X")
+    common = ("forward", "check", "backward", "clip", "step", "validate")
+    for model, substages in (
+        ("actor", (*common, "reference", "terms")),
+        ("critic", common),
+    ):
+        for substage in substages:
+            name = f"{model}_{substage}"
+            assert opt[f"{name}_seconds"] > 0
+            assert ranges[f"rl.optimize.{name}"] == minibatches
     assert {
         "rl.rollout.learner_select",
         "rl.rollout.learner_actor",
@@ -541,7 +558,7 @@ def test_profile_window_and_replay_equivalence(
         "rl.optimize.critic_update",
         "rl.optimize.evaluate_rollout",
         "rl.commit",
-    } <= {event.get("name") for event in events}
+    } <= ranges.keys()
     assert {item.name for item in output.iterdir()} == {
         "plan.json",
         "iteration-000003.json",

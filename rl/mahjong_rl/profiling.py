@@ -139,8 +139,8 @@ class IterationProfile:
     def rollout_section(self, name: str):
         return self._timed_section(f"rollout.{name}")
 
-    def optimize_section(self, name: str):
-        return self._timed_section(f"optimize.{name}")
+    def optimize_section(self, name: str, *, prefix: str = ""):
+        return self._timed_section(f"optimize.{prefix}{name}")
 
     @contextmanager
     def _timed_section(self, name: str, *, sync: bool = False):
@@ -252,7 +252,21 @@ class IterationProfile:
                             "stage_rollout",
                             "collate",
                             "actor_update",
+                            "actor_forward",
+                            "actor_reference",
+                            "actor_terms",
+                            "actor_check",
+                            "actor_backward",
+                            "actor_clip",
+                            "actor_step",
+                            "actor_validate",
                             "critic_update",
+                            "critic_forward",
+                            "critic_check",
+                            "critic_backward",
+                            "critic_clip",
+                            "critic_step",
+                            "critic_validate",
                             "evaluate_rollout",
                         )
                     },
