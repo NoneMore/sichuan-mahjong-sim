@@ -2,7 +2,8 @@
 
 Run synchronous plans of Sichuan mahjong games with caller-assigned policies.
 Rust owns game rules, legal candidates, encoding and settlement. Python
-coordinates game execution, policy selection and 2N2T comparison records.
+coordinates game execution, policy selection, general multi-policy Arena
+evaluation, 2N2T comparison records and cross-run paired/panel analysis.
 Frozen inference uses the independent [`mahjong-bc`](../python/README.md) package.
 
 For the upstream data and checkpoint handoff, see the [BC pipeline guide](../docs/bc-pipeline.md).
@@ -39,8 +40,46 @@ frozen final comparison.
 | `--device cpu\|cuda[:index]` | Inference device; default `cpu`. |
 
 `python -m mahjong_eval compare` is the equivalent module entry point. A native-only
-installation can omit the `evaluation` extra; inference and comparison require
-`mahjong-bc`. Importing `mahjong_eval` loads native symbols lazily.
+installation can omit the `evaluation` extra; checkpoint inference and `compare`
+require `mahjong-bc`, while `native_teacher`-only Arena runs do not. Importing
+`mahjong_eval` loads native symbols lazily.
+
+## General Arena and cross-run analysis
+
+`mahjong-eval arena` generalizes evaluation on top of the same
+`execution.execute_games` kernel and crash-safe record lifecycle. It supports
+multiple frozen checkpoints (`ID=checkpoint:PATH`) and the native heuristic
+(`ID=native_teacher`) under balanced seating templates (`1v3`, `2v2`, `3v1`,
+`4way`, `4way_full`, `round_robin`) or `custom` placements/games via `--config`.
+
+```text
+mahjong-eval arena \
+  --policy rl=checkpoint:checkpoints/rl.pt \
+  --policy bc=checkpoint:checkpoints/bc.pt \
+  --matchup 2v2 --split validation --seeds-file seeds.txt \
+  --out runs/rl-vs-bc
+
+mahjong-eval finalize runs/rl-vs-bc
+
+mahjong-eval analyze \
+  --baseline bc=runs/bc-test \
+  --run seed-7=runs/seed-7-test \
+  --run seed-17=runs/seed-17-test \
+  --run seed-29=runs/seed-29-test \
+  --panel rl=seed-7,seed-17,seed-29 \
+  --export-blocks blocks.csv
+```
+
+- `arena` accepts `--policy`, `--matchup`, `--split`, `--seeds` or
+  `--seeds-file`, `--schedule fast_forward|lockstep` (default `fast_forward`),
+  and `--config FILE` for JSON-defined plans (including `custom` `placements`
+  or explicit per-game `games`).
+- `finalize DIR` validates `state.json`, `plan.json` and `games.jsonl` and
+  publishes `summary.json` for either a legacy `compare` run or an Arena run.
+- `analyze` loads completed `compare` runs and Arena runs (`LABEL=DIR` or
+  `LABEL=DIR@POLICY`), enforces seed and runtime comparability, computes
+  deal-paired differences and equal-weight multi-seed Panel estimates with
+  fixed-deal Student's t dispersion, and optionally exports aligned block CSVs.
 
 ## Environment and teacher API
 

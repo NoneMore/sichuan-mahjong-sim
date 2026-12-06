@@ -820,6 +820,34 @@ def _git_source_identity(
     return revision, dirty
 
 
+_SOURCE_HASH_DOMAIN = b"mahjong-bc-python-source-v1\0"
+
+
+def _hash_source_directory(directory: Path) -> str:
+    """Return the stable SHA-256 of one package's sorted Python sources."""
+
+    resolved = directory.resolve()
+    files = sorted(
+        (
+            path
+            for path in resolved.rglob("*.py")
+            if path.is_file() and "__pycache__" not in path.parts
+        ),
+        key=lambda path: path.relative_to(resolved).as_posix(),
+    )
+    digest = hashlib.sha256()
+    digest.update(_SOURCE_HASH_DOMAIN)
+    digest.update(len(files).to_bytes(8, "big"))
+    for path in files:
+        relative = path.relative_to(resolved).as_posix().encode("utf-8")
+        contents = path.read_bytes()
+        digest.update(len(relative).to_bytes(8, "big"))
+        digest.update(relative)
+        digest.update(len(contents).to_bytes(8, "big"))
+        digest.update(contents)
+    return digest.hexdigest()
+
+
 def _package_source_record(
     directory: Path | str,
     *,
@@ -828,13 +856,11 @@ def _package_source_record(
     repository_package: Path,
     git_executable: str,
 ) -> dict[str, Any]:
-    from mahjong_bc._source import hash_source_directory
-
     resolved = Path(directory).resolve()
     if not resolved.is_dir():
         raise RecordError(f"Python package directory does not exist: {resolved}")
     try:
-        digest = hash_source_directory(resolved)
+        digest = _hash_source_directory(resolved)
     except OSError as exc:
         raise RecordError(f"cannot hash Python package {resolved}: {exc}") from exc
     revision, dirty = _git_source_identity(
@@ -869,8 +895,9 @@ def collect_python_source(
     offline_package_version: str | None = None,
     online_package_version: str | None = None,
     git_executable: str = "git",
+    include_offline: bool = True,
 ) -> dict[str, Any]:
-    """Identify the executing online evaluator and offline policy sources.
+    """Identify the executing online evaluator and optional offline policy sources.
 
     Both hashes cover the Python files actually present in the imported package
     directories, not the process working directory. Repository revision/dirty
@@ -881,29 +908,30 @@ def collect_python_source(
     the imported package locations.
     """
 
-    from mahjong_bc._source import collect_source_record
+    offline: dict[str, Any] | None = None
+    if include_offline:
+        if offline_directory is None:
+            import mahjong_bc
+            from mahjong_bc._source import collect_source_record
 
-    if offline_directory is None:
-        import mahjong_bc
-
-        offline_directory = Path(mahjong_bc.__file__).resolve().parent
-        offline = dict(
-            collect_source_record(
-                offline_directory, git_executable=git_executable
+            offline_directory = Path(mahjong_bc.__file__).resolve().parent
+            offline = dict(
+                collect_source_record(
+                    offline_directory, git_executable=git_executable
+                )
             )
-        )
-        if offline_package_version is not None:
-            offline["package_version"] = _require_str(
-                offline_package_version, "offline_package_version"
+            if offline_package_version is not None:
+                offline["package_version"] = _require_str(
+                    offline_package_version, "offline_package_version"
+                )
+        else:
+            offline = _package_source_record(
+                offline_directory,
+                package="mahjong-bc",
+                package_version=offline_package_version,
+                repository_package=Path("python") / "mahjong_bc",
+                git_executable=git_executable,
             )
-    else:
-        offline = _package_source_record(
-            offline_directory,
-            package="mahjong-bc",
-            package_version=offline_package_version,
-            repository_package=Path("python") / "mahjong_bc",
-            git_executable=git_executable,
-        )
 
     explicit_online_directory = online_directory is not None
     if online_directory is None:
@@ -925,9 +953,32 @@ def collect_python_source(
 
 
 def _atomic_write_json(path: Path | str, value: Any) -> None:
-    from mahjong_bc.checkpoint import atomic_write_json
-
-    atomic_write_json(path, value)
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    descriptor, temporary = tempfile.mkstemp(
+        dir=str(destination.parent),
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            descriptor = -1
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+    except Exception:
+        if descriptor != -1:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def run_paths(directory: Path | str) -> "RunPaths":
@@ -1034,10 +1085,12 @@ def read_plan(path: Path | str) -> EvaluationPlan:
     return EvaluationPlan.from_dict(_loads_json(text, f"plan {source}"))
 
 
+def _encode_json_line(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
 def _encode_record(record: TerminalRecord) -> str:
-    return json.dumps(
-        record.to_dict(), sort_keys=True, separators=(",", ":"), allow_nan=False
-    )
+    return _encode_json_line(record.to_dict())
 
 
 def _append_line(handle: Any, line: str) -> None:
@@ -1050,29 +1103,51 @@ def _open_records_file(path: Path) -> Any:
     return path.open("x", encoding="utf-8", newline="\n")
 
 
-class RecordWriter:
-    """Stream completed games to ``games.jsonl``.
+def _prepare_run_directory(
+    directory: Path | str, write_plan_fn: Any
+) -> tuple[RunPaths, Any]:
+    """Create a fresh run directory, publish incomplete state + plan, open JSONL."""
 
-    Use :func:`create_run` rather than constructing this class directly. The run
-    state starts as ``"incomplete"`` and changes to ``"complete"`` only after a
-    clean close with no failed append. Each ``append`` validates the record,
-    writes one line, flushes, and fsyncs before returning. Any append or close
-    failure marks the writer failed; completed lines remain on disk, the
-    persisted state stays incomplete, and :meth:`finalize` and
-    :func:`finalize_run` refuse to publish a summary.
-    """
+    paths = run_paths(directory)
+    try:
+        paths.directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RecordError(
+            f"cannot create run directory {paths.directory}: {exc}"
+        ) from exc
+    existing = [
+        path.name
+        for path in (paths.state, paths.plan, paths.records, paths.summary)
+        if path.exists()
+    ]
+    if existing:
+        raise RecordError(
+            f"run directory {paths.directory} already contains {existing}; "
+            "choose a fresh directory"
+        )
+    _write_run_state(paths.state, STATE_INCOMPLETE)
+    write_plan_fn(paths.plan)
+    try:
+        handle = _open_records_file(paths.records)
+    except OSError as exc:
+        raise RecordError(f"failed to open {paths.records}: {exc}") from exc
+    return paths, handle
 
-    def __init__(self, directory: Path, plan: EvaluationPlan, handle: Any) -> None:
+
+class _BaseRecordWriter:
+    """Shared crash-safe JSONL record stream and run-state lifecycle."""
+
+    def __init__(self, directory: Path, plan: Any, handle: Any) -> None:
         self._paths = run_paths(directory)
         self._plan = plan
         self._handle = handle
-        self._seen: set[tuple[int, tuple[int, int]]] = set()
+        self._seen: set[Any] = set()
         self._failed: str | None = None
         self._closed = False
         self._state_complete = False
 
     @property
-    def plan(self) -> EvaluationPlan:
+    def plan(self) -> Any:
         return self._plan
 
     @property
@@ -1083,7 +1158,7 @@ class RecordWriter:
     def failed(self) -> bool:
         return self._failed is not None
 
-    def __enter__(self) -> "RecordWriter":
+    def __enter__(self) -> Any:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
@@ -1094,7 +1169,7 @@ class RecordWriter:
                 raise
         return False
 
-    def append(self, record: TerminalRecord | Mapping[str, Any]) -> None:
+    def _ensure_open(self) -> None:
         if self._failed is not None:
             raise RecordError(
                 "record writer cannot continue after a failure: "
@@ -1102,17 +1177,19 @@ class RecordWriter:
             )
         if self._closed or self._handle is None:
             raise RecordError("record writer is closed")
+
+    def _append_validated(
+        self,
+        *,
+        key: Any,
+        duplicate_message: str,
+        payload: Mapping[str, Any],
+        write_error_label: str,
+    ) -> None:
         try:
-            if isinstance(record, Mapping):
-                record = TerminalRecord.from_dict(record)
-            validate_record(self._plan, record)
-            key = (record.seed, record.neural_seats)
             if key in self._seen:
-                raise RecordError(
-                    f"duplicate record for seed {record.seed} placement "
-                    f"{_placement_text(record.neural_seats)}"
-                )
-            line = _encode_record(record) + "\n"
+                raise RecordError(duplicate_message)
+            line = _encode_json_line(payload) + "\n"
             _append_line(self._handle, line)
         except RecordError as exc:
             self._failed = f"{type(exc).__name__}: {exc}"
@@ -1120,8 +1197,7 @@ class RecordWriter:
         except Exception as exc:
             self._failed = f"{type(exc).__name__}: {exc}"
             raise RecordError(
-                f"failed to write record for seed {record.seed} placement "
-                f"{_placement_text(record.neural_seats)}: {exc}"
+                f"failed to write record for {write_error_label}: {exc}"
             ) from exc
         self._seen.add(key)
 
@@ -1174,6 +1250,45 @@ class RecordWriter:
         return finalize_run(self._paths.directory)
 
 
+class RecordWriter(_BaseRecordWriter):
+    """Stream completed 2N2T games to ``games.jsonl``.
+
+    Use :func:`create_run` rather than constructing this class directly. The run
+    state starts as ``"incomplete"`` and changes to ``"complete"`` only after a
+    clean close with no failed append. Each ``append`` validates the record,
+    writes one line, flushes, and fsyncs before returning. Any append or close
+    failure marks the writer failed; completed lines remain on disk, the
+    persisted state stays incomplete, and :meth:`finalize` and
+    :func:`finalize_run` refuse to publish a summary.
+    """
+
+    def __init__(self, directory: Path, plan: EvaluationPlan, handle: Any) -> None:
+        super().__init__(directory, plan, handle)
+
+    @property
+    def plan(self) -> EvaluationPlan:
+        return self._plan
+
+    def append(self, record: TerminalRecord | Mapping[str, Any]) -> None:
+        self._ensure_open()
+        try:
+            if isinstance(record, Mapping):
+                record = TerminalRecord.from_dict(record)
+            validate_record(self._plan, record)
+        except RecordError as exc:
+            self._failed = f"{type(exc).__name__}: {exc}"
+            raise
+        label = (
+            f"seed {record.seed} placement {_placement_text(record.neural_seats)}"
+        )
+        self._append_validated(
+            key=(record.seed, record.neural_seats),
+            duplicate_message=f"duplicate record for {label}",
+            payload=record.to_dict(),
+            write_error_label=label,
+        )
+
+
 def create_run(directory: Path | str, plan: EvaluationPlan) -> RecordWriter:
     """Create a fresh run directory, write the plan, and open the record file.
 
@@ -1185,42 +1300,17 @@ def create_run(directory: Path | str, plan: EvaluationPlan) -> RecordWriter:
     """
 
     _revalidate_plan(plan)
-    paths = run_paths(directory)
-    try:
-        paths.directory.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise RecordError(
-            f"cannot create run directory {paths.directory}: {exc}"
-        ) from exc
-    existing = [
-        path.name
-        for path in (paths.state, paths.plan, paths.records, paths.summary)
-        if path.exists()
-    ]
-    if existing:
-        raise RecordError(
-            f"run directory {paths.directory} already contains {existing}; "
-            "choose a fresh directory"
-        )
-    _write_run_state(paths.state, STATE_INCOMPLETE)
-    write_plan(plan, paths.plan)
-    try:
-        handle = _open_records_file(paths.records)
-    except OSError as exc:
-        raise RecordError(f"failed to open {paths.records}: {exc}") from exc
+    paths, handle = _prepare_run_directory(
+        directory, lambda plan_path: write_plan(plan, plan_path)
+    )
     return RecordWriter(paths.directory, plan, handle)
 
 
-def read_records(
-    path: Path | str,
-    plan: EvaluationPlan,
-    *,
-    require_complete: bool = False,
-) -> list[TerminalRecord]:
-    """Read, shape-check, and plan-check every persisted terminal record."""
+def _read_jsonl_records(path: Path | str, parse_record: Any) -> list[Any]:
+    """Read and parse non-blank JSON lines with line-numbered RecordError."""
 
     source = Path(path)
-    records: list[TerminalRecord] = []
+    parsed: list[Any] = []
     try:
         handle = source.open("r", encoding="utf-8")
     except OSError as exc:
@@ -1231,14 +1321,26 @@ def read_records(
             if not text:
                 continue
             try:
-                record = TerminalRecord.from_dict(
+                record = parse_record(
                     _loads_json(text, f"records line {line_number}")
                 )
             except RecordError as exc:
                 raise RecordError(
                     f"{source}: line {line_number}: {exc}"
                 ) from exc
-            records.append(record)
+            parsed.append(record)
+    return parsed
+
+
+def read_records(
+    path: Path | str,
+    plan: EvaluationPlan,
+    *,
+    require_complete: bool = False,
+) -> list[TerminalRecord]:
+    """Read, shape-check, and plan-check every persisted terminal record."""
+
+    records = _read_jsonl_records(path, TerminalRecord.from_dict)
     _index_records(plan, records, require_complete=require_complete)
     return records
 
@@ -1441,17 +1543,30 @@ def compute_summary(
     }
 
 
+def _read_plan_json(path: Path | str) -> Any:
+    source = Path(path)
+    try:
+        text = source.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RecordError(f"cannot read plan {source}: {exc}") from exc
+    return _loads_json(text, f"plan {source}")
+
+
 def summarize_run(directory: Path | str) -> dict[str, Any]:
     """Read the persisted plan and records and recompute the summary.
 
-    This is an independent, read-only recomputation. It does not publish
-    ``summary.json`` and does not consult the run's completion state;
-    :func:`finalize_run` is the publishing gate that also requires a cleanly
-    closed record stream.
+    Supports both v1 2N2T ``compare`` plans and general Arena plans. This is an
+    independent, read-only recomputation; :func:`finalize_run` is the publishing
+    gate that also requires a cleanly closed record stream.
     """
 
     paths = run_paths(directory)
-    plan = read_plan(paths.plan)
+    raw = _read_plan_json(paths.plan)
+    if isinstance(raw, Mapping) and raw.get("format") == "mahjong-arena-plan":
+        from . import arena
+
+        return arena.summarize_arena_run(directory)
+    plan = EvaluationPlan.from_dict(raw)
     records = read_records(paths.records, plan, require_complete=True)
     return compute_summary(plan, records)
 
