@@ -139,8 +139,8 @@ class IterationProfile:
     def rollout_section(self, name: str):
         return self._timed_section(f"rollout.{name}")
 
-    def optimize_section(self, name: str):
-        return self._timed_section(f"optimize.{name}")
+    def optimize_section(self, name: str, *, prefix: str = ""):
+        return self._timed_section(f"optimize.{prefix}{name}")
 
     @contextmanager
     def _timed_section(self, name: str, *, sync: bool = False):

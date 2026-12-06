@@ -285,14 +285,14 @@ class Logits(nn.Module):
 
 def test_policy_objective_uses_every_legal_action_and_masks_padding():
     actor = Logits([[math.log(3), 0, float("nan")], [0, 0, math.log(2)]])
-    reference = Logits([[0, 0, float("inf")], [0, 0, 0]])
+    reference = Logits([[0, 0, float("inf")], [0, 0, 0]]).requires_grad_(False)
     mask = torch.tensor([[True, True, False], [True, True, True]])
     inputs = DecisionInputs(torch.zeros((2, 1013)), torch.zeros((2, 3, 39)), mask)
     checks = FiniteChecks()
     ratio, _, kl, entropy = training.policy_terms(
-        actor,
-        reference,
-        inputs,
+        legal_log_probs(actor, inputs, checks=checks),
+        legal_log_probs(reference, inputs, checks=checks),
+        mask,
         torch.tensor([0, 1]),
         torch.tensor([math.log(0.5), math.log(0.5)]),
         checks=checks,
@@ -317,12 +317,12 @@ def test_policy_objective_uses_every_legal_action_and_masks_padding():
     assert loss.item() == pytest.approx(expected_loss)
     loss.backward()
     assert torch.isfinite(actor.values.grad).all() and actor.values.grad[0, 2] == 0
-    assert reference.values.grad is None
 
 
 @pytest.mark.parametrize("failure", ["reference", "ratio"])
 def test_invalid_policy_terms_abort_before_backward(failure):
-    actor, reference = Logits([[0, 0]]), Logits([[0, 0]])
+    actor = Logits([[0, 0]])
+    reference = Logits([[0, 0]]).requires_grad_(False)
     inputs = DecisionInputs(
         torch.zeros((1, 1013)),
         torch.zeros((1, 2, 39)),
@@ -338,7 +338,12 @@ def test_invalid_policy_terms_abort_before_backward(failure):
         match = "PPO ratios"
     checks = FiniteChecks()
     ratio, _, kl, entropy = training.policy_terms(
-        actor, reference, inputs, torch.tensor([0]), old, checks=checks
+        legal_log_probs(actor, inputs, checks=checks),
+        legal_log_probs(reference, inputs, checks=checks),
+        inputs.mask,
+        torch.tensor([0]),
+        old,
+        checks=checks,
     )
     loss = training.actor_loss(ratio, torch.ones(1), kl, entropy, TrainConfig())
     if failure == "ratio":

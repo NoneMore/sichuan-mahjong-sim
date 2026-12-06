@@ -184,12 +184,13 @@ The output directory contains:
   action; the padded count includes graph bucket padding. Graph replay runs
   both models and is attributed to `learner_actor_seconds`.
   The `optimize` section reports target preparation, rollout staging,
-  collation, Actor/Critic updates (and their forward, reference, terms,
-  pre-backward check, backward, gradient clip, optimizer step and post-step
-  state-validation sub-stages), and evaluation (including diagnostic reads).
+  collation, Actor/Critic updates and evaluation (including diagnostic reads).
+  Update sub-stage times are summed across minibatches: `actor_reference` and
+  `actor_terms` cover the frozen BC reference and PPO objective separately from
+  the Actor forward pass; `critic_forward` includes the Critic loss. Optimize
+  candidate counts span all epochs and are zero in warmup, as are Actor update
+  times. In both sections, padded counts include valid candidates.
   `staged_rollout_bytes` counts the resident payload, or zero without staging.
-  Optimize candidate counts cover Actor minibatches across all epochs and are
-  zero in warmup. In both sections, padded counts include valid candidates.
 - `iteration-NNNNNN.trace.json.gz`: optional gzip-compressed PyTorch timeline,
   enabled with `--profile-trace`. Open it in Perfetto and look for `rl.*`
   ranges. CUDA kernel events depend on the PyTorch/CUPTI build. On Windows,
