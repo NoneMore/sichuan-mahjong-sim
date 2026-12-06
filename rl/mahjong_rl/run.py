@@ -13,6 +13,7 @@ from mahjong_bc.checkpoint import save_checkpoint
 from mahjong_bc.constants import ROLE_POLICY, SPLIT_ALGORITHM
 from mahjong_bc.policy import CandidatePolicy
 
+from ._optimize_runtime import OptimizeRuntime
 from ._rollout_runtime import RolloutRuntime
 from .config import TrainConfig, integer
 from .planning import MIXED_MODES, Snapshot, build_plan
@@ -79,6 +80,7 @@ def _run_iterations(
     with (
         torch.enable_grad(),
         torch.device("cpu"),
+        torch.cuda.device(device) if device.type == "cuda" else nullcontext(),
         torch.autocast(device.type, enabled=False),
     ):
         runtime = RolloutRuntime(
@@ -88,6 +90,9 @@ def _run_iterations(
             streams.sample,
             config.history_capacity,
             cuda_graphs=config.rollout_cuda_graphs,
+        )
+        optimize_runtime = (
+            OptimizeRuntime(models, config) if device.type == "cuda" else None
         )
         for snapshot in tuple(initial_history):
             runtime.adopt(snapshot, initial_history.pop(snapshot))
@@ -99,6 +104,8 @@ def _run_iterations(
             stage = measured.stage if measured is not None else nullcontext
             if measured is not None and measured.trace is not None:
                 runtime.ensure_captured()
+                if optimize_runtime is not None:
+                    optimize_runtime.ensure_captured(phase)
             with measured.measure() if measured is not None else nullcontext():
                 with stage("plan"):
                     plan, seed_cursor, placements = build_plan(
@@ -144,6 +151,7 @@ def _run_iterations(
                         config,
                         streams.shuffle,
                         profiler=measured,
+                        runtime=optimize_runtime,
                     )
 
                 progress = {

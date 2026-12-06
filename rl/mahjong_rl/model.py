@@ -34,8 +34,11 @@ class FiniteChecks:
             finite = finite | ~mask
         self._checks.append((finite.all(), message))
 
+    def flags(self) -> Tensor:
+        return torch.stack([flag for flag, _ in self._checks])
+
     def validate(self) -> None:
-        flags = torch.stack([flag for flag, _ in self._checks])
+        flags = self.flags()
         if not bool(flags.all()):
             for (_, message), ok in zip(self._checks, flags.tolist(), strict=True):
                 if not ok:

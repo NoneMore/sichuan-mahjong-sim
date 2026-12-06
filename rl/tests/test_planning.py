@@ -30,6 +30,7 @@ from mahjong_rl.planning import (
         ("publication_interval", 0),
         ("device", "mps"),
         ("rollout_cuda_graphs", "false"),
+        ("optimize_cuda", "auto"),
         ("gae_lambda", 1.1),
         ("clip_epsilon", 1),
         ("kl_coef", -0.01),
@@ -65,7 +66,7 @@ def test_resolved_config_round_trips():
     assert config.concurrent_games == 64
     assert config.rollout_schedule == "fast_forward"
     assert config.rollout_cuda_graphs is False
-    assert TrainConfig.from_dict(config.to_dict()) == config
+    assert TrainConfig.from_dict(config.to_dict()).to_dict() == config.to_dict()
 
 
 @pytest.mark.parametrize("schedule", ["async", None, False, ["lockstep"]])

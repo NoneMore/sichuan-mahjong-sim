@@ -391,6 +391,9 @@ class RolloutRuntime:
                 if source is self.learner.actor
                 else source.to(self._device).eval().requires_grad_(False)
             )
+            # A fresh load and a copy of the live learner must capture the same
+            # layout even when Optimize uses contiguous convolution weights.
+            actor.state_encoder.ranks.to(memory_format=torch.channels_last)
             selector = _HistorySelector(
                 _Network(actor, None, self._history_graphs), self.padder, self.generator
             )

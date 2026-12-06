@@ -44,8 +44,8 @@ class AdamWConfig:
     weight_decay: float = 0.01
     amsgrad: bool = False
     foreach: bool = False
-    fused: bool = False
-    capturable: bool = False
+    fused: bool | None = None
+    capturable: bool | None = None
     differentiable: bool = False
     maximize: bool = False
 
@@ -64,7 +64,13 @@ class AdamWConfig:
         object.__setattr__(self, "betas", betas)
         if type(self.amsgrad) is not bool:
             raise ValueError("AdamW amsgrad must be a boolean")
-        for name in ("foreach", "fused", "capturable", "differentiable", "maximize"):
+        if type(self.foreach) is not bool:
+            raise ValueError("AdamW foreach must be a boolean")
+        for name in ("fused", "capturable"):
+            value = getattr(self, name)
+            if value is not None and type(value) is not bool:
+                raise ValueError(f"AdamW {name} must be a boolean")
+        for name in ("differentiable", "maximize"):
             if getattr(self, name) is not False:
                 raise ValueError(f"AdamW {name} must be false")
 
@@ -99,8 +105,11 @@ class TrainConfig:
     publication_interval: int = 1
     rollout_schedule: Literal["lockstep", "fast_forward"] = "fast_forward"
     rollout_cuda_graphs: bool = True
+    optimize_cuda: Literal["exact", "eager", "graphs"] = "graphs"
 
     def __post_init__(self) -> None:
+        if self.optimize_cuda not in ("exact", "eager", "graphs"):
+            raise ValueError("optimize_cuda must be exact, eager or graphs")
         if type(self.rollout_cuda_graphs) is not bool:
             raise ValueError("rollout_cuda_graphs must be a boolean")
         if not isinstance(self.rollout_schedule, str) or self.rollout_schedule not in (
@@ -170,6 +179,30 @@ class TrainConfig:
         elif device.index is None:
             device = torch.device("cuda", torch.cuda.current_device())
         object.__setattr__(self, "device", str(device))
+        for name in ("actor_optimizer", "critic_optimizer"):
+            self.resolved_optimizer(name)
+
+    @property
+    def fast_optimize(self) -> bool:
+        return self.device.startswith("cuda:") and self.optimize_cuda != "exact"
+
+    def resolved_optimizer(self, name: str) -> AdamWConfig:
+        options = getattr(self, name)
+        graphs = self.fast_optimize and self.optimize_cuda == "graphs"
+        fused = options.fused
+        if fused is None:
+            fused = self.fast_optimize and not options.foreach
+        if (fused or options.foreach) and not self.fast_optimize:
+            raise ValueError("AdamW fused and foreach require fast CUDA Optimize")
+        if fused and options.foreach:
+            raise ValueError("AdamW fused and foreach are mutually exclusive")
+        if graphs and not fused:
+            raise ValueError(
+                "CUDA Optimize graphs require fused AdamW; select eager instead"
+            )
+        if options.capturable is not None and options.capturable != graphs:
+            raise ValueError("AdamW capturable must match CUDA Optimize graph use")
+        return replace(options, fused=fused, capturable=graphs)
 
     @classmethod
     def from_dict(cls, values: dict) -> TrainConfig:
@@ -186,7 +219,10 @@ class TrainConfig:
         return cls(**values)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        result = asdict(self)
+        for name in ("actor_optimizer", "critic_optimizer"):
+            result[name] = asdict(self.resolved_optimizer(name))
+        return result
 
     def extend(self, total: int) -> TrainConfig:
         integer(total, "ppo_iterations")

@@ -92,11 +92,12 @@ one game of each mode per iteration.
 | `concurrent_games`, `batch_size` | 64, 64 | Active native handles and maximum inference batch size |
 | `rollout_schedule` | `fast_forward` | Advance forced and native Teacher turns between inference rounds, or use `lockstep` to advance every active game once per round. |
 | `rollout_cuda_graphs` | `true` | Set to `false` for eager rollout inference on CUDA for both the learner and historical opponents. Does not affect CPU or Optimize. |
+| `optimize_cuda` | `graphs` | On CUDA: `graphs` enables bucketed Optimize graphs and fast eager fallback; `eager` runs the same fast math without graphs; `exact` retains NHWC, baseline batch shapes and single-tensor AdamW. Does not affect CPU. |
 | `decision_limit`, `teacher_cache_bytes` | 10,000, 0 | Accepted decisions per game and native shared cache budget in bytes. Zero disables the cache. Positive budgets must fit the native cache. |
 | `device` | `cpu` | `cpu` or `cuda[:index]`. A CUDA alias resolves to an explicit device at initialization. |
 | `warmup_iterations`, `ppo_iterations` | 1, 2 | Committed iterations in each phase |
 | `epochs`, `minibatch_size` | 2, 128 | Shared passes and eligible rows per minibatch. Every row is visited, including the last short minibatch. |
-| `actor_optimizer`, `critic_optimizer` | AdamW, `lr` of 0.0001 and 0.0003 | Each accepts `lr`, `betas` (0.9, 0.999), `eps` (1e-8), `weight_decay` (0.01), and `amsgrad` (false). The resolved settings also record disabled `foreach`, `fused`, `capturable`, `differentiable`, and `maximize`. |
+| `actor_optimizer`, `critic_optimizer` | AdamW, `lr` of 0.0001 and 0.0003 | Each accepts `lr`, `betas` (0.9, 0.999), `eps` (1e-8), `weight_decay` (0.01), and `amsgrad` (false). CUDA `graphs` uses fused, capturable AdamW. CUDA `eager` defaults to fused and also permits `foreach: true` or single-tensor `fused: false`. CPU and CUDA `exact` use single-tensor AdamW. |
 | `actor_max_grad_norm`, `critic_max_grad_norm` | 0.5, 0.5 | Independent gradient clipping limits |
 | `gae_lambda`, `clip_epsilon` | 0.95, 0.2 | GAE parameter in [0, 1] and PPO clipping parameter in (0, 1) |
 | `kl_coef`, `entropy_coef` | 0.02, 0.01 | Nonnegative coefficients for Actor KL to the BC reference and entropy |
@@ -107,8 +108,12 @@ Count settings are positive integers except as specified for the seeds and
 cache. Weights are finite and nonnegative with a positive total. Games are
 allocated by largest remainder in mode order. The learner plays four seats in
 4N. In 2N2P and 2N2T it plays a cyclic seat pair against one sampled historical
-policy or the native teacher, respectively. To stay on CUDA but disable graphs,
-use a config such as `{"device": "cuda:0", "rollout_cuda_graphs": false}`.
+policy or the native teacher, respectively.
+
+CUDA Optimize uses graphs by default. To disable only Optimize graphs for a
+new run, set `{"device": "cuda:0", "optimize_cuda": "eager"}`. This keeps the
+fast eager optimizations and leaves Rollout unchanged. To also disable Rollout
+graphs, set `"rollout_cuda_graphs": false`.
 
 ## Recovery and diagnostics
 
@@ -123,19 +128,23 @@ Use one writer per run directory on a local filesystem. A failure before
 the next commit leaves the previous commit authoritative. Resume repeats
 the uncommitted iteration and verifies current source content, dependency
 versions, runtime settings, active snapshot byte hashes and collection cursors
-before starting collection. Rollout settings stay fixed on resume: schedule
-and concurrency affect batching, and CUDA Graph bucket padding can change
-numerical results. The original BC file is unnecessary after initialization.
+before starting collection. Rollout scheduling, Optimize mode and optimizer
+settings stay fixed on resume: changing batch shapes or FP32 math can change
+results. The original BC file is unnecessary after initialization.
 Keep CPU thread settings stable across invocations, for example
 `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` in the environment.
 
 See the [rollout architecture](../docs/architecture/neural.md#rl-self-play-and-ppo)
 for CUDA Graph and history-cache behavior.
 
-On CUDA, Optimize reuses staged rollout inputs and targets across epochs
-and final evaluation. Above a 128 MiB input and target payload it transfers
-minibatches individually. This cap is not a total VRAM budget. Warmup stages
-only states and Monte Carlo returns; no staging data is saved in recovery.
+On CUDA, Optimize reuses pinned staging storage and caches the suit/rank
+features for the iteration. Fast modes also cache the frozen BC reference
+distribution in PPO. Above a 128 MiB resident-payload limit, Optimize
+transfers minibatches individually. Graphs apply only to full staged
+minibatches up to 256 rows, with PPO candidate buckets of 32, 64 and 128;
+larger widths and the short last minibatch use eager. The residency cap
+excludes graph intermediates and is not a total VRAM budget. No staging or
+graph state is saved in recovery.
 
 `train` and `resume` print progress and the latest committed diagnostics.
 `status` includes the resolved configuration and all committed iteration and
@@ -183,14 +192,12 @@ The output directory contains:
   opponents. Learner candidate counts cover decisions with more than one legal
   action; the padded count includes graph bucket padding. Graph replay runs
   both models and is attributed to `learner_actor_seconds`.
-  The `optimize` section reports target preparation, rollout staging,
-  collation, Actor/Critic updates and evaluation (including diagnostic reads).
-  Update sub-stage times are summed across minibatches: `actor_reference` and
-  `actor_terms` cover the frozen BC reference and PPO objective separately from
-  the Actor forward pass; `critic_forward` includes the Critic loss. Optimize
-  candidate counts span all epochs and are zero in warmup, as are Actor update
-  times. In both sections, padded counts include valid candidates.
-  `staged_rollout_bytes` counts the resident payload, or zero without staging.
+  The `optimize` section reports staging, reference caching, collation,
+  evaluation and update times. `graph_minibatches` and `eager_minibatches` split
+  the update count; captured work is attributed to `graph_replay` rather than
+  the eager sub-stages. `staged_rollout_bytes` counts the resident rollout
+  payload, or zero without staging. Optimize candidate counts span all epochs
+  and are zero in warmup. Padded counts include valid candidates.
 - `iteration-NNNNNN.trace.json.gz`: optional gzip-compressed PyTorch timeline,
   enabled with `--profile-trace`. Open it in Perfetto and look for `rl.*`
   ranges. CUDA kernel events depend on the PyTorch/CUPTI build. On Windows,

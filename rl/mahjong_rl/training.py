@@ -21,6 +21,7 @@ from .model import Critic, FiniteChecks, legal_log_probs, require_finite
 from .rollout import Rollout, Step
 
 if TYPE_CHECKING:
+    from ._optimize_runtime import OptimizeRuntime
     from .profiling import IterationProfile
 
 
@@ -173,8 +174,12 @@ def _validate_states(*states: tuple[object, str]) -> None:
                 checks[tensor.device].add(tensor, message)
     for (device, _, message), group in groups.items():
         device_checks = checks[device]
-        for chunk in _state_chunks(group):
-            device_checks.add(chunk, message)
+        if all(tensor.numel() and not tensor.is_complex() for tensor in group):
+            norms = torch._foreach_norm(group, ord=float("inf"))
+            device_checks.add(torch.stack(norms), message)
+        else:
+            for chunk in _state_chunks(group):
+                device_checks.add(chunk, message)
     for device_checks in checks.values():
         device_checks.validate()
 
@@ -191,26 +196,32 @@ def update(
     *,
     checks: FiniteChecks,
     section: _Section = nullcontext,
+    clean_grad: bool = False,
+    validate_state: bool = True,
 ) -> Tensor:
     with section("check"):
         checks.add(loss, "training loss must be finite")
         checks.validate()
-    optimizer.zero_grad(set_to_none=True)
-    with section("backward"):
-        loss.backward()
-    with section("clip"):
-        norm = torch.nn.utils.clip_grad_norm_(
-            model.parameters(), maximum, error_if_nonfinite=True
-        )
-    with section("step"):
-        optimizer.step()
-    with section("validate"):
-        # AdamW updates the slot tensors, not the validated options.
-        _validate_states(
-            (model.state_dict(), "updated model"),
-            (optimizer.state, "updated optimizer"),
-        )
-    optimizer.zero_grad(set_to_none=True)
+    if not clean_grad:
+        optimizer.zero_grad(set_to_none=True)
+    try:
+        with section("backward"):
+            loss.backward()
+        with section("clip"):
+            norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), maximum, error_if_nonfinite=True
+            )
+        with section("step"):
+            optimizer.step()
+        if validate_state:
+            with section("validate"):
+                # AdamW updates the slot tensors, not the validated options.
+                _validate_states(
+                    (model.state_dict(), "updated model"),
+                    (optimizer.state, "updated optimizer"),
+                )
+    finally:
+        optimizer.zero_grad(set_to_none=True)
     return norm.detach()
 
 
@@ -265,31 +276,45 @@ def evaluate_rollout(
         values = critic(batch.states, checks=checks).double()
         if batch.policy is not None:
             policy = batch.policy
-            ratio, delta, kl, entropy = policy_terms(
+            values = evaluation_rows(
+                values,
+                policy,
                 legal_log_probs(actor, policy.inputs, checks=checks),
                 legal_log_probs(reference, policy.inputs, checks=checks),
-                policy.inputs.mask,
-                policy.selected,
-                policy.old_logs,
-                checks=checks,
-            )
-            delta = delta.double()
-            values = torch.stack(
-                (
-                    values,
-                    kl.double(),
-                    entropy.double(),
-                    (ratio.sub(1).abs() > config.clip_epsilon).double(),
-                    delta.expm1() - delta,
-                )
+                config,
+                checks,
             )
         checks.validate()
         # Keep only one minibatch of evaluation diagnostics on the device.
         metrics.append(values.cpu())
-    metrics = torch.cat(metrics, dim=-1)
+    return evaluation_summary(torch.cat(metrics, dim=-1), targets.mc)
+
+
+def evaluation_rows(values, policy, logs, reference_logs, config, checks):
+    ratio, delta, kl, entropy = policy_terms(
+        logs,
+        reference_logs,
+        policy.inputs.mask,
+        policy.selected,
+        policy.old_logs,
+        checks=checks,
+    )
+    delta = delta.double()
+    return torch.stack(
+        (
+            values.double(),
+            kl.double(),
+            entropy.double(),
+            (ratio.sub(1).abs() > config.clip_epsilon).double(),
+            delta.expm1() - delta,
+        )
+    )
+
+
+def evaluation_summary(metrics: Tensor, mc: Tensor) -> dict:
     ppo = metrics.ndim == 2
     values = metrics[0] if ppo else metrics
-    mc = targets.mc.double()
+    mc = mc.double()
     variance = mc.var(correction=0).item()
     ev = 1 - (mc - values).var(correction=0).item() / variance if variance else None
     policy_metrics = metrics[1:].mean(dim=1).tolist() if ppo else [None] * 4
@@ -332,7 +357,10 @@ def optimize(
     shuffle: torch.Generator,
     *,
     profiler: IterationProfile | None = None,
+    runtime: OptimizeRuntime | None = None,
 ) -> dict:
+    if runtime is not None:
+        return runtime.optimize(rollout, version, phase, shuffle, profiler)
     if profiler is None:
         section = actor_section = critic_section = nullcontext
     else:
@@ -396,8 +424,16 @@ def optimize(
         )
         actor_norms, actor_total = _update_metrics(actor_updates)
         critic_norms, critic_total = _update_metrics(critic_updates)
+    return update_summary(
+        diagnostics, actor_norms, critic_norms, actor_total, critic_total, occurrences
+    )
+
+
+def update_summary(
+    diagnostics, actor_norms, critic_norms, actor_total, critic_total, occurrences
+):
     diagnostics.update(
-        actor_loss=actor_total / occurrences if ppo else None,
+        actor_loss=actor_total / occurrences if actor_norms else None,
         critic_loss=critic_total / occurrences,
         actor_grad_norms=actor_norms,
         critic_grad_norms=critic_norms,

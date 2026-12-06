@@ -2,12 +2,16 @@
 
 This roadmap captures the post-[#52](https://github.com/NoneMore/sichuan-mahjong-sim/pull/52)
 measurement baseline, prototype findings, rejected alternatives, and phased
-implementation plan for accelerating the RL Optimize stage on CUDA.
+implementation plan for accelerating the RL Optimize stage on CUDA. The
+[recheck on `main` after #53](verification.md) reproduces the bottleneck.
+See [implementation verification](implementation.md) for the implementation
+on this research branch and its acceptance results. The tiers below are
+historical prototype measurements.
 
-## Measurement baseline
+## Historical measurement baseline
 
-Measurements use `main` commit `93371c9` plus Optimize sub-stage profiling
-(`b57c9dc`, PR #53) on Windows 11 with an RTX 2070 (driver 591.74), PyTorch
+The original measurements use `main` commit `93371c9` plus Optimize sub-stage
+profiling (`b57c9dc`, PR #53) on Windows 11 with an RTX 2070 (driver 591.74), PyTorch
 `2.14.1+cu126`, `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, and
 `CUBLAS_WORKSPACE_CONFIG=:4096:8`. The workload matches RL Baseline v1 with
 fast-forward Rollout (`games_per_iteration=64`, `mode_weights=[50, 25, 25]`,
@@ -44,10 +48,11 @@ After Rollout optimization (#52), steady-state PPO iterations take
    `Conv2d` layers. Under `torch.use_deterministic_algorithms(True)`, cuDNN
    dispatches `wgrad2d_grouped_direct_kernel` at **615 µs/call** (179.7 ms
    across 292 calls, plus 15.3 ms in `wgrad_alg1_engine_NHWC` — 69.6% of all
-   GPU time inside a captured FP32 graph). Contiguous NCHW avoids this kernel
-   completely (`303.2 ms -> 103.8 ms` on 68 encoder fwd+bwd passes) with zero
+   GPU time inside a captured FP32 graph). Contiguous NCHW cut encoder fwd+bwd
+   from `303.2 ms` to `103.8 ms` in the original 68-pass probe, with zero
    forward discrepancy (`0.0`) and parity-level rollout inference speed
-   (0.91x–1.12x across `bs=1,16,32,64`).
+   (0.91x–1.12x across `bs=1,16,32,64`). On `main`, NCHW still used
+   `wgrad2d_grouped_direct_kernel`, but greatly reduced its cost.
 3. **Redundant work:** frozen `reference` runs `epochs + 1` times per rollout;
    `_suit_rank_features` runs `3 * (epochs + 1)` times per row; candidate
    padding wastes **78%–79%** of `candidate_scorer` rows and `CatArrayBatched`
@@ -95,9 +100,9 @@ iteration time drops from **~1.35–1.65 s** to an estimated **~0.48–0.52 s**
 
 ## Phased implementation plan
 
-### Prerequisite — Optimize sub-stage profiling (PR #53, `feat/rl-optimize-profiling`)
+### Prerequisite — Optimize sub-stage profiling (PR #53)
 
-- **Status:** PR #53 opened against `main`.
+- **Status:** merged into `main` as `251b8e6`.
 - **Purpose:** expose `actor_*_seconds` and `critic_*_seconds` sub-stages in
   profile JSONs and Chrome traces for attribution without touching recovery.
 
@@ -107,7 +112,7 @@ iteration time drops from **~1.35–1.65 s** to an estimated **~0.48–0.52 s**
 - [rl/mahjong_rl/_optimize_batches.py](../../../rl/mahjong_rl/_optimize_batches.py):
   - Reuse a persistent pinned host staging buffer across iterations (growing
     lazily up to `MAX_STAGED_BYTES`, retaining over-budget per-minibatch
-    fallback).
+    fallback). Do not overwrite a host slice until its async copy completes.
   - Precompute `_suit_rank_features(states)` once during `stage_rollout`.
     While NHWC is retained in Phase 1, store planes as contiguous
     `[N, 3, 9, 54]` and view via `.permute(0, 3, 1, 2)` after `index_select`
@@ -121,16 +126,19 @@ iteration time drops from **~1.35–1.65 s** to an estimated **~0.48–0.52 s**
     `bool(mask.any(dim=1).all())` GPU sync and redundant
     `masked_candidate_inputs` zeroing (public `CandidatePolicy.score` keeps
     strict validation).
-  - Coalesce forward `FiniteChecks` and gradient-norm finiteness into a single
-    pre-step sync: run `backward()`, compute `total_norm` via
-    `torch._foreach_norm`, check all flags together, and clear `.grad` before
-    raising on error so weights and optimizer state remain untouched. Remove
-    the duplicate pre-backward `zero_grad`.
-  - Replace `_validate_states`'s `torch.cat` copies with zero-copy
-    `torch._foreach_norm(cuda_tensors, ord=float("inf"))`, falling back to the
-    detailed validator only on failure to preserve exact error messages.
-  - Speed up `evaluate_rollout` using staged features, larger chunks (e.g.
-    512), a single `FiniteChecks.validate()`, and one `.cpu()` transfer.
+  - Keep the pre-backward `FiniteChecks` gate: a non-finite policy term can
+    be hidden by clipping even when the loss is finite. Validate the gradient
+    norm before stepping AdamW. Remove the duplicate pre-backward `zero_grad`
+    only once the update owns the clean-gradient invariant on entry and on
+    failure.
+  - Use `torch._foreach_norm(cuda_tensors, ord=float("inf"))` to validate
+    parameter and AdamW state at the iteration boundary without copying
+    tensors into a concatenated buffer. Recheck state on update errors before
+    propagating them.
+  - Speed up `evaluate_rollout` using staged features, a single
+    `FiniteChecks.validate()`, and one `.cpu()` transfer. Keep existing
+    evaluation batch and candidate shapes for bit-exact diagnostics; a
+    512-row chunk already fails that gate on both seeds.
 
 **Acceptance:**
 - Bit-exact (`0.0`) parity against `main` on games, diagnostics, models,
@@ -143,14 +151,15 @@ iteration time drops from **~1.35–1.65 s** to an estimated **~0.48–0.52 s**
 ### Phase 2 — FP32-equivalent Eager + NCHW + Vectorized AdamW (~2.5–2.6x Optimize)
 
 **Scope and code seams:**
-- **NCHW layout for `_SuitRankEncoder`:** eliminate the 195 ms `Det=True`
-  NHWC `wgrad` penalty. Decide whether to switch `_SuitRankEncoder` to NCHW
-  in [python/mahjong_bc/policy.py](../../../python/mahjong_bc/policy.py)
-  (after confirming BC offline training throughput) or keep it scoped to RL.
+- **NCHW layout for `_SuitRankEncoder`:** reduce the deterministic NHWC
+  `wgrad` penalty in RL Optimize. Keep BC training and historical inference
+  in NHWC.
 - **Cached frozen `reference_logs`** in `_optimize_batches.py` / `training.py`:
   compute `legal_log_probs(reference, ...)` once per staged PPO rollout (in
   chunked `no_grad` passes), validate finiteness, zero masked entries, and
   index-select per minibatch and during `evaluate_rollout`.
+- **Larger evaluation chunks:** assess separately with numerical tolerances;
+  bit-exact diagnostics across batch shapes are not expected.
 - **Split-Linear candidate scorer:** factor `candidate_scorer[0]`
   (`Linear(295, 128)`) into `F.linear(h, W[:, :256], b).unsqueeze(1) +
   F.linear(c, W[:, 256:])` on pre-validated RL batches, keeping the existing
@@ -164,8 +173,9 @@ iteration time drops from **~1.35–1.65 s** to an estimated **~0.48–0.52 s**
   resume.
 
 **Acceptance:**
-- Single-iteration numerical parity on fixed Iter 7 rollout: `dAL <= 1e-6`,
-  `dCL <= 1e-6`, `dA/dC <= 1e-3` (`fused=True`) or `<= 2e-4` (`foreach=True`).
+- Single-iteration numerical parity on the fixed iteration-7 rollout from
+  each seed: `dAL <= 1e-6`, `dCL <= 1e-6`, `dA/dC <= 1e-3` (`fused=True`)
+  or `<= 2e-4` (`foreach=True`).
 - Bit-exact self-consistency: `train(N) == train(k) + resume(N-k)` and
   profiled == unprofiled.
 - Paired 2-seed fresh-process A/B timing gate beating B/B drift on both seeds.
@@ -173,22 +183,20 @@ iteration time drops from **~1.35–1.65 s** to an estimated **~0.48–0.52 s**
 ### Phase 3 — Optimize Joint CUDA Graphs (~6.4–7.0x Optimize)
 
 **Scope and code seams:**
-- Add `TrainConfig.optimize_cuda_graphs: bool = True` in
-  [rl/mahjong_rl/config.py](../../../rl/mahjong_rl/config.py) (parallel to
-  `rollout_cuda_graphs`; resolved in recovery config; no-op on CPU).
+- Resolve `TrainConfig.optimize_cuda` as `graphs` (default), `eager`, or
+  `exact` in [rl/mahjong_rl/config.py](../../../rl/mahjong_rl/config.py). This
+  setting does not change CPU execution.
 - Create `rl/mahjong_rl/_optimize_runtime.py` owned by `_run_iterations` in
   [rl/mahjong_rl/run.py](../../../rl/mahjong_rl/run.py):
   - **Bucket grid:** 3 PPO Joint Actor+Critic graphs at `(B=minibatch_size,
     C_bucket)` for `C_bucket in (32, 64, 128)`, plus 1 Warmup Critic-only
     graph at `B=minibatch_size`. Share one `torch.cuda.graph_pool_handle()`,
     keeping static I/O buffers outside the pool.
-  - **Pointer-stable parameters, grads, and optimizer slots:** pre-allocate
-    persistent `.grad` tensors and CUDA `AdamW(fused=True, capturable=True)`
-    state slots before capture; zero grads via `torch._foreach_zero_(grads)`
-    inside capture instead of `set_to_none=True`. Restore parameters and
-    optimizer state **in-place** (`load_state_dict(..., assign=False)` and
-    per-slot `.copy_()`) after warmup/capture so captured addresses remain
-    valid.
+  - **Pointer-stable parameters and optimizer slots:** allocate CUDA AdamW
+    slots before capture. Gradients come from `torch.autograd.grad` and are
+    consumed in the same replay, avoiding `.grad` zeroing and accumulation
+    kernels. Dry warmup uses the same device skip primitive as training, so
+    parameters and moments need no restoration.
   - **Zero-sync on-device finiteness guard:** inside each graph, compute a
     device scalar `found_inf` from finite checks on logits/log-probs/ratios/
     KL/entropy/loss/values/grad-norm, advance steps capturably via
@@ -197,9 +205,9 @@ iteration time drops from **~1.35–1.65 s** to an estimated **~0.48–0.52 s**
     skips parameter and moment updates on-device. Accumulate `found_inf` into
     a device counter checked once after the epoch loop, followed by zero-copy
     `_foreach_norm(ord=inf)` state validation before recovery commit.
-  - **Clean fallbacks:** final short minibatches (`size < minibatch_size`),
-    candidate widths `> 128`, over-budget unstaged rollouts, and CPU execute
-    the Phase 2 eager path.
+  - **Clean fallbacks:** short minibatches, candidate widths `> 128`,
+    configured minibatches above 256 rows, and unstaged rollouts use CUDA
+    eager. CPU keeps its original path.
   - **Profiler integration:** pre-capture Optimize graphs outside
     `measured.measure()` before any `--profile-trace` iteration, matching
     `RolloutRuntime.ensure_captured()`.
@@ -215,19 +223,7 @@ iteration time drops from **~1.35–1.65 s** to an estimated **~0.48–0.52 s**
   `<= 160 ms` and full PPO iteration `<= 0.55 s`, beating B/B drift on all
   alternating pairs for both seeds.
 
-## Open decisions to freeze before implementation
-
-1. **NCHW scope:** change `_SuitRankEncoder` globally in `mahjong_bc` (also
-   benefiting deterministic BC training, after verifying BC tests/parity) vs.
-   keeping NCHW local to RL.
-2. **State validation cadence:** retain per-minibatch zero-copy
-   `_foreach_norm(ord=inf)` (costs ~18 ms with `fused` eager, not compatible
-   with zero-sync graphs) vs. iteration-end validation + on-device `found_inf`
-   guarding.
-3. **AdamW default on CUDA:** `fused=True` (enables Phase 3 graphs,
-   `dA ~ 7e-4` vs. single-tensor AdamW) vs. `foreach=True` (`dA ~ 7e-5`,
-   eager-only).
-4. **Validation protocol:** confirm whether paired timing follows the same
-   2-seed (`(7, 5000000)` and `(17, 5100000)`), 3-alternating-pair fresh
-   process protocol as
-   [rl-rollout-optimization/verification.md](../../archive/rl-rollout-optimization/verification.md).
+Implementation keeps NCHW local to RL, validates state at the iteration
+boundary, and defaults to fused AdamW in fast CUDA modes. The verification
+uses the two-seed fresh-process protocol from
+[Rollout optimization](../../archive/rl-rollout-optimization/verification.md).
