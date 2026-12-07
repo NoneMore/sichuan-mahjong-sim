@@ -31,6 +31,8 @@ jobs:
           .venv/bin/python -m pip install -e './python[dev]'
       - name: Run dataset loader, policy, training and CLI tests
         run: .venv/bin/python -m pytest python/tests
+      - name: Check Colab deployment and recovery contracts
+        run: .venv/bin/python -m unittest discover -s colab
 
   online:
     name: Native environment / online comparison / CPU tests

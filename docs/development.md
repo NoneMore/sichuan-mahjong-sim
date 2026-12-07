@@ -65,7 +65,7 @@ committed root lockfile.
 
 [The Linux prebuilt workflow](../.github/workflows/linux-prebuilt.yml) builds
 and smoke-tests Linux x86_64 `bc-collect`/`bc-prepare` binaries and
-`mahjong_bc`/`mahjong_eval` (`cp312-abi3`) wheels using a read-only token.
+`mahjong_bc`/`mahjong_eval` (`cp312-abi3`)/`mahjong_rl` wheels using a read-only token.
 A separate publish job obtains write permission only after the verified bundle
 is uploaded. Pushes to `main` and manual dispatch from `main` create
 **commit-specific**, non-overwritten `prebuilt-<12-character-commit-SHA>`
