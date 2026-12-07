@@ -96,3 +96,6 @@ Use `mahjong-rl status --run-dir /content/rl-run-smoke` to inspect the committed
 iterations; `resume` checks compatibility before continuing. For a legacy
 snapshot without a bundled runtime, inspect and unpack the trusted archive on a
 fresh VM and install the original compatible runtime separately.
+
+For longer Drive-persisted PPO scaling runs and milestone evaluations, see the
+[RL scaling workflow](scaling/README.md).

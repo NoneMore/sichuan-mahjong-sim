@@ -1,0 +1,550 @@
+"""Run chunked PPO or evaluate its published milestones (see scaling/README.md)."""
+
+import csv
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from datetime import datetime, timezone
+from itertools import count, islice
+from pathlib import Path
+
+CONTENT = Path("/content")
+COMMIT = "rl_last.pt"
+RECOVERY = "recovery.tar"
+SNAPSHOT = re.compile(r"p(\d+)-([0-9a-f]{64})\.pt")
+
+
+def settings() -> tuple[str, Path, Path | None]:
+    exp_id = os.environ.get("MAHJONG_EXP_ID", "rl-scaling-seed7").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", exp_id) or exp_id in {".", ".."}:
+        raise ValueError(f"invalid MAHJONG_EXP_ID: {exp_id!r}")
+    mount = CONTENT / "drive/MyDrive"
+    drive = None
+    if os.environ.get("MAHJONG_REQUIRE_DRIVE", "1") != "0":
+        if not mount.is_dir():
+            raise ValueError("mount Google Drive first, or set MAHJONG_REQUIRE_DRIVE=0 for local-only use")
+        drive = Path(os.environ.get("MAHJONG_DRIVE_DIR", mount / "mahjong-colab")) / "scaling" / exp_id
+        if (drive / COMMIT).exists():
+            raise ValueError(f"legacy scaling layout in {drive}; leave it intact and choose another MAHJONG_EXP_ID")
+    return exp_id, CONTENT / "runs" / exp_id, drive
+
+
+def number(name, default, minimum=0, *, parse=int):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    value = parse(raw)
+    if value < minimum or (isinstance(value, float) and not math.isfinite(value)):
+        raise ValueError(f"{name} must be finite and at least {minimum}")
+    return value
+
+
+def document(data) -> str:
+    return json.dumps(data, indent=2, allow_nan=False) + "\n"
+
+
+def atomic_copy(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp) / target.name
+        shutil.copyfile(source, staged)
+        staged.replace(target)
+
+
+def atomic_text(target: Path, data: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp) / target.name
+        staged.write_text(data, encoding="utf-8")
+        staged.replace(target)
+
+
+def cli(module: str, *args, output=subprocess.DEVNULL):
+    cmd = [sys.executable, "-m", module, *map(str, args)]
+    if output != subprocess.PIPE:
+        print(f"$ {module} {args[0]}", flush=True)
+    return subprocess.run(
+        cmd, cwd=CONTENT, check=True, stdout=output, text=True, encoding="utf-8",
+        env=dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"),
+    ).stdout
+
+
+def status(run: Path) -> dict:
+    return json.loads(cli("mahjong_rl", "status", "--run-dir", run, output=subprocess.PIPE))
+
+
+def snapshot_index(run: Path, state: dict, published=()) -> dict[int, Path]:
+    interval = state["config"]["publication_interval"]
+    last = state["progress"]["ppo"] // interval
+    directory = run / "snapshots"
+    names = {}
+    for name in published:
+        names[int(SNAPSHOT.fullmatch(name)[1])] = name
+    for entry in state["pool"]:
+        index = entry["publication_index"]
+        name = f"p{index}-{entry['sha256']}.pt"
+        if index in names and names[index] != name:
+            raise ValueError(f"local and Drive histories disagree at PPO {index * interval}")
+        names[index] = name
+
+    unknown = set(range(last + 1)) - names.keys()
+    candidates = {}
+    if unknown:
+        for path in directory.glob("p*-*.pt"):
+            match = SNAPSHOT.fullmatch(path.name)
+            if match and (index := int(match[1])) in unknown:
+                if index in candidates:
+                    raise ValueError(f"ambiguous historical snapshots at PPO {index * interval} in {directory}")
+                candidates[index] = path.name
+    names.update(candidates)
+    snapshots = {}
+    for index in range(last + 1):
+        if index not in names or not (path := directory / names[index]).is_file():
+            raise ValueError(f"missing committed snapshot at PPO {index * interval} in {directory}")
+        snapshots[index * interval] = path
+    return snapshots
+
+
+def read_timing(run: Path) -> list[dict]:
+    path = run / "timing.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.is_file() else []
+
+
+def write_timing(run: Path, timing: list[dict]) -> None:
+    atomic_text(run / "timing.jsonl", "".join(json.dumps(row) + "\n" for row in timing))
+
+
+def read_recovery(drive: Path, restore_to: Path | None = None) -> dict:
+    with tarfile.open(drive / RECOVERY, "r:") as archive:
+        with archive.extractfile("report.json") as stream:
+            report = json.load(stream)
+        if restore_to is not None:
+            with archive.extractfile(COMMIT) as stream, (restore_to / COMMIT).open("wb") as target:
+                shutil.copyfileobj(stream, target)
+    return report
+
+
+def restore_run(run: Path, drive: Path) -> dict:
+    if run.exists() and any(run.iterdir()):
+        raise ValueError(f"move {run} aside before restoring; it has files but no {COMMIT}")
+    run.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=run.parent) as temp:
+        staged = Path(temp) / "run"
+        staged.mkdir()
+        report = read_recovery(drive, staged)
+        (staged / "snapshots").mkdir()
+        for name in report["snapshots"]:
+            if not SNAPSHOT.fullmatch(name):
+                raise ValueError(f"invalid published snapshot name: {name!r}")
+            shutil.copyfile(drive / "snapshots" / name, staged / "snapshots" / name)
+        write_timing(staged, report["timing"])
+        if run.is_dir():
+            run.rmdir()
+        staged.replace(run)
+    print(f"Restored {run} from {drive / RECOVERY}", flush=True)
+    return report
+
+
+def publish_run(run: Path, drive: Path, state: dict, timing: list[dict], previous: dict | None) -> dict:
+    snapshots = snapshot_index(run, state, previous["snapshots"] if previous else ())
+    for source in snapshots.values():
+        target = drive / "snapshots" / source.name
+        if not target.is_file():
+            atomic_copy(source, target)
+    report = {"status": state, "timing": timing, "snapshots": [p.name for p in snapshots.values()]}
+    # Only the archive publishes a new recovery point; loose Drive snapshots are not authoritative.
+    with tempfile.TemporaryDirectory(dir=drive) as temp:
+        work = Path(temp)
+        metadata = work / "report.json"
+        metadata.write_text(document(report), encoding="utf-8")
+        with tarfile.open(work / RECOVERY, "w:") as archive:
+            archive.add(metadata, arcname=metadata.name)
+            archive.add(run / COMMIT, arcname=COMMIT)
+        (work / RECOVERY).replace(drive / RECOVERY)
+    return report
+
+
+def coordinate_run(run: Path, drive: Path | None) -> tuple[dict | None, dict | None]:
+    local = (run / COMMIT).is_file()
+    if drive is None:
+        return (status(run) if local else None), None
+
+    saved_runtime = drive / "runtime.tar.gz"
+    published = (drive / RECOVERY).is_file()
+    if local or published:
+        if not saved_runtime.is_file():
+            raise ValueError(f"missing pinned runtime at {saved_runtime}; use the original run location")
+    else:
+        runtime = CONTENT / ".mahjong-runtime.tar.gz"
+        if not runtime.is_file():
+            raise ValueError("run colab/bootstrap.py before starting a Drive-backed experiment")
+        atomic_copy(runtime, saved_runtime)
+
+    if not local and published:
+        previous = restore_run(run, drive)
+        return previous["status"], previous
+    state = status(run) if local else None
+    previous = read_recovery(drive) if published else None
+    if previous is not None:
+        saved = previous["status"]
+        if saved["run_id"] != state["run_id"]:
+            raise ValueError(f"different RL runs share {run} and {drive}; move the local directory aside")
+        if (saved["progress"]["version"] > state["progress"]["version"]
+                or saved["config"]["ppo_iterations"] > state["config"]["ppo_iterations"]):
+            raise ValueError(f"Drive recovery is ahead of {run}; move the stale local directory aside")
+        if saved["progress"] == state["progress"] and saved["pool"] != state["pool"]:
+            raise ValueError(f"different RL histories share {run} and {drive}; move the local directory aside")
+    return state, previous
+
+
+def device(default_env: str | None = None) -> str:
+    if default_env and (explicit := os.environ.get(default_env, "").strip()):
+        return explicit
+    import torch
+
+    return "cuda:0" if torch.cuda.is_available() else "cpu"
+
+
+def initial_config(ppo_budget: int | None, no_graphs: bool) -> dict:
+    if custom := os.environ.get("MAHJONG_RL_CONFIG_JSON"):
+        config = json.loads(Path(custom).read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise ValueError(f"{custom} must contain a JSON object")
+    else:
+        config = {
+            "run_seed": number("MAHJONG_RL_SEED", 7),
+            "train_seed_start": number("MAHJONG_RL_TRAIN_SEED_START", 6000000),
+            "games_per_iteration": number("MAHJONG_RL_GAMES_PER_ITER", 64, 1),
+            "concurrent_games": number("MAHJONG_RL_CONCURRENT_GAMES", 32, 1),
+            "batch_size": number("MAHJONG_RL_BATCH_SIZE", 64, 1),
+            "warmup_iterations": number("MAHJONG_RL_WARMUP", 2, 1),
+            "ppo_iterations": 256,
+            "kl_coef": number("MAHJONG_RL_KL_COEF", 0.02, parse=float),
+            "entropy_coef": number("MAHJONG_RL_ENTROPY_COEF", 0.01, parse=float),
+            "teacher_cache_bytes": 27787264,
+            "device": device(),
+        }
+    if ppo_budget is not None:
+        config["ppo_iterations"] = ppo_budget
+    if no_graphs and config.get("device", "cpu").startswith("cuda"):
+        config.update(rollout_cuda_graphs=False, optimize_cuda="eager")
+    return config
+
+
+def train(run: Path, drive: Path | None) -> None:
+    chunk_size = number("MAHJONG_RL_CHUNK_ITERS", 16, 1)
+    max_chunks = number("MAHJONG_RL_MAX_CHUNKS", 0)
+    max_minutes = number("MAHJONG_RL_MAX_MINUTES", 0, parse=float)
+    budget = number("MAHJONG_RL_PPO_ITERS", None, 1)
+    no_graphs = os.environ.get("MAHJONG_RL_NO_CUDA_GRAPHS") == "1"
+    profile = os.environ.get("MAHJONG_RL_PROFILE") == "1"
+    state, previous = coordinate_run(run, drive)
+    timing = read_timing(run)
+    if drive is not None and state is not None and (
+        previous is None or any(state[key] != previous["status"][key] for key in ("progress", "config"))
+    ):
+        # Recover a local commit that outlived a failed child or Drive copy, even at the budget limit.
+        previous = publish_run(run, drive, state, timing, previous)
+
+    started = time.monotonic()
+    for chunk in count(1):
+        if chunk > 1 and (
+            (max_chunks and chunk > max_chunks)
+            or (max_minutes and time.monotonic() - started >= 60 * max_minutes)
+        ):
+            print("Stopped between chunks at the invocation limit", flush=True)
+            break
+        with tempfile.TemporaryDirectory() as temp:
+            if state is None:
+                if run.exists() and any(run.iterdir()):
+                    raise ValueError(f"move {run} aside before starting; it has files but no {COMMIT}")
+                config = Path(temp) / "config.json"
+                config.write_text(document(initial_config(budget, no_graphs)), encoding="utf-8")
+                bc = Path(os.environ.get("MAHJONG_BC_CHECKPOINT", CONTENT / "checkpoints/bc.pt"))
+                args = ["train", "--checkpoint", bc, "--config", config]
+                before = 0
+            else:
+                warmup = state["config"]["warmup_iterations"]
+                ppo = state["config"]["ppo_iterations"]
+                before = state["progress"]["version"]
+                if before == warmup + max(ppo, budget or ppo):
+                    print(f"Reached the requested budget ({ppo} PPO iterations)", flush=True)
+                    break
+                args = ["resume"]
+                if budget is not None and budget > ppo:
+                    args.extend(["--ppo-iterations", budget])
+                if no_graphs:
+                    args.append("--no-cuda-graphs")
+            args.extend(["--run-dir", run, "--iteration-limit", chunk_size])
+            profile_out = None
+            if profile and chunk == 1:
+                profiles = CONTENT / "profiles"
+                profiles.mkdir(exist_ok=True)
+                profile_out = Path(tempfile.mkdtemp(prefix=f"{run.name}-", dir=profiles))
+                args.extend([
+                    "--profile-out", profile_out / "profile",
+                    "--profile-skip", number("MAHJONG_RL_PROFILE_SKIP", 1),
+                    "--profile-iterations", number("MAHJONG_RL_PROFILE_ITERS", 3, 1),
+                ])
+            utc_start = datetime.now(timezone.utc).isoformat()
+            t0 = time.monotonic()
+            cli("mahjong_rl", *args)
+            elapsed = time.monotonic() - t0
+        state = status(run)
+        after = state["progress"]["version"]
+        if after > before:
+            timing.append({
+                "utc_start": utc_start, "from_version": before, "to_version": after,
+                "elapsed_seconds": elapsed, "profiled": profile_out is not None,
+            })
+            write_timing(run, timing)
+        if drive is not None:
+            previous = publish_run(run, drive, state, timing, previous)
+            if profile_out is not None:
+                publish_directory(profile_out, drive / "profiles" / profile_out.name)
+        print(f"Chunk {chunk}: +{after - before} iterations in {elapsed:.1f}s; "
+              f"PPO {state['progress']['ppo']}/{state['config']['ppo_iterations']}"
+              + (f"; saved to {drive / RECOVERY}" if drive else ""), flush=True)
+        if after == before:
+            break
+
+
+def gpu_hours(ppo: int, warmup: int, timing: list[dict]) -> float | None:
+    if ppo == 0:
+        return 0.0
+    target = warmup + ppo
+    seconds, covered = 0.0, 0
+    for row in timing:
+        start, end = row["from_version"], row["to_version"]
+        if start != covered or end <= start:
+            break
+        covered = min(end, target)
+        seconds += row["elapsed_seconds"] * (covered - start) / (end - start)
+        if covered == target:
+            return seconds / 3600
+    return None
+
+
+def selection(available: set[int]) -> tuple[list[int], list[tuple[int, int]]]:
+    spec = os.environ.get("MAHJONG_EVAL_MILESTONES", "auto").strip().lower()
+    if spec == "auto":
+        step = number("MAHJONG_EVAL_STEP", 32, 1)
+        milestones = {ppo for ppo in available if ppo % step == 0} | {max(available)}
+    else:
+        milestones = {0, *(int(token) for token in spec.split(","))}
+    ordered = sorted(milestones)
+
+    spec = os.environ.get("MAHJONG_EVAL_ARENA_PAIRS", "auto").strip().lower()
+    pairs = []
+    if spec == "auto":
+        latest = ordered[-1]
+        pairs = list(dict.fromkeys(
+            (latest, other) for other in (0, *ordered[-2:-1], 128)
+            if latest != other and other in milestones
+        ))
+    elif spec != "none":
+        for item in spec.split(","):
+            left, right = map(int, item.split(":"))
+            if left == right:
+                raise ValueError(f"Arena needs distinct milestones: {item}")
+            pairs.append((left, right))
+        pairs = list(dict.fromkeys(pairs))
+
+    missing = (milestones | {p for pair in pairs for p in pair}) - available
+    if missing:
+        raise ValueError(f"no committed snapshot for PPO iterations {sorted(missing)}")
+    return ordered, pairs
+
+
+def eval_seeds(split: str) -> list[int]:
+    import mahjong_eval
+    from mahjong_eval.arena import ArenaError, parse_seeds_file
+
+    if path := os.environ.get("MAHJONG_EVAL_SEEDS_FILE"):
+        try:
+            return parse_seeds_file(Path(path))
+        except ArenaError as error:
+            raise ValueError(str(error)) from error
+    total = number("MAHJONG_EVAL_SEEDS", 512, 1)
+    start = number("MAHJONG_EVAL_SEED_START", 0)
+    return list(islice((seed for seed in count(start) if mahjong_eval.seed_split(seed) == split), total))
+
+
+def eval_identity(device_name: str) -> dict:
+    import mahjong_eval
+    import numpy as np
+    import torch
+    from mahjong_eval.records import collect_python_source
+
+    return {
+        "native": mahjong_eval.compiled_source(),
+        "python_source": collect_python_source(),
+        "torch": torch.__version__, "numpy": np.__version__, "cuda": torch.version.cuda,
+        "gpu": torch.cuda.get_device_name(device_name) if device_name.startswith("cuda") else None,
+    }
+
+
+def key(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:24]
+
+
+def publish_directory(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        staged = Path(temp) / "run"
+        shutil.copytree(source, staged)
+        staged.replace(target)
+
+
+def eval_job(kind, models, options, local, remote, staging) -> Path:
+    job = "-".join(models) + "-" + key([path.name for path in models.values()])
+    out = local / kind / job
+    saved = remote / kind / job if remote is not None else None
+    if not out.is_dir():
+        if saved is not None and saved.is_dir():
+            publish_directory(saved, out)
+        else:
+            checkpoints = {}
+            for label, path in models.items():
+                staged = staging / path.name
+                if not staged.is_file():
+                    data = path.read_bytes()
+                    if hashlib.sha256(data).hexdigest() != SNAPSHOT.fullmatch(path.name)[2]:
+                        raise ValueError(f"snapshot checksum mismatch: {path}")
+                    staged.write_bytes(data)
+                checkpoints[label] = staged
+            if kind == "compare":
+                args = ["--checkpoint", next(iter(checkpoints.values()))]
+            else:
+                args = ["--matchup", "2v2"]
+                for label, path in checkpoints.items():
+                    args.extend(["--policy", f"{label}=checkpoint:{path}"])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            # Evaluator output is reusable only once its whole directory has been published.
+            with tempfile.TemporaryDirectory(dir=out.parent) as temp:
+                work = Path(temp) / "run"
+                cli("mahjong_eval", kind, *args, *options, "--out", work)
+                work.replace(out)
+    if saved is not None and not saved.is_dir():
+        publish_directory(out, saved)
+    return out
+
+
+def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
+    if drive is not None:
+        if not (drive / RECOVERY).is_file():
+            raise ValueError(f"no published recovery at {drive / RECOVERY}")
+        report = read_recovery(drive)
+        state, timing = report["status"], report["timing"]
+        interval = state["config"]["publication_interval"]
+        snapshots = {
+            int(SNAPSHOT.fullmatch(name)[1]) * interval: drive / "snapshots" / name
+            for name in report["snapshots"]
+        }
+    else:
+        state, timing = status(run), read_timing(run)
+        snapshots = snapshot_index(run, state)
+    milestones, pairs = selection(set(snapshots))
+    split = os.environ.get("MAHJONG_EVAL_SPLIT", "validation").strip()
+    if split not in {"validation", "test"}:
+        raise ValueError("MAHJONG_EVAL_SPLIT must be validation or test")
+    seeds = eval_seeds(split)
+    device_name = device("MAHJONG_EVAL_DEVICE")
+    options = [
+        "--split", split, "--seeds", ",".join(map(str, seeds)), "--device", device_name,
+        "--batch-size", str(number("MAHJONG_EVAL_BATCH_SIZE", 64, 1)),
+        "--concurrent-games", str(number("MAHJONG_EVAL_CONCURRENT_GAMES", 32, 1)),
+    ]
+    cache_bytes = number("MAHJONG_EVAL_TEACHER_CACHE_BYTES", None)
+    compare_options = options if cache_bytes is None else [*options, "--teacher-cache-bytes", str(cache_bytes)]
+    scope = f"{split}-{len(seeds)}-" + key([state["run_id"], compare_options, eval_identity(device_name)])
+    local = CONTENT / "eval" / exp_id / scope
+    remote = drive / "eval" / scope if drive is not None else None
+    local.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=local) as temp:
+        staging = Path(temp)
+        comparisons = {
+            ppo: eval_job("compare", {f"p{ppo}": snapshots[ppo]}, compare_options, local, remote, staging)
+            for ppo in milestones
+        }
+        gains = {}
+        comparability = None
+        if len(comparisons) > 1:
+            args = ["--baseline", f"p0={comparisons[0]}"]
+            for ppo, path in comparisons.items():
+                if ppo != 0:
+                    args.extend(["--run", f"p{ppo}={path}"])
+            analysis = staging / "analysis.json"
+            cli("mahjong_eval", "analyze", *args, "--out", analysis)
+            paired = json.loads(analysis.read_text(encoding="utf-8"))
+            gains = paired["series"]
+            comparability = paired["comparability"]
+
+        arenas = []
+        for left, right in pairs:
+            out = eval_job("arena", {f"p{p}": snapshots[p] for p in (left, right)}, options, local, remote, staging)
+            pair = json.loads((out / "summary.json").read_text(encoding="utf-8"))["pairwise"][0]
+            arenas.append({"policy_a": pair["policy_a"], "policy_b": pair["policy_b"], **pair["head_to_head"]})
+
+        warmup = state["config"]["warmup_iterations"]
+        cuda_training = state["config"]["device"].startswith("cuda")
+        rows = []
+        for ppo, path in comparisons.items():
+            summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
+            gain = gains[f"p{ppo}"]["gain_vs_baseline"] if ppo else {"mean": 0.0}
+            hours = gpu_hours(ppo, warmup, timing) if cuda_training else None
+            diag = state["iterations"][warmup + ppo - 1]["diagnostics"] if ppo else {}
+            rows.append({
+                "ppo_iteration": ppo, "checkpoint": snapshots[ppo].name, "gpu_hours": hours,
+                "vs_teacher_mean": summary["neural_mean"], "vs_teacher_se": summary["neural_mean_se"],
+                "gain_vs_p0": gain["mean"], "gain_vs_p0_se": gain.get("deal_se"),
+                "gain_vs_p0_ci95_low": gain.get("deal_ci95_low"), "gain_vs_p0_ci95_high": gain.get("deal_ci95_high"),
+                "gain_per_gpu_hour": gain["mean"] / hours if hours else None,
+                **{field: diag.get(field) for field in (
+                    "explained_variance", "reference_kl", "entropy", "clipping_fraction",
+                    "approx_old_new_kl", "actor_loss", "critic_loss",
+                )},
+            })
+
+        data = {
+            "exp_id": exp_id, "run_id": state["run_id"], "split": split, "seeds": seeds,
+            "device": device_name, "progress": state["progress"], "config": state["config"],
+            "milestones": rows, "arena": arenas, "comparability": comparability,
+        }
+        (staging / "scaling_summary.json").write_text(document(data), encoding="utf-8")
+        with (staging / "scaling_summary.csv").open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        for name in ("scaling_summary.json", "scaling_summary.csv"):
+            if remote is not None:
+                atomic_copy(staging / name, remote / name)
+            (staging / name).replace(local / name)
+    print(f"Saved scaling report to {remote or local}", flush=True)
+
+
+def main() -> None:
+    action = os.environ.get("MAHJONG_SCALING_ACTION", "train")
+    exp_id, run, drive = settings()
+    if action == "train":
+        train(run, drive)
+    elif action == "eval":
+        evaluate(exp_id, run, drive)
+    else:
+        raise ValueError("MAHJONG_SCALING_ACTION must be train or eval")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        raise SystemExit(f"scaling: {error}") from None
