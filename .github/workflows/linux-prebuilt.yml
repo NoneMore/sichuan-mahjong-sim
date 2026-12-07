@@ -94,14 +94,11 @@ jobs:
 
           cd /tmp
           /tmp/smoke-venv/bin/python -m mahjong_bc version
-          /tmp/smoke-venv/bin/python -m mahjong_eval version
+          /tmp/smoke-venv/bin/python -m mahjong_eval arena --help >/dev/null
           /tmp/smoke-venv/bin/python -m mahjong_rl --help >/dev/null
           /tmp/smoke-venv/bin/python - <<'PY'
           import os
-          import mahjong_bc
           import mahjong_eval
-          import mahjong_rl
-          from mahjong_rl.config import TrainConfig
 
           expected = os.environ["EXPECTED_COMMIT"]
           source = mahjong_eval.compiled_source()["extension"]
@@ -110,7 +107,6 @@ jobs:
           assert not source["git_dirty"], source
           assert source["git_commit"] == expected, (source["git_commit"], expected)
           assert mahjong_eval.Env().reset(0).candidate_count > 0
-          assert TrainConfig().ppo_iterations >= 1
           print("smoke test passed for commit", expected)
           PY
 

@@ -9,10 +9,9 @@ Run with `colab exec --timeout 900 -s <name> -f colab/online_compare.py`.
 
 from __future__ import annotations
 
-import json
-import os
 import subprocess
 import sys
+from itertools import count, islice
 
 WORK_DIR = "/content"
 CHECKPOINT = "/content/bc-run-mlp/best.pt"
@@ -20,19 +19,14 @@ OUT = "/content/online-eval-smoke"
 SEED_COUNT = 2
 
 
-def run(cmd: list[str], **kwargs) -> int:
+def run(cmd: list[str]) -> None:
     print("\n$ " + " ".join(cmd), flush=True)
-    process = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, **kwargs
-    )
-    assert process.stdout is not None
-    for line in process.stdout:
-        print(line.rstrip("\n"), flush=True)
-    code = process.wait()
-    if code != 0:
-        print(f"FAILED ({code}): {' '.join(cmd)}", flush=True)
-        sys.exit(code)
-    return code
+    with subprocess.Popen(cmd, cwd=WORK_DIR, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as process:
+        for line in process.stdout:
+            print(line.rstrip("\n"), flush=True)
+        if code := process.wait():
+            raise SystemExit(code)
 
 
 def main() -> int:
@@ -41,13 +35,8 @@ def main() -> int:
     import mahjong_eval
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    seeds: list[int] = []
-    seed = 0
-    while len(seeds) < SEED_COUNT:
-        if mahjong_eval.seed_split(seed) == "validation":
-            seeds.append(seed)
-        seed += 1
-    print("validation seeds:", seeds, flush=True)
+    validation_seeds = (seed for seed in count() if mahjong_eval.seed_split(seed) == "validation")
+    seeds = ",".join(map(str, islice(validation_seeds, SEED_COUNT)))
 
     run(
         [
@@ -60,7 +49,7 @@ def main() -> int:
             "--split",
             "validation",
             "--seeds",
-            ",".join(str(value) for value in seeds),
+            seeds,
             "--out",
             OUT,
             "--batch-size",
@@ -69,22 +58,9 @@ def main() -> int:
             "6",
             "--device",
             device,
-        ],
-        cwd=WORK_DIR,
+        ]
     )
 
-    with open(os.path.join(OUT, "summary.json"), encoding="utf-8") as handle:
-        summary = json.load(handle)
-    print(
-        "\nneural mean: {:.3f} | heuristic mean: {:.3f} | delta: {:.3f} (se {:.3f})".format(
-            summary["neural_mean"],
-            summary["heuristic_mean"],
-            summary["delta"],
-            summary["delta_se"] or 0.0,
-        ),
-        flush=True,
-    )
-    print("files:", sorted(os.listdir(OUT)), flush=True)
     return 0
 
 
