@@ -29,6 +29,7 @@ For the library API and checked examples, run `cargo doc --open`.
 - [Offline BC training](python/README.md)
 - [Online evaluation](online/README.md)
 - [RL self-play and PPO](rl/README.md)
+- [Colab deployment](colab/README.md)
 
 ## License
 

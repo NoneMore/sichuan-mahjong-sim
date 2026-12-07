@@ -66,12 +66,12 @@ jobs:
             --release --locked \
             --out /tmp/stage/wheels
 
-      - name: Build offline Python wheel
+      - name: Build offline and RL Python wheels
         run: |
           /tmp/build-venv/bin/python -m pip wheel \
             --no-deps --no-build-isolation \
             --wheel-dir /tmp/stage/wheels \
-            ./python
+            ./python ./rl
 
       - name: Smoke-test prebuilt binaries and wheels outside checkout
         env:
@@ -95,10 +95,13 @@ jobs:
           cd /tmp
           /tmp/smoke-venv/bin/python -m mahjong_bc version
           /tmp/smoke-venv/bin/python -m mahjong_eval version
+          /tmp/smoke-venv/bin/python -m mahjong_rl --help >/dev/null
           /tmp/smoke-venv/bin/python - <<'PY'
           import os
           import mahjong_bc
           import mahjong_eval
+          import mahjong_rl
+          from mahjong_rl.config import TrainConfig
 
           expected = os.environ["EXPECTED_COMMIT"]
           source = mahjong_eval.compiled_source()["extension"]
@@ -107,6 +110,7 @@ jobs:
           assert not source["git_dirty"], source
           assert source["git_commit"] == expected, (source["git_commit"], expected)
           assert mahjong_eval.Env().reset(0).candidate_count > 0
+          assert TrainConfig().ppo_iterations >= 1
           print("smoke test passed for commit", expected)
           PY
 
@@ -200,7 +204,7 @@ jobs:
           fi
           title="Linux x86_64 Prebuilt (${RELEASE_TAG} @ ${short_sha})"
           cat > /tmp/dist/release-notes.md <<EOF
-          Prebuilt Linux x86_64 binaries (bc-collect, bc-prepare) and Python wheels (mahjong_bc, mahjong_eval cp312-abi3) for commit ${BUILD_COMMIT}.
+          Prebuilt Linux x86_64 binaries (bc-collect, bc-prepare) and Python wheels (mahjong_bc, mahjong_eval cp312-abi3, mahjong_rl) for commit ${BUILD_COMMIT}.
 
           Built on ubuntu-22.04 from a clean checkout with verified compile-time provenance.
 
