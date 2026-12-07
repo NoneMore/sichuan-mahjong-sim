@@ -3,6 +3,33 @@
 Fine-tune a compatible suit/rank ResNet BC checkpoint through mixed Sichuan
 mahjong self-play, Critic warmup and PPO on Encoding v1.
 
+## RL Baseline v2
+
+The current reference panel contains the frozen P320 policy from each of
+training seeds 7, 17, and 29 (`train_seed_start` 6,000,000, 6,200,000, and
+6,400,000). All three start from the same suit/rank ResNet BC checkpoint and
+use two Critic warmup iterations and 320 PPO iterations at 128 games per
+iteration, with `kl_coef = 0.0`, `entropy_coef = 0.002`,
+`history_capacity = 8`, and `publication_interval = 8`.
+
+On the same 4,096 held-out Test deals as RL Baseline v1 (evaluated on the same
+runtime alongside BC and the frozen Baseline v1 panel), the Baseline v2 panel
+achieves `+0.1248 ± 0.0101` vs the native Heuristic Teacher (`+0.1922 ± 0.0138`
+vs BC) and outperforms the Baseline v1 panel by `+0.0410 ± 0.0109` (95%
+deal-paired CI `[+0.0195, +0.0624]`).
+
+The [manifest](reference/baseline-v2/manifest.json) records the checkpoint
+hashes, training settings, evaluator identity and confirmation checks. The
+[Test block data](reference/baseline-v2/test-blocks.csv) follow the same
+12-score-per-seed convention as Baseline v1. The local bundle in
+`artifacts/rl-baseline-v2/` contains the four checkpoint files and `SHA256SUMS`:
+
+```sh
+(cd artifacts/rl-baseline-v2 && sha256sum -c SHA256SUMS)
+mahjong-eval compare --checkpoint artifacts/rl-baseline-v2/models/seed-7.pt \
+  --split validation --seeds 2,10 --out runs/rl-baseline-v2-validation
+```
+
 ## RL Baseline v1
 
 The reference panel contains the frozen P128 policy from each of training
