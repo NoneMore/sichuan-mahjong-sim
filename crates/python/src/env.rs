@@ -4,12 +4,10 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use sichuan_mahjong_neural::collection::stage_id;
-use sichuan_mahjong_neural::encoding::canonicalize;
+use sichuan_mahjong_neural::encoding::{canonicalize, sole_action};
 use sichuan_mahjong_sim::policy::{HeuristicCache, HeuristicPolicy, Policy};
 use sichuan_mahjong_sim::runner::DEFAULT_DECISION_LIMIT;
-use sichuan_mahjong_sim::{
-    Action, Decision as GameDecision, Game, GameResult, LegalActions, Seat, Tile,
-};
+use sichuan_mahjong_sim::{Action, Game, GameResult, Seat};
 
 use crate::snapshot::{terminal_object, Decision, EncodedSnapshot, GameCounters, PendingDecision};
 use crate::{
@@ -66,58 +64,7 @@ impl NativeError {
 enum NextOutcome {
     Decision(EncodedSnapshot),
     Terminal(GameResult),
-}
-
-/// Returns the sole canonical legal action without encoding or heap allocation,
-/// or `None` when more than one canonical candidate exists.
-///
-/// Semantics match `sichuan_mahjong_neural::encoding::encode(decision).candidates.len() == 1`
-/// across both ordinary action lists and exchange-triple multisets (including a
-/// single eligible suit holding four copies of one tile kind).
-pub(super) fn sole_action(decision: &GameDecision<'_>) -> Option<Action> {
-    match decision.legal_actions {
-        LegalActions::Actions(offered) => {
-            let (&first, rest) = offered.split_first()?;
-            let sole = canonicalize(first);
-            if rest.iter().all(|&action| canonicalize(action) == sole) {
-                Some(sole)
-            } else {
-                None
-            }
-        }
-        LegalActions::Exchange { eligible_suits } => {
-            let own_hand = decision.observation.own_hand;
-            let mut found: Option<Action> = None;
-            for (suit_index, &eligible) in eligible_suits.iter().enumerate() {
-                if !eligible {
-                    continue;
-                }
-                let base = suit_index * 9;
-                for low in 0..9 {
-                    let tile_low = Tile::ALL[base + low];
-                    if own_hand.count(tile_low) == 0 {
-                        continue;
-                    }
-                    for middle in low..9 {
-                        let tile_middle = Tile::ALL[base + middle];
-                        if own_hand.count(tile_middle) == 0 {
-                            continue;
-                        }
-                        for high in middle..9 {
-                            let tiles = [tile_low, tile_middle, Tile::ALL[base + high]];
-                            if own_hand.contains_tiles(&tiles) {
-                                if found.is_some() {
-                                    return None;
-                                }
-                                found = Some(Action::Exchange(tiles));
-                            }
-                        }
-                    }
-                }
-            }
-            found
-        }
-    }
+    Unexposed,
 }
 
 /// One environment handle owning one game.
@@ -137,18 +84,13 @@ pub(super) struct Env {
     generation: u32,
     seed: u64,
     sequence: u32,
-    accepted: u64,
     pending: Option<PendingDecision>,
     counters: GameCounters,
     teacher_cache: HeuristicCache,
 }
 
 impl Env {
-    fn validate_pending(
-        &self,
-        decision_id: u64,
-        candidate_index: usize,
-    ) -> PyResult<(Seat, u8, Action, bool)> {
+    fn check_active(&self) -> PyResult<()> {
         let Some(game) = self.game.as_ref() else {
             return Err(EnvironmentStateError::new_err(
                 "environment has no active game; call reset(seed) first",
@@ -159,6 +101,20 @@ impl Env {
                 "game is terminal; call reset(seed) to start another game",
             ));
         }
+        Ok(())
+    }
+
+    fn accepted(&self) -> u64 {
+        u64::from(self.sequence - DECISION_ID_FIRST_SEQUENCE)
+    }
+
+    fn validate_pending(
+        &self,
+        decision_id: u64,
+        candidate_index: usize,
+    ) -> PyResult<(Seat, u8, Action, bool)> {
+        self.check_active()?;
+        let accepted = self.accepted();
         let Some(pending) = self.pending.as_ref() else {
             return Err(EnvironmentStateError::new_err(
                 "game has no pending decision",
@@ -168,7 +124,7 @@ impl Env {
             return Err(StaleDecisionError::new_err(format!(
                 "stale decision id {decision_id}: current pending decision is {} \
                  (seed {}, accepted {})",
-                pending.decision_id, self.seed, self.accepted
+                pending.decision_id, self.seed, accepted
             )));
         }
         if candidate_index >= pending.candidate_actions.len() {
@@ -177,14 +133,14 @@ impl Env {
                  (decision {decision_id}, seed {}, accepted {})",
                 pending.candidate_actions.len(),
                 self.seed,
-                self.accepted
+                accepted
             )));
         }
-        if self.accepted >= self.decision_limit {
+        if accepted >= self.decision_limit {
             return Err(limit_error(
                 self.seed,
                 self.decision_limit,
-                self.accepted,
+                accepted,
                 Some(decision_id),
             ));
         }
@@ -196,36 +152,120 @@ impl Env {
         Ok((seat, pending.stage, action, forced))
     }
 
-    fn apply_validated_action(
+    fn submit(
         &mut self,
-        decision_id: u64,
-        candidate_index: usize,
         seat: Seat,
         stage: u8,
         action: Action,
         forced: bool,
     ) -> Result<(), NativeError> {
         let seed = self.seed;
-        let accepted = self.accepted;
-        let game = self.game.as_mut().expect("checked above");
-        game.submit(seat, action).map_err(|error| {
-            NativeError::Rule(format!(
-                "game rejected canonical candidate {candidate_index} for decision \
-                 {decision_id} (seed {seed}, accepted {accepted}): {error}"
-            ))
-        })?;
-        self.accepted += 1;
-        self.sequence = self
+        let accepted = self.accepted();
+        let sequence = self
             .sequence
             .checked_add(1)
-            .ok_or(NativeError::SequenceExhausted {
-                seed,
-                accepted: self.accepted,
-            })?;
+            .ok_or(NativeError::SequenceExhausted { seed, accepted })?;
+        let game = self.game.as_mut().expect("checked above");
+        game.submit(seat, action).map_err(|error| {
+            let decision_id = make_decision_id(self.generation, self.sequence);
+            NativeError::Rule(format!(
+                "game rejected {action:?} for decision {decision_id} (seed {seed}, accepted {accepted}): {error}"
+            ))
+        })?;
+        self.sequence = sequence;
         self.counters
             .record_decision(seat.index(), stage, &action, forced);
         self.pending = None;
         Ok(())
+    }
+
+    fn expose(&mut self, py: Python<'_>, outcome: NextOutcome) -> PyResult<Py<PyAny>> {
+        match outcome {
+            NextOutcome::Terminal(result) => {
+                terminal_object(py, self.seed, self.accepted(), &result, self.counters)
+            }
+            NextOutcome::Decision(snapshot) => {
+                let (pending, decision) = snapshot.into_python(py);
+                let decision = Py::new(py, decision)?;
+                self.pending = Some(pending);
+                Ok(decision.into_any())
+            }
+            NextOutcome::Unexposed => Ok(py.None()),
+        }
+    }
+
+    fn reset_game(
+        &mut self,
+        py: Python<'_>,
+        seed: u64,
+        expose_first: bool,
+    ) -> PyResult<Option<Decision>> {
+        if self.decision_limit == 0 {
+            return Err(limit_error(seed, self.decision_limit, 0, None));
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| PyRuntimeError::new_err("environment reset generation exhausted"))?;
+        let (game, opening) = py
+            .allow_threads(|| {
+                let mut game = Game::new(seed);
+                let opening = if expose_first {
+                    let decision = game
+                        .next_decision()
+                        .ok_or(NativeError::MissingOpeningDecision)?;
+                    Some(EncodedSnapshot::capture(
+                        &decision,
+                        make_decision_id(generation, DECISION_ID_FIRST_SEQUENCE),
+                    ))
+                } else {
+                    None
+                };
+                Ok::<_, NativeError>((game, opening))
+            })
+            .map_err(NativeError::into_py_err)?;
+        let (pending, decision) = opening.map_or((None, None), |opening| {
+            let (pending, decision) = opening.into_python(py);
+            (Some(pending), Some(decision))
+        });
+        self.game = Some(game);
+        self.generation = generation;
+        self.seed = seed;
+        self.sequence = DECISION_ID_FIRST_SEQUENCE;
+        self.counters = GameCounters::default();
+        self.pending = pending;
+        Ok(decision)
+    }
+
+    fn commit_pending(
+        &mut self,
+        py: Python<'_>,
+        decision_id: u64,
+        candidate_index: usize,
+        expose_next: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let (seat, stage, action, forced) = self.validate_pending(decision_id, candidate_index)?;
+        let outcome = py
+            .allow_threads(|| {
+                self.submit(seat, stage, action, forced)?;
+                let game = self.game.as_mut().expect("game is present");
+                match game.next_decision() {
+                    Some(next) if expose_next => {
+                        Ok(NextOutcome::Decision(EncodedSnapshot::capture(
+                            &next,
+                            make_decision_id(self.generation, self.sequence),
+                        )))
+                    }
+                    Some(_) => Ok(NextOutcome::Unexposed),
+                    None => game
+                        .result()
+                        .copied()
+                        .map(NextOutcome::Terminal)
+                        .ok_or(NativeError::MissingTerminalResult),
+                }
+            })
+            .map_err(NativeError::into_py_err)?;
+        self.expose(py, outcome)
     }
 }
 
@@ -240,8 +280,7 @@ impl Env {
             decision_limit,
             generation: 0,
             seed: 0,
-            sequence: 0,
-            accepted: 0,
+            sequence: DECISION_ID_FIRST_SEQUENCE,
             pending: None,
             counters: GameCounters::default(),
             teacher_cache: HeuristicCache::default(),
@@ -261,41 +300,9 @@ impl Env {
     /// becomes stale. A failed reset leaves the previous game untouched.
     #[pyo3(signature = (seed))]
     fn reset(&mut self, py: Python<'_>, seed: u64) -> PyResult<Decision> {
-        if self.decision_limit == 0 {
-            return Err(limit_error(seed, self.decision_limit, 0, None));
-        }
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| PyRuntimeError::new_err("environment reset generation exhausted"))?;
-
-        let (game, snapshot) = py
-            .allow_threads(|| {
-                let mut game = Game::new(seed);
-                let first = game
-                    .next_decision()
-                    .ok_or(NativeError::MissingOpeningDecision)?;
-                let snapshot = EncodedSnapshot::capture(
-                    &first,
-                    make_decision_id(generation, DECISION_ID_FIRST_SEQUENCE),
-                );
-                Ok::<_, NativeError>((game, snapshot))
-            })
-            .map_err(NativeError::into_py_err)?;
-
-        let (pending, decision) = snapshot.into_python(py);
-
-        // Replace (and thereby drop) any prior game only after the new opening
-        // snapshot succeeds, keeping a failed reset from discarding old state.
-        let previous = self.game.replace(game);
-        drop(previous);
-        self.generation = generation;
-        self.seed = seed;
-        self.sequence = DECISION_ID_FIRST_SEQUENCE;
-        self.accepted = 0;
-        self.counters = GameCounters::default();
-        self.pending = Some(pending);
-        Ok(decision)
+        Ok(self
+            .reset_game(py, seed, true)?
+            .expect("opening snapshot requested"))
     }
 
     /// Starts a fresh seeded game without encoding the opening decision.
@@ -305,32 +312,7 @@ impl Env {
     /// A failed reset leaves the previous game untouched.
     #[pyo3(signature = (seed))]
     fn reset_fast(&mut self, py: Python<'_>, seed: u64) -> PyResult<()> {
-        if self.decision_limit == 0 {
-            return Err(limit_error(seed, self.decision_limit, 0, None));
-        }
-        let generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| PyRuntimeError::new_err("environment reset generation exhausted"))?;
-
-        let game = py
-            .allow_threads(|| {
-                let mut game = Game::new(seed);
-                if game.next_decision().is_none() {
-                    return Err(NativeError::MissingOpeningDecision);
-                }
-                Ok(game)
-            })
-            .map_err(NativeError::into_py_err)?;
-
-        let previous = self.game.replace(game);
-        drop(previous);
-        self.generation = generation;
-        self.seed = seed;
-        self.sequence = DECISION_ID_FIRST_SEQUENCE;
-        self.accepted = 0;
-        self.counters = GameCounters::default();
-        self.pending = None;
+        self.reset_game(py, seed, false)?;
         Ok(())
     }
 
@@ -346,44 +328,7 @@ impl Env {
         decision_id: u64,
         candidate_index: usize,
     ) -> PyResult<Py<PyAny>> {
-        let (seat, stage, action, forced) = self.validate_pending(decision_id, candidate_index)?;
-        let outcome = py
-            .allow_threads(|| {
-                self.apply_validated_action(
-                    decision_id,
-                    candidate_index,
-                    seat,
-                    stage,
-                    action,
-                    forced,
-                )?;
-                let game = self.game.as_mut().expect("game is present");
-                match game.next_decision() {
-                    None => {
-                        let result = *game.result().ok_or(NativeError::MissingTerminalResult)?;
-                        Ok(NextOutcome::Terminal(result))
-                    }
-                    Some(next) => {
-                        let snapshot = EncodedSnapshot::capture(
-                            &next,
-                            make_decision_id(self.generation, self.sequence),
-                        );
-                        Ok(NextOutcome::Decision(snapshot))
-                    }
-                }
-            })
-            .map_err(NativeError::into_py_err)?;
-
-        match outcome {
-            NextOutcome::Terminal(result) => {
-                terminal_object(py, self.seed, self.accepted, &result, self.counters)
-            }
-            NextOutcome::Decision(snapshot) => {
-                let (pending, decision) = snapshot.into_python(py);
-                self.pending = Some(pending);
-                Ok(Py::new(py, decision)?.into_any())
-            }
-        }
+        self.commit_pending(py, decision_id, candidate_index, true)
     }
 
     /// Commits one cached canonical action without encoding the next decision
@@ -399,31 +344,7 @@ impl Env {
         decision_id: u64,
         candidate_index: usize,
     ) -> PyResult<Py<PyAny>> {
-        let (seat, stage, action, forced) = self.validate_pending(decision_id, candidate_index)?;
-        let terminal = py
-            .allow_threads(|| {
-                self.apply_validated_action(
-                    decision_id,
-                    candidate_index,
-                    seat,
-                    stage,
-                    action,
-                    forced,
-                )?;
-                let game = self.game.as_mut().expect("game is present");
-                if game.next_decision().is_none() {
-                    let result = *game.result().ok_or(NativeError::MissingTerminalResult)?;
-                    Ok(Some(result))
-                } else {
-                    Ok(None)
-                }
-            })
-            .map_err(NativeError::into_py_err)?;
-
-        match terminal {
-            Some(result) => terminal_object(py, self.seed, self.accepted, &result, self.counters),
-            None => Ok(py.None()),
-        }
+        self.commit_pending(py, decision_id, candidate_index, false)
     }
 
     /// Advances through forced single-candidate turns and native Teacher turns
@@ -446,16 +367,7 @@ impl Env {
                 "teacher_mask {teacher_mask} must fit in four seat bits (0..=15)"
             )));
         }
-        let Some(game) = self.game.as_ref() else {
-            return Err(EnvironmentStateError::new_err(
-                "environment has no active game; call reset(seed) first",
-            ));
-        };
-        if game.result().is_some() {
-            return Err(EnvironmentStateError::new_err(
-                "game is terminal; call reset(seed) to start another game",
-            ));
-        }
+        self.check_active()?;
         if self.pending.is_some() {
             return Err(EnvironmentStateError::new_err(
                 "game already has a pending decision; call step or commit first",
@@ -470,87 +382,46 @@ impl Env {
             .allow_threads(|| {
                 let mut teacher = HeuristicPolicy::with_cache(cache);
                 loop {
+                    let accepted = self.accepted();
                     let game = self.game.as_mut().expect("game is present");
                     let Some(decision) = game.next_decision() else {
-                        let result = *game.result().ok_or(NativeError::MissingTerminalResult)?;
-                        return Ok(NextOutcome::Terminal(result));
+                        return game
+                            .result()
+                            .copied()
+                            .map(NextOutcome::Terminal)
+                            .ok_or(NativeError::MissingTerminalResult);
                     };
                     let decision_id = make_decision_id(self.generation, self.sequence);
-                    if self.accepted >= self.decision_limit {
+                    if accepted >= self.decision_limit {
                         return Err(NativeError::Limit {
                             seed: self.seed,
                             limit: self.decision_limit,
-                            accepted: self.accepted,
+                            accepted,
                             decision_id,
                         });
                     }
                     let seat = decision.seat;
-                    let seat_idx = seat.index();
                     let stage = stage_id(decision.observation.stage);
-
                     if let Some(sole) = sole_action(&decision) {
-                        game.submit(seat, sole).map_err(|error| {
-                            NativeError::Rule(format!(
-                                "game rejected forced candidate for decision {decision_id} \
-                                 (seed {}, accepted {}): {error}",
-                                self.seed, self.accepted
-                            ))
-                        })?;
-                        self.accepted += 1;
-                        self.sequence =
-                            self.sequence
-                                .checked_add(1)
-                                .ok_or(NativeError::SequenceExhausted {
-                                    seed: self.seed,
-                                    accepted: self.accepted,
-                                })?;
-                        self.counters.record_decision(seat_idx, stage, &sole, true);
+                        self.submit(seat, stage, sole, true)?;
                         continue;
                     }
-
-                    if (teacher_mask & (1u8 << seat_idx)) != 0 {
-                        let (action, elapsed) = if measure_teacher {
-                            let started = Instant::now();
-                            let chosen = canonicalize(teacher.choose(&decision));
-                            (chosen, started.elapsed().as_secs_f64())
-                        } else {
-                            (canonicalize(teacher.choose(&decision)), 0.0)
-                        };
-                        game.submit(seat, action).map_err(|error| {
-                            NativeError::Rule(format!(
-                                "game rejected native teacher action {action:?} for decision \
-                                 {decision_id} (seed {}, accepted {}): {error}",
-                                self.seed, self.accepted
-                            ))
-                        })?;
-                        self.accepted += 1;
-                        self.sequence =
-                            self.sequence
-                                .checked_add(1)
-                                .ok_or(NativeError::SequenceExhausted {
-                                    seed: self.seed,
-                                    accepted: self.accepted,
-                                })?;
-                        self.counters.record_teacher(seat_idx, elapsed);
+                    if (teacher_mask & (1 << seat.index())) != 0 {
+                        let started = measure_teacher.then(Instant::now);
+                        let action = canonicalize(teacher.choose(&decision));
+                        let elapsed = started.map_or(0.0, |start| start.elapsed().as_secs_f64());
+                        self.submit(seat, stage, action, false)?;
+                        self.counters.record_teacher(seat.index(), elapsed);
                         continue;
                     }
-
-                    let snapshot = EncodedSnapshot::capture(&decision, decision_id);
-                    return Ok(NextOutcome::Decision(snapshot));
+                    return Ok(NextOutcome::Decision(EncodedSnapshot::capture(
+                        &decision,
+                        decision_id,
+                    )));
                 }
             })
             .map_err(NativeError::into_py_err)?;
-
-        match outcome {
-            NextOutcome::Terminal(result) => {
-                terminal_object(py, self.seed, self.accepted, &result, self.counters)
-            }
-            NextOutcome::Decision(snapshot) => {
-                let (pending, decision) = snapshot.into_python(py);
-                self.pending = Some(pending);
-                Ok(Py::new(py, decision)?.into_any())
-            }
-        }
+        self.expose(py, outcome)
     }
 
     /// Returns the teacher's canonical candidate index for the current pending
@@ -569,16 +440,7 @@ impl Env {
             Some(cache) => cache.borrow(py).inner.clone(),
             None => self.teacher_cache.clone(),
         };
-        let Some(game) = self.game.as_ref() else {
-            return Err(EnvironmentStateError::new_err(
-                "environment has no active game; call reset(seed) first",
-            ));
-        };
-        if game.result().is_some() {
-            return Err(EnvironmentStateError::new_err(
-                "game is terminal; call reset(seed) to start another game",
-            ));
-        }
+        self.check_active()?;
         if self.pending.is_none() {
             return Err(EnvironmentStateError::new_err(
                 "game has no pending decision",
@@ -601,7 +463,9 @@ impl Env {
                     NativeError::Rule(format!(
                         "teacher action {action:?} is not a candidate of decision {} \
                          (seed {}, accepted {})",
-                        pending.decision_id, self.seed, self.accepted
+                        pending.decision_id,
+                        self.seed,
+                        self.accepted()
                     ))
                 })
         })
@@ -614,7 +478,7 @@ impl Env {
             self.game.is_some(),
             self.decision_limit,
             self.seed,
-            self.accepted
+            self.accepted()
         )
     }
 }
@@ -636,8 +500,7 @@ pub(super) fn make_decision_id(generation: u32, sequence: u32) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::sole_action;
-    use sichuan_mahjong_neural::encoding::encode;
+    use sichuan_mahjong_neural::encoding::{encode, sole_action};
     use sichuan_mahjong_sim::policy::{HeuristicPolicy, Policy};
     use sichuan_mahjong_sim::{
         Action, Decision, DecisionStage, ExchangeDirection, Game, Hand, LegalActions, Observation,

@@ -103,7 +103,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use candidates::canonicalize;
+pub use candidates::{canonicalize, sole_action};
 pub use schema::{
     ActionFeatures, Candidate, ContextFeatures, MeldSlot, PlayerFeatures, ResponseFeatures,
     StateFeatures, ACTION_WIDTH, ENCODING_VERSION, MELD_SLOTS, STATE_WIDTH,

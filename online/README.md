@@ -114,12 +114,13 @@ print(pending.scores)
 
 Each handle owns one game. `reset(seed)` starts a fresh game and returns a
 `Decision`; `step(id, index)` commits one cached canonical action and returns
-the next decision or terminal result. Fast-forward callers may separate
-submission and progression with `reset_fast(seed)`, `commit(id, index)` and
-`advance(teacher_mask, cache=None, measure_teacher=False)` so forced and native
-Teacher turns run in Rust without encoding or NumPy allocation. All stages and
-forced choices are explicit; one seat winning does not end play. Reset after
-termination is explicit.
+the next decision or terminal result, exposing even single-candidate choices.
+For fast-forward, start with `reset_fast(seed)`, then call
+`advance(teacher_mask, cache=None, measure_teacher=False)`. Bit `1 << seat`
+marks a native Teacher seat. `advance` runs forced and Teacher turns without
+encoding them, returning the next selector decision or settlement. Submit that
+decision with `commit(id, index)` and call `advance` again only if `commit`
+returns `None` rather than a terminal. Play continues after the first winner.
 
 A `Decision` exposes `decision_id`, `actor_seat`, `stage`, `candidate_count`,
 `state` and `candidate_features`. State shape is `(1013,)`; candidates have shape
@@ -198,11 +199,11 @@ again. Either schedule validates every round choice before the first round step.
 metadata and pre-action request after a successful step. The request carries
 the same owned snapshot seen by the selector. Forced events have empty
 metadata. Alternatively, `on_selector_decision(event)` receives only accepted
-non-forced selector decisions (mutually exclusive with `on_decision`), allowing
-`schedule="fast_forward"` on the native `Env` (with `trace=False`) to advance
-forced and native Teacher turns inside Rust while populating aggregated forced
-stage and action-kind counts on `GameResult`. Observers may retain snapshots and
-metadata. `on_terminal(game)` runs after the last accepted event and before
+non-forced ordinary selector choices and cannot be combined with `on_decision`.
+On the native `Env`, `fast_forward` runs forced and Teacher turns inside Rust
+when neither `on_decision` nor tracing is enabled. Native games provide
+per-seat forced stage and action-kind totals on `GameResult` under either
+schedule. Observers may retain snapshots and metadata. `on_terminal(game)` runs after the last accepted event and before
 refill. Callbacks are synchronous and must leave execution and policy state
 alone. Results contain validated settlement and per-seat counts in plan order.
 `trace=True` adds scalar decision entries. `diagnostics=True` adds accepted and

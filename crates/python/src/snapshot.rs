@@ -9,23 +9,18 @@ use sichuan_mahjong_neural::encoding::{
 };
 use sichuan_mahjong_sim::{Action, Decision as GameDecision, EndReason, GameResult};
 
-pub(super) const STAGE_COUNT: usize = 5;
-pub(super) const ACTION_KIND_COUNT: usize = 9;
-
-const _: () = {
-    assert!(ACTION_KIND_NAMES.len() == ACTION_KIND_COUNT);
-};
+const STAGE_COUNT: usize = 5;
+const ACTION_KIND_COUNT: usize = ACTION_KIND_NAMES.len();
 
 /// Per-seat decision, forced-breakdown, and native-teacher counters owned by
 /// one [`Env`](crate::env::Env) across a single game.
 #[derive(Clone, Copy, Default)]
 pub(super) struct GameCounters {
-    pub(super) decisions_by_seat: [u64; 4],
-    pub(super) forced_by_seat: [u64; 4],
-    pub(super) teacher_queries_by_seat: [u64; 4],
-    pub(super) teacher_seconds_by_seat: [f64; 4],
-    pub(super) forced_stages_by_seat: [[u64; STAGE_COUNT]; 4],
-    pub(super) forced_action_kinds_by_seat: [[u64; ACTION_KIND_COUNT]; 4],
+    decisions_by_seat: [u64; 4],
+    teacher_queries_by_seat: [u64; 4],
+    teacher_seconds_by_seat: [f64; 4],
+    forced_stages_by_seat: [[u64; STAGE_COUNT]; 4],
+    forced_action_kinds_by_seat: [[u64; ACTION_KIND_COUNT]; 4],
 }
 
 impl GameCounters {
@@ -38,14 +33,12 @@ impl GameCounters {
     ) {
         self.decisions_by_seat[seat] += 1;
         if forced {
-            self.forced_by_seat[seat] += 1;
             self.forced_stages_by_seat[seat][usize::from(stage)] += 1;
             self.forced_action_kinds_by_seat[seat][usize::from(action_kind_id(action))] += 1;
         }
     }
 
     pub(super) fn record_teacher(&mut self, seat: usize, elapsed_seconds: f64) {
-        self.decisions_by_seat[seat] += 1;
         self.teacher_queries_by_seat[seat] += 1;
         self.teacher_seconds_by_seat[seat] += elapsed_seconds;
     }
@@ -210,8 +203,11 @@ impl Terminal {
     /// Forced single-candidate decisions by seat.
     #[getter]
     fn forced_by_seat(&self) -> (u64, u64, u64, u64) {
-        let f = self.counters.forced_by_seat;
-        (f[0], f[1], f[2], f[3])
+        let [a, b, c, d] = self
+            .counters
+            .forced_stages_by_seat
+            .map(|row| row.iter().sum());
+        (a, b, c, d)
     }
 
     /// Non-forced native teacher decisions resolved inside `advance`, by seat.

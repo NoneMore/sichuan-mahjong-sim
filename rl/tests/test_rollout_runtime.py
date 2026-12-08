@@ -267,3 +267,9 @@ def test_host_padder_native_decisions_match_reference():
     assert not bucketed.mask[:3, max(counts) :].any()
     assert bucketed.mask[3:, 0].all()
     assert not bucketed.mask[3:, 1:].any()
+
+    # A truncated native snapshot must not broadcast its sole row to every candidate.
+    assert counts[0] > 1
+    decisions[0].candidate_features.resize((1, 39), refcheck=False)
+    with pytest.raises(ValueError, match="candidate shape"):
+        padder.pad(decisions, counts, (len(decisions), max(counts)))

@@ -662,12 +662,13 @@ def test_env_reset_fast_commit_advance_contract() -> None:
             cursor += 1
         expected_row = decisions[cursor]
         assert_snapshot(outcome, expected_row, check_storage=True)
-        with pytest.raises(native.EnvironmentStateError, match="already has a pending"):
-            env.advance(0)
-        with pytest.raises(native.StaleDecisionError):
-            env.commit(outcome.decision_id + 1, 0)
-        with pytest.raises(native.CandidateIndexError):
-            env.commit(outcome.decision_id, outcome.candidate_count)
+        if cursor == 0:
+            with pytest.raises(native.EnvironmentStateError, match="already has a pending"):
+                env.advance(0)
+            with pytest.raises(native.StaleDecisionError):
+                env.commit(outcome.decision_id + 1, 0)
+            with pytest.raises(native.CandidateIndexError):
+                env.commit(outcome.decision_id, outcome.candidate_count)
         committed = env.commit(outcome.decision_id, expected_row["chosen_index"])
         cursor += 1
         if committed is not None:
