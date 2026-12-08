@@ -24,6 +24,7 @@ from mahjong_rl import (
     run,
 )
 from mahjong_rl.config import U64_MAX, TrainConfig
+from mahjong_rl.history import DIAGNOSTICS_LOG, GAMES_DIR, games_shard_name
 from mahjong_rl.planning import Snapshot
 from mahjong_rl.recovery import COMMIT_NAME, SNAPSHOT_DIR, read_commit, write_commit
 
@@ -70,15 +71,21 @@ def verify_pool(directory, commit):
         assert hashlib.sha256(path.read_bytes()).hexdigest() == snapshot.sha256
 
 
-def logical_state(commit):
+def logical_state(commit, directory=None):
     value = deepcopy(commit)
     value.pop("budget_extensions")
     for entry in value["pool"]:
         entry.pop("sha256")
-    for iteration in value["iterations"]:
-        for game in iteration["games"]:
-            if game["opponent"] is not None:
-                game["opponent"].pop("sha256")
+    history = value["history"]
+    for key in ("diagnostics_sha256", "games_chain_sha256", "last_games_sha256"):
+        history.pop(key)
+    if directory is not None:
+        full = run.status(directory, include_games=True)["iterations"]
+        for iteration in full:
+            for game in iteration["games"]:
+                if game["opponent"] is not None:
+                    game["opponent"].pop("sha256")
+        value["iterations"] = full
     return value
 
 
@@ -148,13 +155,20 @@ def test_atomic_replay_after_optimizer_and_snapshot_publication(
         entry["publication_index"] for entry in read_commit(interrupted)["pool"]
     ] == [0]
     assert len(list((interrupted / SNAPSHOT_DIR).glob("*.pt"))) == 2
+    assert (interrupted / GAMES_DIR / games_shard_name(2)).is_file()
+    assert (interrupted / DIAGNOSTICS_LOG).stat().st_size > boundary["history"][
+        "diagnostics_bytes"
+    ]
+    pre_resume = run.status(interrupted, include_games=True)
+    assert len(pre_resume["iterations"]) == 1
     run.resume(interrupted)
     replay = read_commit(interrupted)
     assert traces == [warmup_trace, ppo_trace, ppo_trace]
     verify_pool(control, control_state)
     verify_pool(interrupted, replay)
-    equal(logical_state(control_state), logical_state(replay))
-    assert replay["iterations"][0]["games"][0]["opponent"]["publication_index"] == 0
+    equal(logical_state(control_state, control), logical_state(replay, interrupted))
+    replay_full = run.status(interrupted, include_games=True)
+    assert replay_full["iterations"][0]["games"][0]["opponent"]["publication_index"] == 0
     assert replay["pool"][0]["publication_index"] == 1
     assert (
         interrupted / SNAPSHOT_DIR / Snapshot(**boundary["pool"][0]).filename
@@ -194,7 +208,7 @@ def test_nonfinite_adam_state_preserves_ppo_boundary(
     run.resume(control)
     actual = read_commit(interrupted)
     verify_pool(interrupted, actual)
-    equal(logical_state(read_commit(control)), logical_state(actual))
+    equal(logical_state(read_commit(control), control), logical_state(actual, interrupted))
 
 
 @CUDA
@@ -326,7 +340,7 @@ def test_resume_without_graphs_after_capture_failure(
     committed = read_commit(directory)
     assert committed["config"] == config.to_dict()
     assert committed["progress"]["ppo"] == config.ppo_iterations
-    assert committed["iterations"][-1]["diagnostics"]["cuda_graphs_disabled"] is True
+    assert committed["last_diagnostics"]["cuda_graphs_disabled"] is True
     verify_pool(directory, committed)
 
 
@@ -379,7 +393,7 @@ def test_exhausted_extension_matches_uninterrupted_longer_budget(
     control = read_commit(long)
     verify_pool(long, control)
     verify_pool(short, final)
-    equal(logical_state(control), logical_state(final))
+    equal(logical_state(control, long), logical_state(final, short))
     assert len(list((short / SNAPSHOT_DIR).glob("*.pt"))) == 2
 
 
@@ -486,7 +500,8 @@ def test_rejects_incompatible_checkpoints_and_execution_failure_is_uncommitted(
     directory = tmp_path / "limit"
     with pytest.raises(ExecutionError, match="decision limit"):
         run.train(bc_checkpoint, directory, config=replace(small_run, decision_limit=1))
-    assert run.status(directory)["iterations"] == []
+    assert run.status(directory)["progress"]["version"] == 0
+    assert run.status(directory, include_diagnostics=True)["iterations"] == []
 
 
 def test_warmup_ordinals_and_an_exhausted_seed_cursor(
@@ -512,9 +527,10 @@ def test_warmup_ordinals_and_an_exhausted_seed_cursor(
     )
     assert opt["critic_updates"] == opt["minibatches"] > 0
     assert opt["critic_step_seconds"] > 0
+    second_diag = run.status(warmup_only, include_diagnostics=True)["iterations"]
     assert [
         (i["diagnostics"]["phase"], i["diagnostics"]["collection_version"])
-        for i in second["iterations"]
+        for i in second_diag
     ] == [
         ("warmup", 1),
         ("warmup", 2),
@@ -530,7 +546,9 @@ def test_warmup_ordinals_and_an_exhausted_seed_cursor(
         iteration_limit=1,
     )
     last = read_commit(exhausted)
-    assert last["iterations"][0]["games"][0]["seed"] == "ffffffffffffffff"
+    last_full = run.status(exhausted, include_games=True)
+    assert last["history"]["last_seed"] == "ffffffffffffffff"
+    assert last_full["iterations"][0]["games"][0]["seed"] == "ffffffffffffffff"
     assert last["progress"]["seed_cursor"] is None
     with pytest.raises(ValueError, match="train seed cursor exhausted"):
         run.resume(exhausted)
@@ -639,8 +657,11 @@ def test_profile_window_and_replay_equivalence(
     assert cli.main(args) == 0
     expected, actual = read_commit(control), read_commit(profiled)
     assert traces == expected_traces
-    equal(logical_state(expected), logical_state(read_commit(timing_only)))
-    equal(logical_state(expected), logical_state(actual))
+    equal(
+        logical_state(expected, control),
+        logical_state(read_commit(timing_only), timing_only),
+    )
+    equal(logical_state(expected, control), logical_state(actual, profiled))
     verify_pool(profiled, actual)
 
     plan = json.loads((output / "plan.json").read_text(encoding="utf-8"))
@@ -757,8 +778,9 @@ def test_profile_report_failure_preserves_commit(
     plan = json.loads((output / "plan.json").read_text(encoding="utf-8"))
     assert plan["starting_progress"]["version"] == 0
     assert plan["starting_pool"] == warmup["pool"]
+    warmup_iter = run.status(directory, include_games=True)["iterations"][0]
     run.resume(directory)
-    assert read_commit(directory)["iterations"][0] == warmup["iterations"][0]
+    assert run.status(directory, include_games=True)["iterations"][0] == warmup_iter
 
 
 def test_invalid_profile_options_do_not_advance_run(

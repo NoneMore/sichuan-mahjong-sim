@@ -36,11 +36,17 @@ Use one training writer per experiment across VMs. Train locally in
 (`/content/drive/MyDrive/mahjong-colab/scaling/<exp_id>` by default) contains:
 
 - `runtime.tar.gz`: the bootstrap bundle pinned before training.
-- `recovery.tar`: the latest published `rl_last.pt` and `report.json`, with the
-  corresponding RL status, timing records and committed snapshot names. Read
-  diagnostics with `tar -xOf recovery.tar report.json`.
-- `snapshots/`: immutable policies copied before publishing `recovery.tar`.
-  Loose files left by an interrupted copy are not published milestones.
+- `recovery.tar`: the latest published `rl_last.pt`, committed
+  `diagnostics.jsonl`, and lightweight `report.json` (status summary, timing
+  records, and committed snapshot/game shard names). Read status with
+  `tar -xOf recovery.tar report.json` or diagnostics with
+  `tar -xOf recovery.tar diagnostics.jsonl`.
+- `snapshots/`: immutable policies copied incrementally before publishing
+  `recovery.tar`. Loose files left by an interrupted copy are not published
+  milestones.
+- `games/`: immutable per-iteration gzipped game shards copied incrementally
+  before publishing `recovery.tar`. Loose files left by an interrupted copy are
+  ignored on restore and overwritten on later publication.
 - `profiles/` and `eval/`: optional profiles and completed evaluations.
 
 A Drive copy failure leaves the previous recovery point available. If the VM

@@ -150,22 +150,32 @@ both optimizers so the new defaults apply. This does not migrate an existing
 
 ## Recovery and diagnostics
 
-`rl_last.pt` is the RL recovery commit. The initial commit contains the
-BC-initialized Actor, independent Critic and permanent frozen BC reference.
-Later commits contain the updated models and optimizers, RNG and seed cursors,
-snapshot manifest, budget audit and records for every completed iteration.
-`snapshots/` holds immutable v3 opponents, starting with P0. Eviction
-removes an entry from the active manifest while retaining its file.
+`rl_last.pt` is the RL recovery commit (Schema v2). The initial commit contains
+the BC-initialized Actor, independent Critic, permanent frozen BC reference,
+and an empty history anchor. Later commits update models and optimizers, RNG
+and seed cursors, snapshot manifest, budget audit, the latest iteration's
+`last_diagnostics`, and the fixed-size `history` anchor (committed byte offset,
+rolling hashes, and boundary shard metadata). Full per-iteration diagnostics
+are appended to `diagnostics.jsonl`, and complete per-game records are stored
+as immutable gzip-compressed JSONL shards under `games/iter-NNNNNN.jsonl.gz`.
+`snapshots/` holds immutable v3 opponents, starting with P0. Eviction removes
+an entry from the active manifest while retaining its file.
 
-Use one writer per run directory on a local filesystem. A failure before
-the next commit leaves the previous commit authoritative. Resume repeats
-the uncommitted iteration and verifies current source content, dependency
-versions, runtime settings, active snapshot byte hashes and collection cursors
-before starting collection. Rollout scheduling, Optimize mode and optimizer
-settings stay fixed on resume: changing batch shapes or FP32 math can change
-results. The original BC file is unnecessary after initialization.
-Keep CPU thread settings stable across invocations, for example
-`OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` in the environment.
+Use one writer per run directory on a local filesystem. Each iteration writes
+its game shard and appends to `diagnostics.jsonl` before atomically replacing
+`rl_last.pt`, which remains the sole commit point. A failure before that rename
+leaves the previous commit authoritative: read-only commands ignore any
+uncommitted tail or orphan shard, and `resume` verifies current source content,
+dependency versions, runtime settings, active snapshot byte hashes, committed
+history offsets/hashes, and collection cursors before truncating uncommitted
+`diagnostics.jsonl` tails, removing orphan game shards, and repeating the
+uncommitted iteration. Legacy Schema v1 `rl_last.pt` files remain readable for
+`status` and `export`, but `resume` requires Schema v2 and does not migrate v1
+commits. Rollout scheduling, Optimize mode and optimizer settings stay fixed on
+resume: changing batch shapes or FP32 math can change results. The original BC
+file is unnecessary after initialization. Keep CPU thread settings stable across
+invocations, for example `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` in the
+environment.
 
 See the [rollout runtime](mahjong_rl/_rollout_runtime.py)
 for CUDA Graph and history-cache behavior.
@@ -189,14 +199,18 @@ retry after an invalidated capture is unsafe because the CUDA context or
 PyTorch allocator may no longer be usable.
 
 `train` and `resume` print progress and the latest committed diagnostics.
-`status` includes the resolved configuration and all committed iteration and
-game records. Iterations record loss means, pre-clipping gradient norms,
-explained variance, policy divergence, entropy, clipping fraction and learner
-decision counters by mode, stage and action kind, including Hu declines.
-Game records give the split seed in 16-digit hexadecimal, seat assignments,
-the historical policy identity and hash where applicable, final scores,
-terminal reason and forced and eligible decision counts. Undefined metrics
-and PPO-only metrics during warmup appear as JSON `null`.
+`status` returns a lightweight $O(1)$ summary by default (resolved
+configuration, progress, active pool, `last_diagnostics`, `history` anchor, and
+budget extensions) without scanning full history. Pass `--include-diagnostics`
+for per-iteration diagnostics, `--include-games` for per-game records, and
+`--iteration N` or `--from-iteration A --to-iteration B` to query a specific
+1-based iteration or range. Iterations record loss means, pre-clipping gradient
+norms, explained variance, policy divergence, entropy, clipping fraction and
+learner decision counters by mode, stage and action kind, including Hu
+declines. Game records give the split seed in 16-digit hexadecimal, seat
+assignments, the historical policy identity and hash where applicable, final
+scores, terminal reason and forced and eligible decision counts. Undefined
+metrics and PPO-only metrics during warmup appear as JSON `null`.
 
 For local verification after installing the native package and pytest, run
 `python -m pytest rl/tests`. The CPU smoke test includes native collection,

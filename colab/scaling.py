@@ -18,8 +18,11 @@ from pathlib import Path
 
 CONTENT = Path("/content")
 COMMIT = "rl_last.pt"
+DIAGNOSTICS = "diagnostics.jsonl"
+GAMES = "games"
 RECOVERY = "recovery.tar"
 SNAPSHOT = re.compile(r"p(\d+)-([0-9a-f]{64})\.pt")
+GAME_SHARD = re.compile(r"iter-([0-9]{6,})\.jsonl\.gz")
 
 
 def settings() -> tuple[str, Path, Path | None]:
@@ -77,8 +80,44 @@ def cli(module: str, *args, output=subprocess.DEVNULL):
     ).stdout
 
 
-def status(run: Path) -> dict:
-    return json.loads(cli("mahjong_rl", "status", "--run-dir", run, output=subprocess.PIPE))
+def status(run: Path, *extra_args: str) -> dict:
+    return json.loads(
+        cli("mahjong_rl", "status", "--run-dir", run, *extra_args, output=subprocess.PIPE)
+    )
+
+
+def game_shards(run: Path, state: dict) -> list[Path]:
+    if state.get("schema_version") == 1:
+        return []
+    version = state["progress"]["version"]
+    directory = run / GAMES
+    shards = []
+    for ordinal in range(1, version + 1):
+        name = f"iter-{ordinal:06d}.jsonl.gz"
+        path = directory / name
+        if not path.is_file():
+            raise ValueError(f"missing committed game shard {name} in {directory}")
+        shards.append(path)
+    return shards
+
+
+def committed_diagnostics_bytes(run: Path, state: dict) -> bytes | None:
+    if state.get("schema_version") == 1:
+        return None
+    history = state.get("history")
+    if not isinstance(history, dict) or "diagnostics_bytes" not in history:
+        raise ValueError("missing RL history anchor in status report")
+    path = run / DIAGNOSTICS
+    if not path.is_file():
+        raise ValueError(f"missing RL diagnostics log in {run}")
+    committed = history["diagnostics_bytes"]
+    with path.open("rb") as handle:
+        data = handle.read(committed)
+    if len(data) != committed:
+        raise ValueError(f"RL diagnostics log is shorter than committed offset in {run}")
+    if hashlib.sha256(data).hexdigest() != history["diagnostics_sha256"]:
+        raise ValueError(f"RL diagnostics log integrity check failed in {run}")
+    return data
 
 
 def snapshot_index(run: Path, state: dict, published=()) -> dict[int, Path]:
@@ -122,13 +161,40 @@ def write_timing(run: Path, timing: list[dict]) -> None:
     atomic_text(run / "timing.jsonl", "".join(json.dumps(row) + "\n" for row in timing))
 
 
-def read_recovery(drive: Path, restore_to: Path | None = None) -> dict:
+def read_recovery(
+    drive: Path, restore_to: Path | None = None, *, include_diagnostics: bool = False
+) -> dict:
     with tarfile.open(drive / RECOVERY, "r:") as archive:
+        names = set(archive.getnames())
         with archive.extractfile("report.json") as stream:
             report = json.load(stream)
         if restore_to is not None:
             with archive.extractfile(COMMIT) as stream, (restore_to / COMMIT).open("wb") as target:
                 shutil.copyfileobj(stream, target)
+            if DIAGNOSTICS in names:
+                with (
+                    archive.extractfile(DIAGNOSTICS) as stream,
+                    (restore_to / DIAGNOSTICS).open("wb") as target,
+                ):
+                    shutil.copyfileobj(stream, target)
+        if include_diagnostics:
+            if DIAGNOSTICS in names:
+                with archive.extractfile(DIAGNOSTICS) as stream:
+                    raw_bytes = stream.read()
+                history = report["status"].get("history")
+                if isinstance(history, dict) and "diagnostics_sha256" in history:
+                    if (
+                        len(raw_bytes) != history["diagnostics_bytes"]
+                        or hashlib.sha256(raw_bytes).hexdigest() != history["diagnostics_sha256"]
+                    ):
+                        raise ValueError(f"corrupted {DIAGNOSTICS} in {drive / RECOVERY}")
+                report["iterations"] = [
+                    {"diagnostics": json.loads(line)["diagnostics"]}
+                    for line in raw_bytes.decode("utf-8").splitlines()
+                    if line
+                ]
+            else:
+                report["iterations"] = report["status"].get("iterations", [])
     return report
 
 
@@ -145,6 +211,12 @@ def restore_run(run: Path, drive: Path) -> dict:
             if not SNAPSHOT.fullmatch(name):
                 raise ValueError(f"invalid published snapshot name: {name!r}")
             shutil.copyfile(drive / "snapshots" / name, staged / "snapshots" / name)
+        if report["status"].get("schema_version") != 1:
+            (staged / GAMES).mkdir()
+            for name in report.get("games", ()):
+                if not GAME_SHARD.fullmatch(name):
+                    raise ValueError(f"invalid published game shard name: {name!r}")
+                shutil.copyfile(drive / GAMES / name, staged / GAMES / name)
         write_timing(staged, report["timing"])
         if run.is_dir():
             run.rmdir()
@@ -159,15 +231,34 @@ def publish_run(run: Path, drive: Path, state: dict, timing: list[dict], previou
         target = drive / "snapshots" / source.name
         if not target.is_file():
             atomic_copy(source, target)
-    report = {"status": state, "timing": timing, "snapshots": [p.name for p in snapshots.values()]}
-    # Only the archive publishes a new recovery point; loose Drive snapshots are not authoritative.
+    shards = game_shards(run, state)
+    published_games = len(previous.get("games", ())) if previous is not None else 0
+    for ordinal, source in enumerate(shards, 1):
+        target = drive / GAMES / source.name
+        # Already-published shards are immutable; newer indices overwrite any loose failed-publish copy.
+        if ordinal > published_games or not target.is_file():
+            atomic_copy(source, target)
+    diagnostics_bytes = committed_diagnostics_bytes(run, state)
+    report = {
+        "status": state,
+        "timing": timing,
+        "snapshots": [p.name for p in snapshots.values()],
+        "games": [p.name for p in shards],
+    }
+    # Only the archive publishes a new recovery point; loose Drive snapshots/games are not authoritative.
     with tempfile.TemporaryDirectory(dir=drive) as temp:
         work = Path(temp)
         metadata = work / "report.json"
         metadata.write_text(document(report), encoding="utf-8")
+        diagnostics_staged = None
+        if diagnostics_bytes is not None:
+            diagnostics_staged = work / DIAGNOSTICS
+            diagnostics_staged.write_bytes(diagnostics_bytes)
         with tarfile.open(work / RECOVERY, "w:") as archive:
             archive.add(metadata, arcname=metadata.name)
             archive.add(run / COMMIT, arcname=COMMIT)
+            if diagnostics_staged is not None:
+                archive.add(diagnostics_staged, arcname=DIAGNOSTICS)
         (work / RECOVERY).replace(drive / RECOVERY)
     return report
 
@@ -442,15 +533,17 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
     if drive is not None:
         if not (drive / RECOVERY).is_file():
             raise ValueError(f"no published recovery at {drive / RECOVERY}")
-        report = read_recovery(drive)
-        state, timing = report["status"], report["timing"]
+        report = read_recovery(drive, include_diagnostics=True)
+        state, timing, iterations = report["status"], report["timing"], report["iterations"]
         interval = state["config"]["publication_interval"]
         snapshots = {
             int(SNAPSHOT.fullmatch(name)[1]) * interval: drive / "snapshots" / name
             for name in report["snapshots"]
         }
     else:
-        state, timing = status(run), read_timing(run)
+        state = status(run, "--include-diagnostics")
+        timing = read_timing(run)
+        iterations = state["iterations"]
         snapshots = snapshot_index(run, state)
     milestones, pairs = selection(set(snapshots))
     split = os.environ.get("MAHJONG_EVAL_SPLIT", "validation").strip()
@@ -502,7 +595,7 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
             summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
             gain = gains[f"p{ppo}"]["gain_vs_baseline"] if ppo else {"mean": 0.0}
             hours = gpu_hours(ppo, warmup, timing) if cuda_training else None
-            diag = state["iterations"][warmup + ppo - 1]["diagnostics"] if ppo else {}
+            diag = iterations[warmup + ppo - 1]["diagnostics"] if ppo else {}
             rows.append({
                 "ppo_iteration": ppo, "checkpoint": snapshots[ppo].name, "gpu_hours": hours,
                 "vs_teacher_mean": summary["neural_mean"], "vs_teacher_se": summary["neural_mean_se"],
