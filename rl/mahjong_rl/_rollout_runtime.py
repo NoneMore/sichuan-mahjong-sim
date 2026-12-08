@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+import sys
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -52,6 +53,7 @@ class _HostPadder:
     def __init__(self, device: torch.device) -> None:
         self.device = device
         self._rows = self._columns = 0
+        self._mask_table: np.ndarray | None = None
 
     def pad(
         self,
@@ -74,30 +76,40 @@ class _HostPadder:
                 -1, CANDIDATE_WIDTH
             )
             self._mask = self._storage.mask.numpy().reshape(-1)
+            self._mask_table = np.tril(
+                np.ones((self._columns + 1, self._columns), dtype=np.bool_), k=-1
+            )
 
         # Keep the active layout contiguous at the true batch width. Using a
         # strided view of the capacity would change the eager transfer/GEMM layout.
+        n = len(counts)
         features = self._candidates[: rows * columns].reshape(rows, columns, -1)
         mask = self._mask[: rows * columns].reshape(rows, columns)
-        for row, (decision, count) in enumerate(zip(decisions, counts, strict=True)):
-            state, candidates = decision.state, decision.candidate_features
-            if state.shape != (STATE_WIDTH,) or candidates.shape != (
-                count,
-                CANDIDATE_WIDTH,
-            ):
-                raise ValueError("invalid rollout state or candidate shape")
-            np.copyto(self._states[row], state, casting="no")
-            np.copyto(features[row, :count], candidates, casting="no")
-            features[row, count:] = 0
-            mask[row, :count] = True
-            mask[row, count:] = False
-        if len(counts) < rows:
+        features.fill(0.0)
+        native_mod = sys.modules.get("mahjong_eval._native")
+        native_cls = None if native_mod is None else native_mod.Decision
+        if native_cls is not None and all(type(d) is native_cls for d in decisions):
+            np.stack([d.state for d in decisions], out=self._states[:n])
+            for row, (decision, count) in enumerate(zip(decisions, counts, strict=True)):
+                features[row, :count] = decision.candidate_features
+        else:
+            for row, (decision, count) in enumerate(zip(decisions, counts, strict=True)):
+                state, candidates = decision.state, decision.candidate_features
+                if state.shape != (STATE_WIDTH,) or candidates.shape != (
+                    count,
+                    CANDIDATE_WIDTH,
+                ):
+                    raise ValueError("invalid rollout state or candidate shape")
+                np.copyto(self._states[row], state, casting="no")
+                np.copyto(features[row, :count], candidates, casting="no")
+        assert self._mask_table is not None
+        mask[:n] = self._mask_table[counts, :columns]
+        if n < rows:
             # Dummy rows need one legal candidate for log-softmax. They never
             # participate in finiteness checks, sampling or readback.
-            self._states[len(counts) : rows] = 0
-            features[len(counts) :] = 0
-            mask[len(counts) :] = False
-            mask[len(counts) :, 0] = True
+            self._states[n:rows] = 0
+            mask[n:rows] = False
+            mask[n:rows, 0] = True
         storage = self._storage
         return DecisionInputs(
             storage.states[:rows],

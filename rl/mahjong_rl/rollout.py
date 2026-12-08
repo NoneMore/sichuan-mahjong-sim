@@ -13,6 +13,7 @@ import numpy as np
 import torch
 from mahjong_bc.constants import (
     ACTION_KIND_NAMES,
+    ACTION_KIND_WIDTH,
     CANDIDATE_WIDTH,
     STAGE_NAMES,
     STATE_WIDTH,
@@ -47,7 +48,7 @@ def decision_key(request: DecisionRequest) -> tuple[str, int, int]:
     return request.game_id, request.seat, request.decision.decision_id
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Behavior:
     key: tuple[str, int, int]
     version: int
@@ -84,10 +85,21 @@ class LearnerSelector:
             indices, logs, values = self._runtime.sample_learner(
                 requests, self.profiler
             )
+        version = self.version
         return [
             Choice(
                 index,
-                Behavior(decision_key(request), self.version, index, log_prob, value),
+                Behavior(
+                    (
+                        request.game_id,
+                        request.decision.actor_seat,
+                        request.decision.decision_id,
+                    ),
+                    version,
+                    index,
+                    log_prob,
+                    value,
+                ),
             )
             for request, index, log_prob, value in zip(
                 requests, indices, logs, values, strict=True
@@ -120,7 +132,7 @@ class LearnerSelector:
             return indices.squeeze(1).tolist(), selected.tolist(), values.tolist()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Step:
     state: np.ndarray
     candidate_features: np.ndarray
@@ -128,13 +140,13 @@ class Step:
     behavior: Behavior
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Trajectory:
     steps: tuple[Step, ...]
     terminal_reward: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Rollout:
     version: int
     trajectories: tuple[Trajectory, ...]
@@ -144,12 +156,20 @@ class Rollout:
 
 class Collector:
     def __init__(
-        self, version: int, phase: str, *, forced_from_terminal: bool = False
+        self,
+        version: int,
+        phase: str,
+        *,
+        forced_from_terminal: bool = False,
+        trusted_native: bool = False,
     ) -> None:
         self.version = version
         self.phase = phase
         self._forced_from_terminal = forced_from_terminal
+        self._native_decision_type = mahjong_eval.Decision if trusted_native else None
         self.steps: dict[tuple[str, int], list[Step]] = {}
+        self._trusted_steps: list[Step] = []
+        self._trusted_eligible_stages = [0] * len(STAGE_NAMES)
         self.stages = {
             category: dict.fromkeys(STAGE_NAMES, 0)
             for category in ("eligible", "forced")
@@ -162,15 +182,64 @@ class Collector:
         self.hu_declines = 0
 
     def accept(self, event: AcceptedDecision) -> None:
-        request, index = event.request, event.index
+        request = event.request
         if request.policy_id != LEARNER:
             return
-        if event.forced and self._forced_from_terminal:
-            raise ValueError(
-                "unexpected forced decision when aggregating forced stats from terminal"
-            )
+        index = event.index
+        if event.forced:
+            if self._forced_from_terminal:
+                raise ValueError(
+                    "unexpected forced decision when aggregating forced stats from terminal"
+                )
+            decision = request.decision
+            features = decision.candidate_features
+            stage = decision.stage
+            if features.shape != (
+                decision.candidate_count,
+                CANDIDATE_WIDTH,
+            ) or not 0 <= stage < len(STAGE_NAMES):
+                raise ValueError("learner decision candidate shape or stage is invalid")
+            kind = derive_target_kind(features, index)
+            self.stages["forced"][STAGE_NAMES[stage]] += 1
+            self.action_kinds["forced"][ACTION_KIND_NAMES[kind]] += 1
+            return
 
         decision = request.decision
+        old = event.metadata
+        seat = decision.actor_seat
+        if (
+            type(old) is not Behavior
+            or old.key != (request.game_id, seat, decision.decision_id)
+            or old.version != self.version
+            or old.index != index
+            or not math.isfinite(old.log_prob)
+            or not math.isfinite(old.value)
+            or old.log_prob > 0.0
+        ):
+            raise ValueError("learner metadata is invalid, misaligned or stale")
+
+        if (
+            self._native_decision_type is not None
+            and type(decision) is self._native_decision_type
+        ):
+            # Native Decision arrays are independently owned (OWNDATA, base is None),
+            # finite Encoding v1 float32 buffers whose handle drops them after commit.
+            state = decision.state
+            features = decision.candidate_features
+            state.setflags(write=False)
+            features.setflags(write=False)
+            stage = decision.stage
+            step = Step(state, features, stage, old)
+            key = (request.game_id, seat)
+            bucket = self.steps.get(key)
+            if bucket is None:
+                self.steps[key] = [step]
+            else:
+                bucket.append(step)
+            self._trusted_eligible_stages[stage] += 1
+            self._trusted_steps.append(step)
+            return
+
         features = decision.candidate_features
         stage = decision.stage
         if features.shape != (
@@ -179,23 +248,6 @@ class Collector:
         ) or not 0 <= stage < len(STAGE_NAMES):
             raise ValueError("learner decision candidate shape or stage is invalid")
         kind = derive_target_kind(features, index)
-        category = "forced" if event.forced else "eligible"
-        self.stages[category][STAGE_NAMES[stage]] += 1
-        self.action_kinds[category][ACTION_KIND_NAMES[kind]] += 1
-        if event.forced:
-            return
-
-        old = event.metadata
-        if (
-            not isinstance(old, Behavior)
-            or old.key != decision_key(request)
-            or old.version != self.version
-            or old.index != index
-            or not math.isfinite(old.log_prob)
-            or not math.isfinite(old.value)
-            or old.log_prob > 0
-        ):
-            raise ValueError("learner metadata is invalid, misaligned or stale")
         state = decision.state
         if (
             state.shape != (STATE_WIDTH,)
@@ -210,15 +262,60 @@ class Collector:
         state, features = state.copy(), features.copy()
         state.setflags(write=False)
         features.setflags(write=False)
-        key = request.game_id, request.seat
-        self.steps.setdefault(key, []).append(Step(state, features, stage, old))
+        self.stages["eligible"][STAGE_NAMES[stage]] += 1
+        self.action_kinds["eligible"][ACTION_KIND_NAMES[kind]] += 1
+        key = (request.game_id, seat)
+        bucket = self.steps.get(key)
+        if bucket is None:
+            self.steps[key] = [Step(state, features, stage, old)]
+        else:
+            bucket.append(Step(state, features, stage, old))
         if 1.0 in features[:, HU].tolist():
             self.hu_opportunities += 1
             self.hu_declines += kind != HU
 
+    def _flush_trusted_stats(self) -> None:
+        trusted = self._trusted_steps
+        if not trusted:
+            return
+        for name, count in zip(
+            STAGE_NAMES, self._trusted_eligible_stages, strict=True
+        ):
+            self.stages["eligible"][name] += count
+        self._trusted_eligible_stages = [0] * len(STAGE_NAMES)
+
+        total = len(trusted)
+        lengths = np.fromiter(
+            (step.candidate_features.shape[0] for step in trusted),
+            dtype=np.intp,
+            count=total,
+        )
+        offsets = np.empty(total, dtype=np.intp)
+        offsets[0] = 0
+        if total > 1:
+            np.cumsum(lengths[:-1], out=offsets[1:])
+        all_kinds = np.concatenate(
+            [step.candidate_features[:, :ACTION_KIND_WIDTH] for step in trusted],
+            axis=0,
+        )
+        chosen = offsets + np.fromiter(
+            (step.behavior.index for step in trusted),
+            dtype=np.intp,
+            count=total,
+        )
+        kinds = all_kinds[chosen].argmax(axis=1)
+        kind_counts = np.bincount(kinds, minlength=ACTION_KIND_WIDTH).tolist()
+        for name, count in zip(ACTION_KIND_NAMES, kind_counts, strict=True):
+            self.action_kinds["eligible"][name] += count
+        has_hu = np.logical_or.reduceat(all_kinds[:, HU] == 1.0, offsets)
+        self.hu_opportunities += int(has_hu.sum())
+        self.hu_declines += int((has_hu & (kinds != HU)).sum())
+        self._trusted_steps.clear()
+
     def complete(
         self, plan: Sequence[PlannedGame], games: Sequence[GameResult]
     ) -> Rollout:
+        self._flush_trusted_stats()
         # The execution kernel returns validated terminals in plan order.
         modes = {mode: {"games": 0, "eligible": 0, "forced": 0} for mode in MODES}
         trajectories = []
@@ -335,7 +432,9 @@ def collect(
     *,
     profiler: IterationProfile | None = None,
 ) -> tuple[Rollout, ExecutionDiagnostics | None]:
-    collector = Collector(learner.version, phase, forced_from_terminal=True)
+    collector = Collector(
+        learner.version, phase, forced_from_terminal=True, trusted_native=True
+    )
     selectors: dict[str, Selector] = {LEARNER: learner, **history}
     if profiler is not None and profiler.trace is not None:
         selectors = {
@@ -346,13 +445,24 @@ def collect(
         }
 
     section = profiler.rollout_section if profiler is not None else nullcontext
+    accept_seconds = 0.0
     if profiler is None:
         on_selector_decision = collector.accept
-    else:
+    elif profiler.trace is not None:
 
         def on_selector_decision(event: AcceptedDecision) -> None:
             with section("collector_accept"):
                 collector.accept(event)
+    else:
+        from time import perf_counter
+
+        accept = collector.accept
+
+        def on_selector_decision(event: AcceptedDecision) -> None:
+            nonlocal accept_seconds
+            start = perf_counter()
+            accept(event)
+            accept_seconds += perf_counter() - start
 
     result = execute_games(
         [item.spec for item in plan],
@@ -365,6 +475,11 @@ def collect(
         on_selector_decision=on_selector_decision,
         diagnostics=profiler is not None,
     )
+    if profiler is not None and profiler.trace is None and accept_seconds:
+        profiler._section_seconds["rollout.collector_accept"] = (
+            profiler._section_seconds.get("rollout.collector_accept", 0.0)
+            + accept_seconds
+        )
     with section("collector_complete"):
         rollout = collector.complete(plan, result.games)
     return rollout, result.diagnostics

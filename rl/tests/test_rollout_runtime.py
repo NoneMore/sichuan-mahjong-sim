@@ -236,3 +236,34 @@ def test_eager_fallback_over_bucket_grid_and_historical_slot_cap(small_model):
     for batch in (requests([2] * 17), requests([129])):
         assert len(historical.select(batch)) == len(batch)
         assert not historical.network.buckets
+
+
+def test_host_padder_native_decisions_match_reference():
+    import mahjong_eval
+    from mahjong_rl._rollout_runtime import _HostPadder
+
+    decisions = [mahjong_eval.Env().reset(seed) for seed in (0, 1, 2)]
+    counts = [d.candidate_count for d in decisions]
+    ref = pad_decision_inputs(decisions)
+    padder = _HostPadder(torch.device("cpu"))
+
+    exact = padder.pad(decisions, counts, (len(decisions), max(counts)))
+    assert torch.equal(exact.states, ref.states)
+    assert torch.equal(exact.candidates, ref.candidates)
+    assert torch.equal(exact.mask, ref.mask)
+
+    bucketed = padder.pad(decisions, counts, (8, max(counts) + 4))
+    assert torch.equal(bucketed.states[:3], ref.states)
+    assert torch.equal(bucketed.states[3:], torch.zeros_like(bucketed.states[3:]))
+    assert torch.equal(bucketed.candidates[:3, : max(counts)], ref.candidates)
+    assert torch.equal(
+        bucketed.candidates[:3, max(counts) :],
+        torch.zeros_like(bucketed.candidates[:3, max(counts) :]),
+    )
+    assert torch.equal(
+        bucketed.candidates[3:], torch.zeros_like(bucketed.candidates[3:])
+    )
+    assert torch.equal(bucketed.mask[:3, : max(counts)], ref.mask)
+    assert not bucketed.mask[:3, max(counts) :].any()
+    assert bucketed.mask[3:, 0].all()
+    assert not bucketed.mask[3:, 1:].any()

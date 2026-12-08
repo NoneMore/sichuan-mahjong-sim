@@ -598,6 +598,10 @@ def test_rl_collect_native_fast_forward_matches_slow_path(small_model):
         ):
             assert fast_step.stage == slow_step.stage
             assert fast_step.behavior == slow_step.behavior
+            assert not fast_step.state.flags.writeable
+            assert not fast_step.candidate_features.flags.writeable
+            assert fast_step.state.flags["OWNDATA"]
+            assert fast_step.candidate_features.flags["OWNDATA"]
             np.testing.assert_array_equal(
                 fast_step.state.view(np.uint32), slow_step.state.view(np.uint32)
             )
@@ -605,3 +609,56 @@ def test_rl_collect_native_fast_forward_matches_slow_path(small_model):
                 fast_step.candidate_features.view(np.uint32),
                 slow_step.candidate_features.view(np.uint32),
             )
+
+
+def test_trusted_native_collector_zero_copy_behavior_checks_and_fallback():
+    import mahjong_eval
+
+    env = mahjong_eval.Env()
+    decision = env.reset(0)
+    spec = GameSpec("native-g", 0, ("N", "N", "N", "N"))
+    req = DecisionRequest(spec.game_id, spec.seed, "N", decision)
+    good = Behavior(decision_key(req), 1, 0, -0.5, 0.25)
+
+    # Behavior consistency checks remain strict on the trusted native path.
+    for bad in (
+        None,
+        replace(good, version=2),
+        replace(good, key=("wrong", 0, 1)),
+        replace(good, index=1),
+        replace(good, log_prob=float("nan")),
+        replace(good, value=float("inf")),
+        replace(good, log_prob=0.1),
+    ):
+        with pytest.raises(ValueError, match="metadata"):
+            Collector(1, "ppo", trusted_native=True).accept(
+                AcceptedDecision(req, 0, False, bad)
+            )
+
+    # Trusted native path reuses owned native arrays without copying and freezes them.
+    original_state = decision.state
+    original_features = decision.candidate_features
+    collector = Collector(1, "ppo", trusted_native=True)
+    collector.accept(AcceptedDecision(req, 0, False, good))
+    stored = collector.steps[(spec.game_id, decision.actor_seat)][0]
+    assert np.shares_memory(stored.state, original_state)
+    assert np.shares_memory(stored.candidate_features, original_features)
+    assert not stored.state.flags.writeable
+    assert not stored.candidate_features.flags.writeable
+    assert stored.state.flags["OWNDATA"] and stored.state.base is None
+    assert (
+        stored.candidate_features.flags["OWNDATA"]
+        and stored.candidate_features.base is None
+    )
+
+    # Non-native Decision objects still fall back to full validation and copying.
+    fake_req = request(spec, 0, 1, [2, 2], marker=0.5)
+    fake_req.decision.state[0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        Collector(1, "ppo", trusted_native=True).accept(eligible(fake_req, 0, 0.0))
+
+    clean_req = request(spec, 0, 1, [2, 2], marker=0.5)
+    fallback = Collector(1, "ppo", trusted_native=True)
+    fallback.accept(eligible(clean_req, 0, 0.0))
+    clean_req.decision.state.fill(9.0)
+    assert fallback.steps[(spec.game_id, 0)][0].state[0] == 0.5
