@@ -320,16 +320,6 @@ def device(default_env: str | None = None) -> str:
     return "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
-def schedule_env(name: str) -> dict | None:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return None
-    value = json.loads(raw)
-    if not isinstance(value, dict):
-        raise ValueError(f"{name} must contain a JSON object")
-    return value
-
-
 def initial_config(ppo_budget: int | None, no_graphs: bool) -> dict:
     if custom := os.environ.get("MAHJONG_RL_CONFIG_JSON"):
         config = json.loads(Path(custom).read_text(encoding="utf-8"))
@@ -349,17 +339,16 @@ def initial_config(ppo_budget: int | None, no_graphs: bool) -> dict:
             "teacher_cache_bytes": 27787264,
             "device": device(),
         }
-        if (history_capacity := number("MAHJONG_RL_HISTORY_CAPACITY", None, 1)) is not None:
-            config["history_capacity"] = history_capacity
-        if (pub_interval := number("MAHJONG_RL_PUBLICATION_INTERVAL", None, 1)) is not None:
-            config["publication_interval"] = pub_interval
-        for env_name, field in (
-            ("MAHJONG_RL_ACTOR_LR_SCHEDULE", "actor_lr_schedule"),
-            ("MAHJONG_RL_CRITIC_LR_SCHEDULE", "critic_lr_schedule"),
-            ("MAHJONG_RL_ENTROPY_SCHEDULE", "entropy_schedule"),
-        ):
-            if (sched := schedule_env(env_name)) is not None:
-                config[field] = sched
+        for field in ("history_capacity", "publication_interval"):
+            if (value := number(f"MAHJONG_RL_{field.upper()}", None, 1)) is not None:
+                config[field] = value
+        for field in ("actor_lr_schedule", "critic_lr_schedule", "entropy_schedule"):
+            name = f"MAHJONG_RL_{field.upper()}"
+            if raw := os.environ.get(name, "").strip():
+                schedule = json.loads(raw)
+                if not isinstance(schedule, dict):
+                    raise ValueError(f"{name} must contain a JSON object")
+                config[field] = schedule
     if ppo_budget is not None:
         config["ppo_iterations"] = ppo_budget
     if no_graphs and config.get("device", "cpu").startswith("cuda"):

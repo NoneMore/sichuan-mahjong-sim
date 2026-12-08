@@ -9,7 +9,8 @@ validates parameters and moments before publishing recovery state.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -52,7 +53,6 @@ class _Optimizer:
         self.optimizer = optimizer
         (self.group,) = optimizer.param_groups
         self.params = self.group["params"]
-        self.base_lr: float = self.group["lr"]
         self.lr: Tensor | None = None
         if self.group["fused"]:
             for param in self.params:
@@ -71,19 +71,10 @@ class _Optimizer:
             self.max_squares = (
                 self._slots("max_exp_avg_sq") if self.group["amsgrad"] else []
             )
+            # Graph replays read the same device address without changing param_groups.
             self.lr = torch.tensor(
-                self.base_lr, device=self.params[0].device, dtype=torch.float32
+                self.group["lr"], device=self.params[0].device, dtype=torch.float32
             )
-
-    def set_lr(self, lr: float) -> None:
-        if self.lr is not None:
-            self.lr.fill_(lr)
-        else:
-            self.group["lr"] = lr
-
-    def reset_lr(self) -> None:
-        if self.lr is None:
-            self.group["lr"] = self.base_lr
 
     def _slots(self, name: str) -> list[Tensor]:
         return [self.optimizer.state[param][name] for param in self.params]
@@ -91,7 +82,8 @@ class _Optimizer:
     @torch.no_grad()
     def step(self, grads: tuple[Tensor, ...], found_inf: Tensor | None) -> None:
         options = self.group
-        if not options["fused"]:
+        lr = self.lr
+        if lr is None:
             for param, grad in zip(self.params, grads, strict=True):
                 param.grad = grad
             try:
@@ -105,7 +97,6 @@ class _Optimizer:
             # A list of CUDA scalars takes the TensorList overload, without
             # fetching a scalar on the host during capture or replay.
             torch._foreach_add_(self.steps, [1.0 - found_inf] * len(self.steps))
-        assert self.lr is not None
         torch._fused_adamw_(
             self.params,
             grads,
@@ -114,7 +105,7 @@ class _Optimizer:
             self.max_squares,
             self.steps,
             amsgrad=options["amsgrad"],
-            lr=self.lr,
+            lr=lr,
             beta1=options["betas"][0],
             beta2=options["betas"][1],
             weight_decay=options["weight_decay"],
@@ -207,8 +198,7 @@ class OptimizeRuntime:
         )
         self.critic_update: _Optimizer | None = None
         self.actor_update: _Optimizer | None = None
-        self.entropy_coef_value: float = config.entropy_coef
-        self.entropy_coef: Tensor | None = None
+        self.entropy_coef: float | Tensor = config.entropy_coef
         if self.fast:
             self.failed = torch.zeros((), dtype=torch.bool, device=self.device)
             self.entropy_coef = torch.tensor(
@@ -244,6 +234,31 @@ class OptimizeRuntime:
             self.critic_update = _Optimizer(self.models.critic_optimizer)
         if ppo and self.actor_update is None:
             self.actor_update = _Optimizer(self.models.actor_optimizer)
+
+    @contextmanager
+    def _learning_rates(self, critic_lr: float, actor_lr: float | None) -> Iterator[None]:
+        # Only ordinary AdamW reads the scheduled LR from its parameter group.
+        # Restore the base options before the optimizer is saved for recovery.
+        restore = []
+        models = self.models
+        try:
+            for optimizer, update, lr in (
+                (models.critic_optimizer, self.critic_update, critic_lr),
+                (models.actor_optimizer, self.actor_update, actor_lr),
+            ):
+                if lr is None:
+                    continue
+                if update is not None and update.lr is not None:
+                    update.lr.fill_(lr)
+                else:
+                    (group,) = optimizer.param_groups
+                    if group["lr"] != lr:
+                        restore.append((group, group["lr"]))
+                        group["lr"] = lr
+            yield
+        finally:
+            for group, base in restore:
+                group["lr"] = base
 
     def _encode(self, network, features: tuple[Tensor, Tensor]) -> Tensor:
         return network.state_encoder._encode_features(
@@ -322,13 +337,8 @@ class OptimizeRuntime:
                 policy.old_logs,
                 checks=checks,
             )
-            coef: float | Tensor = (
-                self.entropy_coef
-                if self.entropy_coef is not None
-                else self.entropy_coef_value
-            )
             return training.actor_loss(
-                ratio, policy.advantages, kl, entropy, self.config, coef
+                ratio, policy.advantages, kl, entropy, self.config, self.entropy_coef
             )
 
     def _critic_loss(self, batch, features, checks) -> Tensor:
@@ -471,11 +481,10 @@ class OptimizeRuntime:
         self,
         rollout: Rollout,
         version: int,
-        phase: str,
         shuffle: torch.Generator,
         profiler: IterationProfile | None = None,
         *,
-        ppo_step: int = 0,
+        ppo_step: int | None,
     ) -> dict:
         section = profiler.optimize_section if profiler is not None else nullcontext
         actor_section = (
@@ -485,22 +494,13 @@ class OptimizeRuntime:
             partial(section, prefix="critic_") if profiler is not None else section
         )
         config = self.config
-        ppo = phase == "ppo"
-        critic_lr = (
-            config.critic_lr_schedule.value(config.critic_optimizer.lr, ppo_step)
-            if ppo
-            else config.critic_optimizer.lr
-        )
-        actor_lr = (
-            config.actor_lr_schedule.value(config.actor_optimizer.lr, ppo_step)
-            if ppo
-            else None
-        )
-        entropy_coef = (
-            config.entropy_schedule.value(config.entropy_coef, ppo_step)
-            if ppo
-            else None
-        )
+        critic_lr = config.critic_optimizer.lr
+        actor_lr = entropy_coef = None
+        ppo = ppo_step is not None
+        if ppo_step is not None:
+            critic_lr = config.critic_lr_schedule.value(critic_lr, ppo_step)
+            actor_lr = config.actor_lr_schedule.value(config.actor_optimizer.lr, ppo_step)
+            entropy_coef = config.entropy_schedule.value(config.entropy_coef, ppo_step)
         with section("prepare_targets"):
             targets = training.prepare_targets(rollout, version, config)
         rows = len(targets.rows)
@@ -522,26 +522,17 @@ class OptimizeRuntime:
                 )
         if self.fast:
             self._init_updates(ppo)
-            assert self.critic_update is not None
-            self.critic_update.set_lr(critic_lr)
-            if ppo:
-                assert self.actor_update is not None
-                assert actor_lr is not None and entropy_coef is not None
-                assert self.entropy_coef is not None
-                self.actor_update.set_lr(actor_lr)
-                self.entropy_coef.fill_(entropy_coef)
             self.failed.zero_()
             if ppo and batches.staged_bytes:
                 with section("cache_reference"):
                     self._cache_reference(batches, rows)
-        else:
-            self.models.critic_optimizer.param_groups[0]["lr"] = critic_lr
-            if ppo:
-                assert actor_lr is not None and entropy_coef is not None
-                self.models.actor_optimizer.param_groups[0]["lr"] = actor_lr
-                self.entropy_coef_value = entropy_coef
+        if entropy_coef is not None:
+            if isinstance(self.entropy_coef, Tensor):
+                self.entropy_coef.fill_(entropy_coef)
+            else:
+                self.entropy_coef = entropy_coef
         actor_updates, critic_updates = [], []
-        try:
+        with self._learning_rates(critic_lr, actor_lr):
             for _ in range(config.epochs):
                 order = torch.randperm(rows, generator=shuffle)
                 device_order = (
@@ -590,19 +581,6 @@ class OptimizeRuntime:
                     if actor is not None:
                         actor_updates.append((*actor, size))
                     critic_updates.append((*critic, size))
-        finally:
-            if self.fast:
-                assert self.critic_update is not None
-                self.critic_update.reset_lr()
-                if ppo and self.actor_update is not None:
-                    self.actor_update.reset_lr()
-            else:
-                self.models.critic_optimizer.param_groups[0]["lr"] = (
-                    config.critic_optimizer.lr
-                )
-                self.models.actor_optimizer.param_groups[0]["lr"] = (
-                    config.actor_optimizer.lr
-                )
         with section("validate_iteration"):
             self._validate_models()
             if self.fast and bool(self.failed):

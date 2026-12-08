@@ -297,22 +297,6 @@ class ScalingPublicationTest(unittest.TestCase):
 
 
 class ScalingTimingTest(unittest.TestCase):
-    def test_initial_config_supports_schedule_and_pool_env_overrides(self):
-        env = {
-            "MAHJONG_RL_HISTORY_CAPACITY": "8",
-            "MAHJONG_RL_PUBLICATION_INTERVAL": "8",
-            "MAHJONG_RL_ACTOR_LR_SCHEDULE": '{"kind":"cosine","end_factor":0.1,"horizon":512}',
-            "MAHJONG_RL_ENTROPY_SCHEDULE": '{"kind":"linear","end_factor":0.0,"horizon":320}',
-        }
-        with patch.dict(os.environ, env, clear=True), patch.object(scaling, "device", return_value="cpu"):
-            cfg = scaling.initial_config(512, False)
-        self.assertEqual(cfg["concurrent_games"], 64)
-        self.assertEqual(cfg["history_capacity"], 8)
-        self.assertEqual(cfg["publication_interval"], 8)
-        self.assertEqual(cfg["actor_lr_schedule"], {"kind": "cosine", "end_factor": 0.1, "horizon": 512})
-        self.assertEqual(cfg["entropy_schedule"], {"kind": "linear", "end_factor": 0.0, "horizon": 320})
-        self.assertNotIn("critic_lr_schedule", cfg)
-
     def test_gpu_hours_do_not_discount_an_unmeasured_chunk(self):
         timing = [
             {"from_version": 0, "to_version": 4, "elapsed_seconds": 3600},

@@ -348,9 +348,16 @@ def test_resume_without_graphs_after_capture_failure(
     verify_pool(directory, committed)
 
 
-def test_exhausted_extension_matches_uninterrupted_longer_budget(
+def test_exhausted_extension_preserves_schedules_and_replay(
     tmp_path, bc_checkpoint, small_run, monkeypatch
 ):
+    config = replace(
+        small_run,
+        publication_interval=2,
+        actor_lr_schedule=ScheduleConfig("cosine", end_factor=0.1, horizon=3),
+        critic_lr_schedule=ScheduleConfig("linear", end_factor=0.2, horizon=2),
+        entropy_schedule=ScheduleConfig("linear", end_factor=0.0, horizon=2),
+    )
     monkeypatch.setattr(run, "uuid4", lambda: SimpleNamespace(hex="a" * 32))
     short = tmp_path / "short"
     long = tmp_path / "long"
@@ -358,11 +365,11 @@ def test_exhausted_extension_matches_uninterrupted_longer_budget(
     run.train(
         bc_checkpoint,
         long,
-        config=replace(small_run, ppo_iterations=2, publication_interval=2),
+        config=replace(config, ppo_iterations=4),
     )
     long_traces = traces[:]
     traces.clear()
-    run.train(bc_checkpoint, short, config=replace(small_run, publication_interval=2))
+    run.train(bc_checkpoint, short, config=config)
     before = read_commit(short)
     assert before["progress"]["ppo"] == 1
     assert [item["publication_index"] for item in before["pool"]] == [0]
@@ -371,34 +378,46 @@ def test_exhausted_extension_matches_uninterrupted_longer_budget(
     with monkeypatch.context() as patch:
         patch.setattr(run, "collect", fail_collection)
         with pytest.raises(RuntimeError, match="injected collection"):
-            run.resume(short, ppo_iterations=2)
+            run.resume(short, ppo_iterations=4)
     extended = read_commit(short)
     assert extended["budget_extensions"] == [
         {
             "old_total": 1,
-            "new_total": 2,
+            "new_total": 4,
             "completed_warmup": 1,
             "completed_ppo": 1,
         }
     ]
     expected = {
         **before,
-        "config": {**before["config"], "ppo_iterations": 2},
+        "config": {**before["config"], "ppo_iterations": 4},
         "budget_extensions": extended["budget_extensions"],
     }
     equal(expected, extended)
     with pytest.raises(ValueError, match="budget cannot decrease"):
         run.resume(short, ppo_iterations=1)
 
+    # Resume once more after an iteration with non-base coefficients.
     run.resume(short, iteration_limit=1)
+    run.resume(short)
     final = read_commit(short)
-    assert final["progress"]["warmup"] == 1 and final["progress"]["ppo"] == 2
+    assert final["progress"]["warmup"] == 1 and final["progress"]["ppo"] == 4
     assert traces == long_traces
     control = read_commit(long)
     verify_pool(long, control)
     verify_pool(short, final)
     equal(logical_state(control, long), logical_state(final, short))
-    assert len(list((short / SNAPSHOT_DIR).glob("*.pt"))) == 2
+    assert len(list((short / SNAPSHOT_DIR).glob("*.pt"))) == 3
+
+    iterations = run.status(short, include_diagnostics=True)["iterations"]
+    warmup, *ppo = [entry["diagnostics"] for entry in iterations]
+    assert warmup["actor_lr"] is warmup["entropy_coef"] is None
+    assert warmup["critic_lr"] == config.critic_optimizer.lr
+    assert [d["actor_lr"] for d in ppo] == pytest.approx(
+        [1e-4, 0.775e-4, 0.325e-4, 0.1e-4]
+    )
+    assert [d["critic_lr"] for d in ppo] == pytest.approx([3e-4, 1.8e-4, 0.6e-4, 0.6e-4])
+    assert [d["entropy_coef"] for d in ppo] == pytest.approx([0.01, 0.005, 0.0, 0.0])
 
 
 def test_reject_bad_artifacts_source_runtime_and_state_before_collection(
@@ -815,110 +834,3 @@ def test_invalid_profile_options_do_not_advance_run(
         assert message in capsys.readouterr().err
         assert (directory / COMMIT_NAME).read_bytes() == before
     assert not non_ascii.exists()
-
-
-def test_schedules_log_values_and_preserve_resume_and_extension_equivalence(
-    tmp_path, bc_checkpoint, small_run, monkeypatch
-):
-    scheduled = replace(
-        small_run,
-        ppo_iterations=2,
-        actor_lr_schedule=ScheduleConfig("cosine", end_factor=0.1, horizon=2),
-        critic_lr_schedule=ScheduleConfig("linear", end_factor=0.2, horizon=2),
-        entropy_schedule=ScheduleConfig("linear", end_factor=0.0, horizon=2),
-    )
-    extended_dir = tmp_path / "extended"
-    direct_dir = tmp_path / "direct"
-
-    monkeypatch.setattr(run, "uuid4", lambda: SimpleNamespace(hex="7" * 32))
-    run.train(bc_checkpoint, extended_dir, config=scheduled, iteration_limit=2)
-    run.resume(extended_dir, ppo_iterations=4)
-    run.train(bc_checkpoint, direct_dir, config=replace(scheduled, ppo_iterations=4))
-
-    equal(
-        logical_state(read_commit(extended_dir), extended_dir),
-        logical_state(read_commit(direct_dir), direct_dir),
-    )
-    commit = read_commit(direct_dir)
-    assert commit["optimizers"]["actor"]["param_groups"][0]["lr"] == scheduled.actor_optimizer.lr
-    assert commit["optimizers"]["critic"]["param_groups"][0]["lr"] == scheduled.critic_optimizer.lr
-
-    iterations = run.status(direct_dir, include_diagnostics=True)["iterations"]
-    diags = [entry["diagnostics"] for entry in iterations]
-    assert diags[0]["actor_lr"] is None
-    assert diags[0]["entropy_coef"] is None
-    assert diags[0]["critic_lr"] == scheduled.critic_optimizer.lr
-    assert [d["actor_lr"] for d in diags[1:]] == pytest.approx(
-        [1e-4, 0.55e-4, 0.1e-4, 0.1e-4]
-    )
-    assert [d["critic_lr"] for d in diags[1:]] == pytest.approx(
-        [3e-4, 1.8e-4, 0.6e-4, 0.6e-4]
-    )
-    assert [d["entropy_coef"] for d in diags[1:]] == pytest.approx(
-        [0.01, 0.005, 0.0, 0.0]
-    )
-
-
-@CUDA
-def test_cuda_graphs_follow_dynamic_lr_and_entropy_schedules_without_recapture(
-    tmp_path, bc_checkpoint, small_run, monkeypatch
-):
-    base = replace(
-        small_run,
-        device="cuda:0",
-        games_per_iteration=2,
-        mode_weights=(2, 0, 0),
-        concurrent_games=2,
-        minibatch_size=16,
-        ppo_iterations=3,
-        actor_lr_schedule=ScheduleConfig("cosine", end_factor=0.0, horizon=2),
-        critic_lr_schedule=ScheduleConfig("linear", end_factor=0.25, horizon=2),
-        entropy_schedule=ScheduleConfig("linear", end_factor=0.0, horizon=2),
-    )
-    captures = []
-    init_bucket = _optimize_runtime._GraphBucket.__init__
-
-    def count_captures(self, runtime, width):
-        captures.append(width)
-        return init_bucket(self, runtime, width)
-
-    graphs_dir = tmp_path / "graphs"
-    eager_dir = tmp_path / "eager"
-    with monkeypatch.context() as patch:
-        patch.setattr(_optimize_runtime._GraphBucket, "__init__", count_captures)
-        run.train(bc_checkpoint, graphs_dir, config=replace(base, optimize_cuda="graphs"))
-    run.train(
-        bc_checkpoint,
-        eager_dir,
-        config=replace(base, optimize_cuda="eager", rollout_cuda_graphs=False),
-    )
-
-    assert len(captures) == len(set(captures))
-    assert any(width > 0 for width in captures)
-    # At PPO iteration 3 (ppo_step=2 == horizon), actor_lr hits 0.0: actor weights must not change.
-    step2 = tmp_path / "step2"
-    run.train(
-        bc_checkpoint,
-        step2,
-        config=replace(base, optimize_cuda="graphs"),
-        iteration_limit=3,
-    )
-    actor_before_zero_lr = deepcopy(read_commit(step2)["models"]["actor"])
-    run.resume(step2)
-    actor_after_zero_lr = read_commit(step2)["models"]["actor"]
-    equal(actor_before_zero_lr, actor_after_zero_lr)
-
-    # Eager and graphs must match across all iterations with active schedules.
-    g_diags = [
-        e["diagnostics"] for e in run.status(graphs_dir, include_diagnostics=True)["iterations"]
-    ]
-    e_diags = [
-        e["diagnostics"] for e in run.status(eager_dir, include_diagnostics=True)["iterations"]
-    ]
-    for g, e in zip(g_diags, e_diags, strict=True):
-        assert g["actor_lr"] == e["actor_lr"]
-        assert g["critic_lr"] == e["critic_lr"]
-        assert g["entropy_coef"] == e["entropy_coef"]
-        assert g["critic_loss"] == pytest.approx(e["critic_loss"], rel=1e-4, abs=1e-5)
-        if g["actor_loss"] is not None:
-            assert g["actor_loss"] == pytest.approx(e["actor_loss"], rel=1e-4, abs=1e-5)

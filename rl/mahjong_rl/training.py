@@ -119,14 +119,13 @@ def actor_loss(
     kl: Tensor,
     entropy: Tensor,
     config: TrainConfig,
-    entropy_coef: float | Tensor | None = None,
+    entropy_coef: float | Tensor,
 ) -> Tensor:
     epsilon = config.clip_epsilon
     surrogate = torch.minimum(
         ratio * advantages, ratio.clamp(1 - epsilon, 1 + epsilon) * advantages
     )
-    coef = config.entropy_coef if entropy_coef is None else entropy_coef
-    return (-surrogate + config.kl_coef * kl - coef * entropy).mean()
+    return (-surrogate + config.kl_coef * kl - entropy_coef * entropy).mean()
 
 
 def _floating_tensors(value: object) -> Iterator[Tensor]:

@@ -110,7 +110,7 @@ Pass these via `colab exec --env`. Experiment ID defaults to `rl-scaling-seed7`;
 | `MAHJONG_RL_GAMES_PER_ITER`, `MAHJONG_RL_CONCURRENT_GAMES`, `MAHJONG_RL_BATCH_SIZE` | `64`, `64`, `64` (without a config file) |
 | `MAHJONG_RL_WARMUP`, `MAHJONG_RL_KL_COEF`, `MAHJONG_RL_ENTROPY_COEF` | `2`, `0.02`, `0.01` (without a config file) |
 | `MAHJONG_RL_HISTORY_CAPACITY`, `MAHJONG_RL_PUBLICATION_INTERVAL` | Optional overrides for opponent pool size and snapshot interval (without a config file) |
-| `MAHJONG_RL_ACTOR_LR_SCHEDULE`, `MAHJONG_RL_CRITIC_LR_SCHEDULE`, `MAHJONG_RL_ENTROPY_SCHEDULE` | Optional JSON objects for per-PPO-iteration decay schedules (without a config file) |
+| `MAHJONG_RL_ACTOR_LR_SCHEDULE`, `MAHJONG_RL_CRITIC_LR_SCHEDULE`, `MAHJONG_RL_ENTROPY_SCHEDULE` | Optional [RL schedule objects](../../rl/README.md#configuration) as JSON (without a config file) |
 | `MAHJONG_RL_PPO_ITERS` | `256` for new runs without a config file; an explicit value sets the initial budget or extends a saved budget |
 | `MAHJONG_RL_CHUNK_ITERS`, `MAHJONG_RL_MAX_CHUNKS`, `MAHJONG_RL_MAX_MINUTES` | `16`, `0`, `0` (zero means no cap for the last two) |
 | `MAHJONG_RL_NO_CUDA_GRAPHS` | `1` selects eager execution on a new CUDA run or retries in eager mode on resume |

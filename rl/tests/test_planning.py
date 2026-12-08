@@ -3,13 +3,7 @@ from dataclasses import replace
 
 import mahjong_eval
 import pytest
-from mahjong_rl.config import (
-    MODES,
-    U64_MAX,
-    ScheduleConfig,
-    TrainConfig,
-    allocate_games,
-)
+from mahjong_rl.config import MODES, U64_MAX, ScheduleConfig, TrainConfig, allocate_games
 from mahjong_rl.planning import (
     LEARNER,
     MIXED_MODES,
@@ -57,6 +51,7 @@ from mahjong_rl.planning import (
         ("actor_lr_schedule", {"kind": "constant", "horizon": 10}),
         ("critic_lr_schedule", {"kind": "linear", "end_factor": 0.1}),
         ("critic_lr_schedule", {"kind": "linear", "end_factor": -0.1, "horizon": 10}),
+        ("actor_lr_schedule", {"kind": "linear", "end_factor": 1e44, "horizon": 2}),
         ("entropy_schedule", {"kind": "cosine", "end_factor": 0.0, "horizon": 0}),
         ("entropy_schedule", "linear"),
         ("unexpected", 1),
@@ -86,24 +81,6 @@ def test_resolved_config_round_trips():
     assert config.critic_lr_schedule == ScheduleConfig("linear", 0.25, 50)
     assert config.entropy_schedule == ScheduleConfig("linear", 0.0, 80)
     assert TrainConfig.from_dict(config.to_dict()).to_dict() == config.to_dict()
-
-
-def test_schedule_factors_and_clamping():
-    const = ScheduleConfig()
-    assert const.factor(0) == 1.0
-    assert const.factor(999) == 1.0
-
-    lin = ScheduleConfig("linear", end_factor=0.2, horizon=4)
-    assert [lin.factor(step) for step in range(6)] == pytest.approx(
-        [1.0, 0.8, 0.6, 0.4, 0.2, 0.2]
-    )
-
-    cos = ScheduleConfig("cosine", end_factor=0.0, horizon=4)
-    assert cos.factor(0) == 1.0
-    assert cos.factor(2) == pytest.approx(0.5)
-    assert cos.factor(4) == 0.0
-    assert cos.factor(10) == 0.0
-    assert cos.value(0.002, 2) == pytest.approx(0.001)
 
 
 @pytest.mark.parametrize("schedule", ["async", None, False, ["lockstep"]])

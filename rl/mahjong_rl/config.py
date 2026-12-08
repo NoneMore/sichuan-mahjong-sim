@@ -75,9 +75,6 @@ class AdamWConfig:
                 raise ValueError(f"AdamW {name} must be false")
 
 
-SCHEDULE_KINDS = ("constant", "linear", "cosine")
-
-
 @dataclass(frozen=True)
 class ScheduleConfig:
     kind: Literal["constant", "linear", "cosine"] = "constant"
@@ -85,39 +82,30 @@ class ScheduleConfig:
     horizon: int | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.kind, str) or self.kind not in SCHEDULE_KINDS:
-            raise ValueError(
-                "schedule kind must be 'constant', 'linear', or 'cosine'"
-            )
+        if self.kind not in ("constant", "linear", "cosine"):
+            raise ValueError("schedule kind must be 'constant', 'linear', or 'cosine'")
         end_factor = number(self.end_factor, "schedule end_factor")
         if end_factor < 0:
             raise ValueError("schedule end_factor must be nonnegative")
         object.__setattr__(self, "end_factor", end_factor)
         if self.kind == "constant":
-            if self.horizon is not None or self.end_factor != 1.0:
+            if self.horizon is not None or end_factor != 1.0:
                 raise ValueError(
                     "constant schedule requires end_factor=1.0 and horizon=None"
                 )
         else:
-            if self.horizon is None:
-                raise ValueError(f"{self.kind} schedule requires a positive horizon")
             integer(self.horizon, "schedule horizon")
 
-    def factor(self, ppo_step: int) -> float:
-        if self.kind == "constant" or ppo_step <= 0:
-            return 1.0
-        assert self.horizon is not None
-        if ppo_step >= self.horizon:
-            return self.end_factor
-        progress = ppo_step / self.horizon
-        if self.kind == "linear":
-            return 1.0 + (self.end_factor - 1.0) * progress
-        return self.end_factor + 0.5 * (1.0 - self.end_factor) * (
-            1.0 + math.cos(math.pi * progress)
-        )
-
     def value(self, base: float, ppo_step: int) -> float:
-        return base * self.factor(ppo_step)
+        if self.horizon is None or ppo_step == 0:
+            return base
+        if ppo_step >= self.horizon:
+            return base * self.end_factor
+        progress = ppo_step / self.horizon
+        if self.kind == "cosine":
+            # Half-cosine easing without cancellation near the start.
+            progress = math.sin(math.pi * progress / 2) ** 2
+        return base * ((1.0 - progress) + self.end_factor * progress)
 
 
 @dataclass(frozen=True)
@@ -199,9 +187,6 @@ class TrainConfig:
         for name in ("actor_optimizer", "critic_optimizer"):
             if not isinstance(getattr(self, name), AdamWConfig):
                 raise TypeError(f"{name} must be an AdamWConfig")
-        for name in ("actor_lr_schedule", "critic_lr_schedule", "entropy_schedule"):
-            if not isinstance(getattr(self, name), ScheduleConfig):
-                raise TypeError(f"{name} must be a ScheduleConfig")
         for name in (
             "actor_max_grad_norm",
             "critic_max_grad_norm",
@@ -216,6 +201,16 @@ class TrainConfig:
             raise ValueError("gae_lambda must be in [0, 1] and clip_epsilon in (0, 1)")
         if self.kl_coef < 0 or self.entropy_coef < 0:
             raise ValueError("kl_coef and entropy_coef must be nonnegative")
+        for name, base in (
+            ("actor_lr_schedule", self.actor_optimizer.lr),
+            ("critic_lr_schedule", self.critic_optimizer.lr),
+            ("entropy_schedule", self.entropy_coef),
+        ):
+            schedule = getattr(self, name)
+            if not isinstance(schedule, ScheduleConfig):
+                raise TypeError(f"{name} must be a ScheduleConfig")
+            if max(base, base * schedule.end_factor) > torch.finfo(torch.float32).max:
+                raise ValueError(f"{name} values must fit in float32")
         if (
             min(self.actor_max_grad_norm, self.critic_max_grad_norm, self.huber_delta)
             <= 0
