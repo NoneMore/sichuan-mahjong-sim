@@ -76,6 +76,39 @@ class AdamWConfig:
 
 
 @dataclass(frozen=True)
+class ScheduleConfig:
+    kind: Literal["constant", "linear", "cosine"] = "constant"
+    end_factor: float = 1.0
+    horizon: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in ("constant", "linear", "cosine"):
+            raise ValueError("schedule kind must be 'constant', 'linear', or 'cosine'")
+        end_factor = number(self.end_factor, "schedule end_factor")
+        if end_factor < 0:
+            raise ValueError("schedule end_factor must be nonnegative")
+        object.__setattr__(self, "end_factor", end_factor)
+        if self.kind == "constant":
+            if self.horizon is not None or end_factor != 1.0:
+                raise ValueError(
+                    "constant schedule requires end_factor=1.0 and horizon=None"
+                )
+        else:
+            integer(self.horizon, "schedule horizon")
+
+    def value(self, base: float, ppo_step: int) -> float:
+        if self.horizon is None or ppo_step == 0:
+            return base
+        if ppo_step >= self.horizon:
+            return base * self.end_factor
+        progress = ppo_step / self.horizon
+        if self.kind == "cosine":
+            # Half-cosine easing without cancellation near the start.
+            progress = math.sin(math.pi * progress / 2) ** 2
+        return base * ((1.0 - progress) + self.end_factor * progress)
+
+
+@dataclass(frozen=True)
 class TrainConfig:
     run_seed: int = 7
     train_seed_start: int = 0
@@ -94,12 +127,15 @@ class TrainConfig:
     minibatch_size: int = 128
     actor_optimizer: AdamWConfig = field(default_factory=lambda: AdamWConfig(lr=1e-4))
     critic_optimizer: AdamWConfig = field(default_factory=lambda: AdamWConfig(lr=3e-4))
+    actor_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
+    critic_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     actor_max_grad_norm: float = 0.5
     critic_max_grad_norm: float = 0.5
     gae_lambda: float = 0.95
     clip_epsilon: float = 0.2
     kl_coef: float = 0.02
     entropy_coef: float = 0.01
+    entropy_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     huber_delta: float = 1.0
     history_capacity: int = 4
     publication_interval: int = 1
@@ -165,6 +201,16 @@ class TrainConfig:
             raise ValueError("gae_lambda must be in [0, 1] and clip_epsilon in (0, 1)")
         if self.kl_coef < 0 or self.entropy_coef < 0:
             raise ValueError("kl_coef and entropy_coef must be nonnegative")
+        for name, base in (
+            ("actor_lr_schedule", self.actor_optimizer.lr),
+            ("critic_lr_schedule", self.critic_optimizer.lr),
+            ("entropy_schedule", self.entropy_coef),
+        ):
+            schedule = getattr(self, name)
+            if not isinstance(schedule, ScheduleConfig):
+                raise TypeError(f"{name} must be a ScheduleConfig")
+            if max(base, base * schedule.end_factor) > torch.finfo(torch.float32).max:
+                raise ValueError(f"{name} values must fit in float32")
         if (
             min(self.actor_max_grad_norm, self.critic_max_grad_norm, self.huber_delta)
             <= 0
@@ -216,6 +262,12 @@ class TrainConfig:
                 if not isinstance(settings, dict):
                     raise ValueError(f"{name} must be an object")
                 values[name] = AdamWConfig(**{"lr": lr, **settings})
+        for name in ("actor_lr_schedule", "critic_lr_schedule", "entropy_schedule"):
+            if name in values:
+                settings = values[name]
+                if not isinstance(settings, dict):
+                    raise ValueError(f"{name} must be an object")
+                values[name] = ScheduleConfig(**settings)
         return cls(**values)
 
     def to_dict(self) -> dict:

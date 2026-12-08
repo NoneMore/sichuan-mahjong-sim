@@ -9,7 +9,8 @@ validates parameters and moments before publishing recovery state.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -52,6 +53,7 @@ class _Optimizer:
         self.optimizer = optimizer
         (self.group,) = optimizer.param_groups
         self.params = self.group["params"]
+        self.lr: Tensor | None = None
         if self.group["fused"]:
             for param in self.params:
                 slot = optimizer.state[param]
@@ -69,6 +71,10 @@ class _Optimizer:
             self.max_squares = (
                 self._slots("max_exp_avg_sq") if self.group["amsgrad"] else []
             )
+            # Graph replays read the same device address without changing param_groups.
+            self.lr = torch.tensor(
+                self.group["lr"], device=self.params[0].device, dtype=torch.float32
+            )
 
     def _slots(self, name: str) -> list[Tensor]:
         return [self.optimizer.state[param][name] for param in self.params]
@@ -76,7 +82,8 @@ class _Optimizer:
     @torch.no_grad()
     def step(self, grads: tuple[Tensor, ...], found_inf: Tensor | None) -> None:
         options = self.group
-        if not options["fused"]:
+        lr = self.lr
+        if lr is None:
             for param, grad in zip(self.params, grads, strict=True):
                 param.grad = grad
             try:
@@ -98,7 +105,7 @@ class _Optimizer:
             self.max_squares,
             self.steps,
             amsgrad=options["amsgrad"],
-            lr=options["lr"],
+            lr=lr,
             beta1=options["betas"][0],
             beta2=options["betas"][1],
             weight_decay=options["weight_decay"],
@@ -191,8 +198,12 @@ class OptimizeRuntime:
         )
         self.critic_update: _Optimizer | None = None
         self.actor_update: _Optimizer | None = None
+        self.entropy_coef: float | Tensor = config.entropy_coef
         if self.fast:
             self.failed = torch.zeros((), dtype=torch.bool, device=self.device)
+            self.entropy_coef = torch.tensor(
+                config.entropy_coef, dtype=torch.float32, device=self.device
+            )
         self.format = torch.contiguous_format if self.fast else torch.channels_last
         self.graphs: dict[int, _GraphBucket] = {}
         self.graph_enabled = (
@@ -223,6 +234,31 @@ class OptimizeRuntime:
             self.critic_update = _Optimizer(self.models.critic_optimizer)
         if ppo and self.actor_update is None:
             self.actor_update = _Optimizer(self.models.actor_optimizer)
+
+    @contextmanager
+    def _learning_rates(self, critic_lr: float, actor_lr: float | None) -> Iterator[None]:
+        # Only ordinary AdamW reads the scheduled LR from its parameter group.
+        # Restore the base options before the optimizer is saved for recovery.
+        restore = []
+        models = self.models
+        try:
+            for optimizer, update, lr in (
+                (models.critic_optimizer, self.critic_update, critic_lr),
+                (models.actor_optimizer, self.actor_update, actor_lr),
+            ):
+                if lr is None:
+                    continue
+                if update is not None and update.lr is not None:
+                    update.lr.fill_(lr)
+                else:
+                    (group,) = optimizer.param_groups
+                    if group["lr"] != lr:
+                        restore.append((group, group["lr"]))
+                        group["lr"] = lr
+            yield
+        finally:
+            for group, base in restore:
+                group["lr"] = base
 
     def _encode(self, network, features: tuple[Tensor, Tensor]) -> Tensor:
         return network.state_encoder._encode_features(
@@ -302,7 +338,7 @@ class OptimizeRuntime:
                 checks=checks,
             )
             return training.actor_loss(
-                ratio, policy.advantages, kl, entropy, self.config
+                ratio, policy.advantages, kl, entropy, self.config, self.entropy_coef
             )
 
     def _critic_loss(self, batch, features, checks) -> Tensor:
@@ -445,9 +481,10 @@ class OptimizeRuntime:
         self,
         rollout: Rollout,
         version: int,
-        phase: str,
         shuffle: torch.Generator,
         profiler: IterationProfile | None = None,
+        *,
+        ppo_step: int | None,
     ) -> dict:
         section = profiler.optimize_section if profiler is not None else nullcontext
         actor_section = (
@@ -457,7 +494,13 @@ class OptimizeRuntime:
             partial(section, prefix="critic_") if profiler is not None else section
         )
         config = self.config
-        ppo = phase == "ppo"
+        critic_lr = config.critic_optimizer.lr
+        actor_lr = entropy_coef = None
+        ppo = ppo_step is not None
+        if ppo_step is not None:
+            critic_lr = config.critic_lr_schedule.value(critic_lr, ppo_step)
+            actor_lr = config.actor_lr_schedule.value(config.actor_optimizer.lr, ppo_step)
+            entropy_coef = config.entropy_schedule.value(config.entropy_coef, ppo_step)
         with section("prepare_targets"):
             targets = training.prepare_targets(rollout, version, config)
         rows = len(targets.rows)
@@ -483,58 +526,74 @@ class OptimizeRuntime:
             if ppo and batches.staged_bytes:
                 with section("cache_reference"):
                     self._cache_reference(batches, rows)
+        if entropy_coef is not None:
+            if isinstance(self.entropy_coef, Tensor):
+                self.entropy_coef.fill_(entropy_coef)
+            else:
+                self.entropy_coef = entropy_coef
         actor_updates, critic_updates = [], []
-        for _ in range(config.epochs):
-            order = torch.randperm(rows, generator=shuffle)
-            device_order = (
-                order.to(self.device, non_blocking=True)
-                if batches.staged_bytes
-                else order
-            )
-            for positions, device_positions in zip(
-                order.split(config.minibatch_size),
-                device_order.split(config.minibatch_size),
-                strict=True,
-            ):
-                size = len(positions)
-                width = self._bucket_width(batches, positions, ppo)
-                if width is not None:
-                    bucket = self.graphs.get(width)
-                    if bucket is None:
-                        with section("graph_capture"):
-                            bucket = self.graphs[width] = _GraphBucket(self, width)
-                    with section("collate"):
-                        batches.gather_into(bucket.batch, device_positions)
-                    with section("graph_replay"):
-                        actor, critic = bucket.replay()
-                    if profiler is not None:
-                        profiler.optimize_graph_minibatches += 1
-                        profiler.padded_candidates += size * width
-                else:
-                    with section("collate"):
-                        batch = batches.batch(
-                            positions, training=True, device_positions=device_positions
-                        )
-                    if profiler is not None and ppo:
-                        profiler.padded_candidates += batch.policy.inputs.mask.numel()
-                    if self.fast:
-                        actor, critic = self._fast_batch(
-                            batch, actor_section, critic_section, section
-                        )
+        with self._learning_rates(critic_lr, actor_lr):
+            for _ in range(config.epochs):
+                order = torch.randperm(rows, generator=shuffle)
+                device_order = (
+                    order.to(self.device, non_blocking=True)
+                    if batches.staged_bytes
+                    else order
+                )
+                for positions, device_positions in zip(
+                    order.split(config.minibatch_size),
+                    device_order.split(config.minibatch_size),
+                    strict=True,
+                ):
+                    size = len(positions)
+                    width = self._bucket_width(batches, positions, ppo)
+                    if width is not None:
+                        bucket = self.graphs.get(width)
+                        if bucket is None:
+                            with section("graph_capture"):
+                                bucket = self.graphs[width] = _GraphBucket(self, width)
+                        with section("collate"):
+                            batches.gather_into(bucket.batch, device_positions)
+                        with section("graph_replay"):
+                            actor, critic = bucket.replay()
+                        if profiler is not None:
+                            profiler.optimize_graph_minibatches += 1
+                            profiler.padded_candidates += size * width
                     else:
-                        actor, critic = self._exact_batch(
-                            batch, actor_section, critic_section
-                        )
-                if actor is not None:
-                    actor_updates.append((*actor, size))
-                critic_updates.append((*critic, size))
+                        with section("collate"):
+                            batch = batches.batch(
+                                positions,
+                                training=True,
+                                device_positions=device_positions,
+                            )
+                        if profiler is not None and ppo:
+                            profiler.padded_candidates += (
+                                batch.policy.inputs.mask.numel()
+                            )
+                        if self.fast:
+                            actor, critic = self._fast_batch(
+                                batch, actor_section, critic_section, section
+                            )
+                        else:
+                            actor, critic = self._exact_batch(
+                                batch, actor_section, critic_section
+                            )
+                    if actor is not None:
+                        actor_updates.append((*actor, size))
+                    critic_updates.append((*critic, size))
         with section("validate_iteration"):
             self._validate_models()
             if self.fast and bool(self.failed):
                 raise ValueError("nonfinite CUDA Optimize forward, loss or gradient")
         with section("evaluate_rollout"):
+            diagnostics = self._evaluate(targets, batches)
+            diagnostics.update(
+                actor_lr=actor_lr,
+                critic_lr=critic_lr,
+                entropy_coef=entropy_coef,
+            )
             return training.update_summary(
-                self._evaluate(targets, batches),
+                diagnostics,
                 actor_updates,
                 critic_updates,
                 rows * config.epochs,

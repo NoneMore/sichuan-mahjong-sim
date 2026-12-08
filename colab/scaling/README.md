@@ -107,8 +107,10 @@ Pass these via `colab exec --env`. Experiment ID defaults to `rl-scaling-seed7`;
 | `MAHJONG_BC_CHECKPOINT` | `/content/checkpoints/bc.pt`; may point to a shared Drive checkpoint for new runs |
 | `MAHJONG_RL_CONFIG_JSON` | Optional [RL config file](../../rl/README.md#configuration) for new runs, using RL defaults for omitted fields |
 | `MAHJONG_RL_SEED`, `MAHJONG_RL_TRAIN_SEED_START` | `7`, `6000000` (without a config file) |
-| `MAHJONG_RL_GAMES_PER_ITER`, `MAHJONG_RL_CONCURRENT_GAMES`, `MAHJONG_RL_BATCH_SIZE` | `64`, `32`, `64` (without a config file) |
+| `MAHJONG_RL_GAMES_PER_ITER`, `MAHJONG_RL_CONCURRENT_GAMES`, `MAHJONG_RL_BATCH_SIZE` | `64`, `64`, `64` (without a config file) |
 | `MAHJONG_RL_WARMUP`, `MAHJONG_RL_KL_COEF`, `MAHJONG_RL_ENTROPY_COEF` | `2`, `0.02`, `0.01` (without a config file) |
+| `MAHJONG_RL_HISTORY_CAPACITY`, `MAHJONG_RL_PUBLICATION_INTERVAL` | Optional overrides for opponent pool size and snapshot interval (without a config file) |
+| `MAHJONG_RL_ACTOR_LR_SCHEDULE`, `MAHJONG_RL_CRITIC_LR_SCHEDULE`, `MAHJONG_RL_ENTROPY_SCHEDULE` | Optional [RL schedule objects](../../rl/README.md#configuration) as JSON (without a config file) |
 | `MAHJONG_RL_PPO_ITERS` | `256` for new runs without a config file; an explicit value sets the initial budget or extends a saved budget |
 | `MAHJONG_RL_CHUNK_ITERS`, `MAHJONG_RL_MAX_CHUNKS`, `MAHJONG_RL_MAX_MINUTES` | `16`, `0`, `0` (zero means no cap for the last two) |
 | `MAHJONG_RL_NO_CUDA_GRAPHS` | `1` selects eager execution on a new CUDA run or retries in eager mode on resume |
@@ -120,5 +122,5 @@ Pass these via `colab exec --env`. Experiment ID defaults to `rl-scaling-seed7`;
 | `MAHJONG_EVAL_SEEDS_FILE` | Custom seed file instead of generating a cohort |
 | `MAHJONG_EVAL_MILESTONES`, `MAHJONG_EVAL_STEP` | `auto`, `32`; an explicit list such as `32,128` still includes P0 |
 | `MAHJONG_EVAL_ARENA_PAIRS` | `auto`, `none`, or explicit pairs such as `256:128,128:0` |
-| `MAHJONG_EVAL_DEVICE`, `MAHJONG_EVAL_BATCH_SIZE`, `MAHJONG_EVAL_CONCURRENT_GAMES` | Auto device, `64`, `32` |
+| `MAHJONG_EVAL_DEVICE`, `MAHJONG_EVAL_BATCH_SIZE`, `MAHJONG_EVAL_CONCURRENT_GAMES` | Auto device, `64`, `64` |
 | `MAHJONG_EVAL_TEACHER_CACHE_BYTES` | Native default; `0` disables the Teacher cache for compare |

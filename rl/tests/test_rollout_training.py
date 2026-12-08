@@ -14,7 +14,7 @@ from mahjong_eval.execution import (
 )
 from mahjong_rl import _optimize_batches, training
 from mahjong_rl._optimize_runtime import OptimizeRuntime
-from mahjong_rl.config import TrainConfig
+from mahjong_rl.config import ScheduleConfig, TrainConfig
 from mahjong_rl.model import FiniteChecks, legal_log_probs
 from mahjong_rl.planning import PlannedGame
 from mahjong_rl.recovery import Models
@@ -310,11 +310,44 @@ def test_optimize_graph_fallbacks(case, small_model, monkeypatch):
         )
     models = Models.create(small_model, config)
     runtime = OptimizeRuntime(models, config)
-    result = runtime.optimize(rollout, 1, "ppo", torch.Generator().manual_seed(7), None)
+    result = runtime.optimize(rollout, 1, torch.Generator().manual_seed(7), ppo_step=0)
     assert len(result["actor_grad_norms"]) == len(result["critic_grad_norms"]) == 2
     assert bool(runtime.graphs) == (case == "short")
     for optimizer in (models.actor_optimizer, models.critic_optimizer):
         assert all(slot["step"].item() == 2 for slot in optimizer.state.values())
+
+
+@CUDA
+def test_optimize_graph_replay_uses_updated_lr_and_entropy(small_model):
+    collector, plan, games = complete_example()
+    rollout = collector.complete(plan, games)
+    stop = ScheduleConfig("linear", end_factor=0.0, horizon=1)
+    config = TrainConfig(
+        device="cuda",
+        minibatch_size=3,
+        epochs=1,
+        actor_lr_schedule=stop,
+        critic_lr_schedule=stop,
+        entropy_coef=0.1,
+        entropy_schedule=replace(stop, horizon=2),
+    )
+    models = Models.create(small_model, config)
+    runtime = OptimizeRuntime(models, config)
+    params = [*models.actor.parameters(), *models.critic.parameters()]
+    shuffle = torch.Generator().manual_seed(7)
+    runtime.optimize(rollout, 1, shuffle, ppo_step=0)
+    captured = dict(runtime.graphs)
+    assert captured
+    trained = [param.detach().clone() for param in params]
+
+    # Reuse the same full batch at zero LR to isolate the entropy loss term.
+    half = runtime.optimize(rollout, 1, shuffle, ppo_step=1)
+    zero = runtime.optimize(rollout, 1, shuffle, ppo_step=2)
+    torch.testing.assert_close(params, trained, rtol=0, atol=0)
+    assert zero["actor_loss"] - half["actor_loss"] == pytest.approx(
+        0.05 * half["entropy"], abs=1e-7
+    )
+    assert runtime.graphs == captured
 
 
 class Logits(nn.Module):
@@ -353,7 +386,9 @@ def test_policy_objective_uses_every_legal_action_and_masks_padding():
     assert kl.tolist() == pytest.approx(expected_kl, abs=1e-7)
     assert entropy.tolist() == pytest.approx(expected_entropy, abs=1e-7)
     config = TrainConfig(kl_coef=0.25, entropy_coef=0.1)
-    loss = training.actor_loss(ratio, torch.tensor([2.0, -1.0]), kl, entropy, config)
+    loss = training.actor_loss(
+        ratio, torch.tensor([2.0, -1.0]), kl, entropy, config, config.entropy_coef
+    )
     expected_loss = (
         -2.4 + 0.8 + 0.25 * sum(expected_kl) - 0.1 * sum(expected_entropy)
     ) / 2
@@ -388,7 +423,10 @@ def test_invalid_policy_terms_abort_before_backward(failure):
         old,
         checks=checks,
     )
-    loss = training.actor_loss(ratio, torch.ones(1), kl, entropy, TrainConfig())
+    config = TrainConfig()
+    loss = training.actor_loss(
+        ratio, torch.ones(1), kl, entropy, config, config.entropy_coef
+    )
     if failure == "ratio":
         # Clipping can hide an overflowing ratio in an otherwise finite loss.
         assert loss.isfinite()
@@ -457,7 +495,7 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
 
     monkeypatch.setattr(training, "update", observe)
     result = OptimizeRuntime(models, config).optimize(
-        rollout, 1, "ppo", torch.Generator().manual_seed(7)
+        rollout, 1, torch.Generator().manual_seed(7), ppo_step=0
     )
     assert len(calls) == 1
     for old, new in zip(

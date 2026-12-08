@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import mahjong_eval
 import pytest
-from mahjong_rl.config import MODES, U64_MAX, TrainConfig, allocate_games
+from mahjong_rl.config import MODES, U64_MAX, ScheduleConfig, TrainConfig, allocate_games
 from mahjong_rl.planning import (
     LEARNER,
     MIXED_MODES,
@@ -46,6 +46,14 @@ from mahjong_rl.planning import (
         ("actor_optimizer", {"eps": 0}),
         ("critic_optimizer", {"weight_decay": -1}),
         ("actor_optimizer", {"fused": True}),
+        ("actor_lr_schedule", {"kind": "exponential", "end_factor": 0.1, "horizon": 10}),
+        ("actor_lr_schedule", {"kind": "constant", "end_factor": 0.5}),
+        ("actor_lr_schedule", {"kind": "constant", "horizon": 10}),
+        ("critic_lr_schedule", {"kind": "linear", "end_factor": 0.1}),
+        ("critic_lr_schedule", {"kind": "linear", "end_factor": -0.1, "horizon": 10}),
+        ("actor_lr_schedule", {"kind": "linear", "end_factor": 1e44, "horizon": 2}),
+        ("entropy_schedule", {"kind": "cosine", "end_factor": 0.0, "horizon": 0}),
+        ("entropy_schedule", "linear"),
         ("unexpected", 1),
     ],
 )
@@ -58,6 +66,9 @@ def test_resolved_config_round_trips():
     config = TrainConfig.from_dict(
         {
             "critic_optimizer": {"amsgrad": True},
+            "actor_lr_schedule": {"kind": "cosine", "end_factor": 0.1, "horizon": 100},
+            "critic_lr_schedule": {"kind": "linear", "end_factor": 0.25, "horizon": 50},
+            "entropy_schedule": {"kind": "linear", "end_factor": 0.0, "horizon": 80},
             "device": "cpu:0",
             "rollout_cuda_graphs": False,
         }
@@ -66,6 +77,9 @@ def test_resolved_config_round_trips():
     assert config.concurrent_games == 64
     assert config.rollout_schedule == "fast_forward"
     assert config.rollout_cuda_graphs is False
+    assert config.actor_lr_schedule == ScheduleConfig("cosine", 0.1, 100)
+    assert config.critic_lr_schedule == ScheduleConfig("linear", 0.25, 50)
+    assert config.entropy_schedule == ScheduleConfig("linear", 0.0, 80)
     assert TrainConfig.from_dict(config.to_dict()).to_dict() == config.to_dict()
 
 

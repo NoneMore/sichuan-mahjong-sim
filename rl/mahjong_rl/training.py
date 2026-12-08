@@ -114,13 +114,18 @@ def policy_terms(
 
 
 def actor_loss(
-    ratio: Tensor, advantages: Tensor, kl: Tensor, entropy: Tensor, config: TrainConfig
+    ratio: Tensor,
+    advantages: Tensor,
+    kl: Tensor,
+    entropy: Tensor,
+    config: TrainConfig,
+    entropy_coef: float | Tensor,
 ) -> Tensor:
     epsilon = config.clip_epsilon
     surrogate = torch.minimum(
         ratio * advantages, ratio.clamp(1 - epsilon, 1 + epsilon) * advantages
     )
-    return (-surrogate + config.kl_coef * kl - config.entropy_coef * entropy).mean()
+    return (-surrogate + config.kl_coef * kl - entropy_coef * entropy).mean()
 
 
 def _floating_tensors(value: object) -> Iterator[Tensor]:

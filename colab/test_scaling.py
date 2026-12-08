@@ -50,6 +50,9 @@ class ScalingPublicationTest(unittest.TestCase):
                     "entropy": 1.2,
                     "clipping_fraction": 0.05,
                     "approx_old_new_kl": 0.002,
+                    "actor_lr": 1e-4 / ordinal,
+                    "critic_lr": 3e-4 / ordinal,
+                    "entropy_coef": 0.002 / ordinal,
                 },
                 "games_sha256": hashlib.sha256(shard_bytes).hexdigest(),
                 "previous_sha256": digest_tip,
@@ -259,6 +262,9 @@ class ScalingPublicationTest(unittest.TestCase):
         ][0]
         self.assertEqual(p1_row["actor_loss"], 0.2)
         self.assertEqual(p1_row["explained_variance"], 0.5)
+        self.assertAlmostEqual(p1_row["actor_lr"], 5e-5)
+        self.assertAlmostEqual(p1_row["critic_lr"], 1.5e-4)
+        self.assertAlmostEqual(p1_row["entropy_coef"], 0.001)
 
         (self.run / "snapshots").mkdir(parents=True)
         (self.run / "games").mkdir()

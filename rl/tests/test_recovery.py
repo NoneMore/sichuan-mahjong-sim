@@ -23,7 +23,7 @@ from mahjong_rl import (
     rollout,
     run,
 )
-from mahjong_rl.config import U64_MAX, TrainConfig
+from mahjong_rl.config import U64_MAX, ScheduleConfig, TrainConfig
 from mahjong_rl.history import DIAGNOSTICS_LOG, GAMES_DIR, PENDING_SHARD, games_shard_name
 from mahjong_rl.planning import Snapshot
 from mahjong_rl.recovery import COMMIT_NAME, SNAPSHOT_DIR, read_commit, write_commit
@@ -348,9 +348,16 @@ def test_resume_without_graphs_after_capture_failure(
     verify_pool(directory, committed)
 
 
-def test_exhausted_extension_matches_uninterrupted_longer_budget(
+def test_exhausted_extension_preserves_schedules_and_replay(
     tmp_path, bc_checkpoint, small_run, monkeypatch
 ):
+    config = replace(
+        small_run,
+        publication_interval=2,
+        actor_lr_schedule=ScheduleConfig("cosine", end_factor=0.1, horizon=3),
+        critic_lr_schedule=ScheduleConfig("linear", end_factor=0.2, horizon=2),
+        entropy_schedule=ScheduleConfig("linear", end_factor=0.0, horizon=2),
+    )
     monkeypatch.setattr(run, "uuid4", lambda: SimpleNamespace(hex="a" * 32))
     short = tmp_path / "short"
     long = tmp_path / "long"
@@ -358,11 +365,11 @@ def test_exhausted_extension_matches_uninterrupted_longer_budget(
     run.train(
         bc_checkpoint,
         long,
-        config=replace(small_run, ppo_iterations=2, publication_interval=2),
+        config=replace(config, ppo_iterations=4),
     )
     long_traces = traces[:]
     traces.clear()
-    run.train(bc_checkpoint, short, config=replace(small_run, publication_interval=2))
+    run.train(bc_checkpoint, short, config=config)
     before = read_commit(short)
     assert before["progress"]["ppo"] == 1
     assert [item["publication_index"] for item in before["pool"]] == [0]
@@ -371,34 +378,46 @@ def test_exhausted_extension_matches_uninterrupted_longer_budget(
     with monkeypatch.context() as patch:
         patch.setattr(run, "collect", fail_collection)
         with pytest.raises(RuntimeError, match="injected collection"):
-            run.resume(short, ppo_iterations=2)
+            run.resume(short, ppo_iterations=4)
     extended = read_commit(short)
     assert extended["budget_extensions"] == [
         {
             "old_total": 1,
-            "new_total": 2,
+            "new_total": 4,
             "completed_warmup": 1,
             "completed_ppo": 1,
         }
     ]
     expected = {
         **before,
-        "config": {**before["config"], "ppo_iterations": 2},
+        "config": {**before["config"], "ppo_iterations": 4},
         "budget_extensions": extended["budget_extensions"],
     }
     equal(expected, extended)
     with pytest.raises(ValueError, match="budget cannot decrease"):
         run.resume(short, ppo_iterations=1)
 
+    # Resume once more after an iteration with non-base coefficients.
     run.resume(short, iteration_limit=1)
+    run.resume(short)
     final = read_commit(short)
-    assert final["progress"]["warmup"] == 1 and final["progress"]["ppo"] == 2
+    assert final["progress"]["warmup"] == 1 and final["progress"]["ppo"] == 4
     assert traces == long_traces
     control = read_commit(long)
     verify_pool(long, control)
     verify_pool(short, final)
     equal(logical_state(control, long), logical_state(final, short))
-    assert len(list((short / SNAPSHOT_DIR).glob("*.pt"))) == 2
+    assert len(list((short / SNAPSHOT_DIR).glob("*.pt"))) == 3
+
+    iterations = run.status(short, include_diagnostics=True)["iterations"]
+    warmup, *ppo = [entry["diagnostics"] for entry in iterations]
+    assert warmup["actor_lr"] is warmup["entropy_coef"] is None
+    assert warmup["critic_lr"] == config.critic_optimizer.lr
+    assert [d["actor_lr"] for d in ppo] == pytest.approx(
+        [1e-4, 0.775e-4, 0.325e-4, 0.1e-4]
+    )
+    assert [d["critic_lr"] for d in ppo] == pytest.approx([3e-4, 1.8e-4, 0.6e-4, 0.6e-4])
+    assert [d["entropy_coef"] for d in ppo] == pytest.approx([0.01, 0.005, 0.0, 0.0])
 
 
 def test_reject_bad_artifacts_source_runtime_and_state_before_collection(
