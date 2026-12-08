@@ -4,52 +4,97 @@ use pyo3::types::PyDict;
 use sichuan_mahjong_neural::collection::{
     action_kind_id, encode_action, stage_id, ACTION_KIND_NAMES,
 };
-use sichuan_mahjong_neural::encoding::{encode, ACTION_WIDTH};
+use sichuan_mahjong_neural::encoding::{
+    encode, Candidate, EncodedDecision, StateFeatures, ACTION_WIDTH, STATE_WIDTH,
+};
 use sichuan_mahjong_sim::{Action, Decision as GameDecision, EndReason, GameResult};
 
-/// One pending decision with an owned, player-visible numeric snapshot and the
-/// canonical semantic actions used to resolve local indices.
+pub(super) const STAGE_COUNT: usize = 5;
+pub(super) const ACTION_KIND_COUNT: usize = 9;
+
+const _: () = {
+    assert!(ACTION_KIND_NAMES.len() == ACTION_KIND_COUNT);
+};
+
+/// Per-seat decision, forced-breakdown, and native-teacher counters owned by
+/// one [`Env`](crate::env::Env) across a single game.
+#[derive(Clone, Copy, Default)]
+pub(super) struct GameCounters {
+    pub(super) decisions_by_seat: [u64; 4],
+    pub(super) forced_by_seat: [u64; 4],
+    pub(super) teacher_queries_by_seat: [u64; 4],
+    pub(super) teacher_seconds_by_seat: [f64; 4],
+    pub(super) forced_stages_by_seat: [[u64; STAGE_COUNT]; 4],
+    pub(super) forced_action_kinds_by_seat: [[u64; ACTION_KIND_COUNT]; 4],
+}
+
+impl GameCounters {
+    pub(super) fn record_decision(
+        &mut self,
+        seat: usize,
+        stage: u8,
+        action: &Action,
+        forced: bool,
+    ) {
+        self.decisions_by_seat[seat] += 1;
+        if forced {
+            self.forced_by_seat[seat] += 1;
+            self.forced_stages_by_seat[seat][usize::from(stage)] += 1;
+            self.forced_action_kinds_by_seat[seat][usize::from(action_kind_id(action))] += 1;
+        }
+    }
+
+    pub(super) fn record_teacher(&mut self, seat: usize, elapsed_seconds: f64) {
+        self.decisions_by_seat[seat] += 1;
+        self.teacher_queries_by_seat[seat] += 1;
+        self.teacher_seconds_by_seat[seat] += elapsed_seconds;
+    }
+}
+
+/// Cached canonical actions and identity for the currently exposed pending
+/// decision. Numeric feature buffers are written straight into NumPy arrays and
+/// are not retained on the Rust handle.
 pub(super) struct PendingDecision {
     pub(super) decision_id: u64,
     pub(super) actor_seat: u8,
-    stage: u8,
-    state: Vec<f32>,
-    candidate_features: Vec<f32>,
+    pub(super) stage: u8,
     pub(super) candidate_actions: Vec<Action>,
 }
 
-impl PendingDecision {
-    pub(super) fn snapshot(decision: &GameDecision<'_>, decision_id: u64) -> PyResult<Self> {
+/// Pure-Rust encoded snapshot built without holding the GIL, then materialized
+/// directly into owned NumPy arrays under the GIL.
+pub(super) struct EncodedSnapshot {
+    pending: PendingDecision,
+    encoded: EncodedDecision,
+}
+
+impl EncodedSnapshot {
+    pub(super) fn capture(decision: &GameDecision<'_>, decision_id: u64) -> Self {
         let encoded = encode(decision);
-        let mut candidate_features = Vec::with_capacity(encoded.candidates.len() * ACTION_WIDTH);
-        let mut candidate_actions = Vec::with_capacity(encoded.candidates.len());
-        for candidate in &encoded.candidates {
-            candidate_features.extend_from_slice(&candidate.features.flatten());
-            candidate_actions.push(candidate.action);
-        }
-        Ok(Self {
+        let candidate_actions = encoded
+            .candidates
+            .iter()
+            .map(|candidate| candidate.action)
+            .collect();
+        let pending = PendingDecision {
             decision_id,
             actor_seat: decision.seat.index() as u8,
             stage: stage_id(decision.observation.stage),
-            state: encoded.state.flatten().to_vec(),
-            candidate_features,
             candidate_actions,
-        })
+        };
+        Self { pending, encoded }
     }
 
-    pub(super) fn to_python(&self, py: Python<'_>) -> PyResult<Decision> {
-        Ok(Decision {
-            decision_id: self.decision_id,
-            actor_seat: self.actor_seat,
-            stage: self.stage,
-            candidate_count: self.candidate_actions.len(),
-            state: state_array(py, &self.state),
-            candidate_features: candidate_array(
-                py,
-                self.candidate_actions.len(),
-                &self.candidate_features,
-            ),
-        })
+    pub(super) fn into_python(self, py: Python<'_>) -> (PendingDecision, Decision) {
+        let decision = Decision {
+            decision_id: self.pending.decision_id,
+            actor_seat: self.pending.actor_seat,
+            stage: self.pending.stage,
+            candidate_count: self.pending.candidate_actions.len(),
+            state: state_array(py, &self.encoded.state),
+            candidate_features: candidate_array(py, &self.encoded.candidates),
+        };
+        (self.pending, decision)
     }
 }
 
@@ -100,6 +145,20 @@ impl Decision {
     }
 }
 
+type StageRow = (u64, u64, u64, u64, u64);
+type ActionKindRow = (u64, u64, u64, u64, u64, u64, u64, u64, u64);
+
+fn stage_row(counts: [u64; STAGE_COUNT]) -> StageRow {
+    (counts[0], counts[1], counts[2], counts[3], counts[4])
+}
+
+fn action_kind_row(counts: [u64; ACTION_KIND_COUNT]) -> ActionKindRow {
+    (
+        counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7],
+        counts[8],
+    )
+}
+
 /// Terminal settlement of one environment game.
 #[pyclass(module = "mahjong_eval._native", frozen)]
 pub(super) struct Terminal {
@@ -114,6 +173,7 @@ pub(super) struct Terminal {
     end_reason: &'static str,
     scores: [i32; 4],
     winners: [bool; 4],
+    counters: GameCounters,
 }
 
 #[pymethods]
@@ -140,6 +200,60 @@ impl Terminal {
         )
     }
 
+    /// Accepted decisions by seat, including forced choices.
+    #[getter]
+    fn decisions_by_seat(&self) -> (u64, u64, u64, u64) {
+        let d = self.counters.decisions_by_seat;
+        (d[0], d[1], d[2], d[3])
+    }
+
+    /// Forced single-candidate decisions by seat.
+    #[getter]
+    fn forced_by_seat(&self) -> (u64, u64, u64, u64) {
+        let f = self.counters.forced_by_seat;
+        (f[0], f[1], f[2], f[3])
+    }
+
+    /// Non-forced native teacher decisions resolved inside `advance`, by seat.
+    #[getter]
+    fn teacher_queries_by_seat(&self) -> (u64, u64, u64, u64) {
+        let q = self.counters.teacher_queries_by_seat;
+        (q[0], q[1], q[2], q[3])
+    }
+
+    /// Native teacher `choose` wall seconds accumulated inside `advance`, by seat.
+    #[getter]
+    fn teacher_seconds_by_seat(&self) -> (f64, f64, f64, f64) {
+        let s = self.counters.teacher_seconds_by_seat;
+        (s[0], s[1], s[2], s[3])
+    }
+
+    /// Forced decisions by seat and v1 stage code (`0..5`).
+    #[getter]
+    fn forced_stages_by_seat(&self) -> (StageRow, StageRow, StageRow, StageRow) {
+        let rows = self.counters.forced_stages_by_seat;
+        (
+            stage_row(rows[0]),
+            stage_row(rows[1]),
+            stage_row(rows[2]),
+            stage_row(rows[3]),
+        )
+    }
+
+    /// Forced decisions by seat and v1 action kind code (`0..9`).
+    #[getter]
+    fn forced_action_kinds_by_seat(
+        &self,
+    ) -> (ActionKindRow, ActionKindRow, ActionKindRow, ActionKindRow) {
+        let rows = self.counters.forced_action_kinds_by_seat;
+        (
+            action_kind_row(rows[0]),
+            action_kind_row(rows[1]),
+            action_kind_row(rows[2]),
+            action_kind_row(rows[3]),
+        )
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Terminal(seed={}, decisions={}, end_reason={}, scores={:?}, winners={:?})",
@@ -154,6 +268,7 @@ pub(super) fn terminal_object(
     seed: u64,
     decisions: u64,
     result: &GameResult,
+    counters: GameCounters,
 ) -> PyResult<Py<PyAny>> {
     let terminal = Terminal {
         seed,
@@ -161,6 +276,7 @@ pub(super) fn terminal_object(
         end_reason: end_reason_name(result.end_reason),
         scores: result.scores,
         winners: result.winners,
+        counters,
     };
     Ok(Py::new(py, terminal)?.into_any())
 }
@@ -210,29 +326,31 @@ pub(super) fn set_terminal_fields(
     Ok(())
 }
 
-/// Copies state values into a NumPy-owned array. The Python array owns its
-/// allocation (`OWNDATA`) and never references game or encoder memory.
-fn state_array(py: Python<'_>, values: &[f32]) -> Py<PyArray1<f32>> {
-    let array = PyArray1::<f32>::zeros(py, [values.len()], false);
+/// Writes state values directly into a NumPy-owned array (`OWNDATA`, `base is None`).
+fn state_array(py: Python<'_>, state: &StateFeatures) -> Py<PyArray1<f32>> {
+    let flat = state.flatten();
+    let array = PyArray1::<f32>::zeros(py, [STATE_WIDTH], false);
     {
         let mut writable = array.readwrite();
         writable
             .as_slice_mut()
             .expect("new state array is contiguous")
-            .copy_from_slice(values);
+            .copy_from_slice(&flat);
     }
     array.unbind()
 }
 
-/// Copies canonical candidate rows into a NumPy-owned C-contiguous array.
-fn candidate_array(py: Python<'_>, rows: usize, values: &[f32]) -> Py<PyArray2<f32>> {
-    let array = PyArray2::<f32>::zeros(py, [rows, ACTION_WIDTH], false);
+/// Writes canonical candidate rows directly into a NumPy-owned C-contiguous array.
+fn candidate_array(py: Python<'_>, candidates: &[Candidate]) -> Py<PyArray2<f32>> {
+    let array = PyArray2::<f32>::zeros(py, [candidates.len(), ACTION_WIDTH], false);
     {
         let mut writable = array.readwrite();
-        writable
+        let slice = writable
             .as_slice_mut()
-            .expect("new candidate array is contiguous")
-            .copy_from_slice(values);
+            .expect("new candidate array is contiguous");
+        for (row, candidate) in slice.chunks_exact_mut(ACTION_WIDTH).zip(candidates.iter()) {
+            row.copy_from_slice(&candidate.features.flatten());
+        }
     }
     array.unbind()
 }

@@ -114,8 +114,12 @@ print(pending.scores)
 
 Each handle owns one game. `reset(seed)` starts a fresh game and returns a
 `Decision`; `step(id, index)` commits one cached canonical action and returns
-the next decision or terminal result. All stages and forced choices are explicit;
-one seat winning does not end play. Reset after termination is explicit.
+the next decision or terminal result. Fast-forward callers may separate
+submission and progression with `reset_fast(seed)`, `commit(id, index)` and
+`advance(teacher_mask, cache=None, measure_teacher=False)` so forced and native
+Teacher turns run in Rust without encoding or NumPy allocation. All stages and
+forced choices are explicit; one seat winning does not end play. Reset after
+termination is explicit.
 
 A `Decision` exposes `decision_id`, `actor_seat`, `stage`, `candidate_count`,
 `state` and `candidate_features`. State shape is `(1013,)`; candidates have shape
@@ -126,8 +130,10 @@ Stage codes are `0` exchange, `1` missing suit, `2` turn, `3` discard response,
 in the high and low 32 bits, respectively; sequence starts at 1 after reset.
 
 `Terminal` contains `seed`, accepted `decisions` including forced choices,
-seat-ordered `scores`, four Boolean `winners`, and `end_reason`
-(`three_winners` or `wall_exhausted`). Stale identities and invalid indices raise
+seat-ordered `scores`, four Boolean `winners`, `end_reason` (`three_winners` or
+`wall_exhausted`), and per-seat counters (`decisions_by_seat`, `forced_by_seat`,
+`teacher_queries_by_seat`, `teacher_seconds_by_seat`, `forced_stages_by_seat`,
+`forced_action_kinds_by_seat`). Stale identities and invalid indices raise
 `StaleDecisionError` / `CandidateIndexError` before mutation. Limit exhaustion
 raises `DecisionLimitError` with seed/count context rather than a terminal;
 unstarted or terminal handle misuse raises `EnvironmentStateError`.
@@ -191,13 +197,17 @@ again. Either schedule validates every round choice before the first round step.
 `on_decision(event)` receives the accepted index, forced flag, optional choice
 metadata and pre-action request after a successful step. The request carries
 the same owned snapshot seen by the selector. Forced events have empty
-metadata. Observers may retain snapshots and metadata. `on_terminal(game)`
-runs after the last accepted event and before refill. Callbacks are synchronous
-and must leave execution and policy state alone. Results contain validated
-settlement and per-seat counts in plan order. `trace=True` adds scalar decision
-entries. `diagnostics=True` adds accepted and forced counts by policy and seat,
-eligible selector rows and batches, teacher queries and timings. Selector counts
-measure calls at the request boundary.
+metadata. Alternatively, `on_selector_decision(event)` receives only accepted
+non-forced selector decisions (mutually exclusive with `on_decision`), allowing
+`schedule="fast_forward"` on the native `Env` (with `trace=False`) to advance
+forced and native Teacher turns inside Rust while populating aggregated forced
+stage and action-kind counts on `GameResult`. Observers may retain snapshots and
+metadata. `on_terminal(game)` runs after the last accepted event and before
+refill. Callbacks are synchronous and must leave execution and policy state
+alone. Results contain validated settlement and per-seat counts in plan order.
+`trace=True` adds scalar decision entries. `diagnostics=True` adds accepted and
+forced counts by policy and seat, eligible selector rows and batches, teacher
+queries and timings. Selector counts measure calls at the request boundary.
 
 `ExecutionError` stops a run with game and decision context where available.
 A game left with a pending decision at its limit stops execution before

@@ -206,3 +206,193 @@ def test_native_limit_stops_before_another_selection():
         )
     assert len(events) == 1
     assert selected == [events[0].request]
+
+
+def test_native_fast_forward_matches_slow_fast_forward_exactly(policies):
+    lineups = (
+        ("A", "A", "A", "A"),
+        ("A", "B", "A", "B"),
+        ("A", "T", "T", "A"),
+        ("T", "A", "A", "T"),
+        ("T", "T", "T", "T"),
+    )
+    specs = [
+        GameSpec(f"g-{index}", seed, seats)
+        for index, (seed, seats) in enumerate(
+            [(seed, lineups[seed % len(lineups)]) for seed in range(10)]
+        )
+    ]
+
+    def run_mode(native_fast: bool):
+        gen_a = torch.Generator().manual_seed(1234)
+        gen_b = torch.Generator().manual_seed(5678)
+        batches: list[tuple[str, tuple[tuple[str, int, int, int], ...]]] = []
+
+        class RecordingSelector:
+            def __init__(self, name: str, inner):
+                self.name = name
+                self.inner = inner
+
+            def select(self, requests):
+                batches.append(
+                    (
+                        self.name,
+                        tuple(
+                            (
+                                req.game_id,
+                                req.seat,
+                                req.decision.decision_id,
+                                req.decision.candidate_count,
+                            )
+                            for req in requests
+                        ),
+                    )
+                )
+                indices = self.inner.select(requests)
+                return [
+                    Choice(
+                        idx,
+                        (
+                            req.game_id,
+                            req.seat,
+                            req.decision.decision_id,
+                            int(idx),
+                        ),
+                    )
+                    for req, idx in zip(requests, indices, strict=True)
+                ]
+
+        cache = mahjong_eval.TeacherCache(budget_bytes=27_787_264)
+        selector_events = []
+        terminal_order = []
+
+        def record_selector(event):
+            if event.forced or event.request.policy_id == "T":
+                return
+            decision = event.request.decision
+            assert decision.state.flags["OWNDATA"]
+            assert decision.state.base is None
+            assert decision.candidate_features.flags["OWNDATA"]
+            assert decision.candidate_features.base is None
+            selector_events.append(
+                (
+                    event.request.game_id,
+                    event.request.seat,
+                    event.request.policy_id,
+                    decision.decision_id,
+                    decision.stage,
+                    decision.candidate_count,
+                    event.index,
+                    event.metadata,
+                    decision.state.view(np.uint32).copy(),
+                    decision.candidate_features.view(np.uint32).copy(),
+                )
+            )
+
+        kwargs = {
+            "policies": {
+                "A": RecordingSelector(
+                    "A", SamplingSelector(policies["A"], generator=gen_a)
+                ),
+                "B": RecordingSelector(
+                    "B", SamplingSelector(policies["B"], generator=gen_b)
+                ),
+                "T": NativeTeacher(),
+            },
+            "teacher_cache": cache,
+            "batch_size": 4,
+            "concurrent_games": 5,
+            "schedule": "fast_forward",
+            "diagnostics": True,
+            "on_terminal": lambda game: terminal_order.append(game.game_id),
+        }
+        if native_fast:
+            kwargs["on_selector_decision"] = record_selector
+        else:
+            kwargs["on_decision"] = record_selector
+
+        result = execute_games(specs, **kwargs)
+        return (
+            result,
+            batches,
+            selector_events,
+            terminal_order,
+            cache.status(),
+            gen_a.get_state(),
+            gen_b.get_state(),
+        )
+
+    slow, slow_batches, slow_events, slow_terms, slow_cache, slow_ga, slow_gb = (
+        run_mode(native_fast=False)
+    )
+    fast, fast_batches, fast_events, fast_terms, fast_cache, fast_ga, fast_gb = (
+        run_mode(native_fast=True)
+    )
+
+    assert fast_batches == slow_batches
+    assert fast_terms == slow_terms
+    assert fast_cache == slow_cache
+    assert torch.equal(fast_ga, slow_ga)
+    assert torch.equal(fast_gb, slow_gb)
+    assert fast.games == slow.games
+
+    assert len(fast_events) == len(slow_events)
+    for fast_ev, slow_ev in zip(fast_events, slow_events, strict=True):
+        assert fast_ev[:8] == slow_ev[:8]
+        np.testing.assert_array_equal(fast_ev[8], slow_ev[8])
+        np.testing.assert_array_equal(fast_ev[9], slow_ev[9])
+
+    assert fast.diagnostics is not None and slow.diagnostics is not None
+    assert fast.diagnostics.env_resets == slow.diagnostics.env_resets
+    assert fast.diagnostics.env_steps == slow.diagnostics.env_steps
+    assert fast.diagnostics.env_step_seconds >= 0.0
+    for pid in ("A", "B", "T"):
+        fp = fast.diagnostics.policies[pid]
+        sp = slow.diagnostics.policies[pid]
+        assert fp.accepted_by_seat == sp.accepted_by_seat
+        assert fp.forced_by_seat == sp.forced_by_seat
+        assert fp.selector_rows == sp.selector_rows
+        assert fp.selector_batches == sp.selector_batches
+        assert fp.teacher_queries == sp.teacher_queries
+    assert fast.diagnostics.policies["T"].selection_seconds > 0.0
+
+
+def test_native_fast_forward_two_stage_callback_order_and_limit(policies):
+    events = []
+
+    def on_selector(event):
+        assert not event.forced
+        events.append(("commit", event.request.game_id, event.request.decision.decision_id))
+
+    def on_terminal(game):
+        events.append(("terminal", game.game_id))
+
+    specs = [
+        GameSpec("g0", 0, ("A", "T", "A", "T")),
+        GameSpec("g1", 1, ("A", "T", "A", "T")),
+    ]
+    result = execute_games(
+        specs,
+        policies={"A": policies["A"], "T": NativeTeacher()},
+        batch_size=2,
+        concurrent_games=2,
+        schedule="fast_forward",
+        on_selector_decision=on_selector,
+        on_terminal=on_terminal,
+    )
+    assert len(result.games) == 2
+    assert any(item[0] == "commit" for item in events)
+    assert [item[1] for item in events if item[0] == "terminal"] in (
+        ["g0", "g1"],
+        ["g1", "g0"],
+    )
+
+    with pytest.raises(ExecutionError, match="decision limit 1"):
+        execute_games(
+            [GameSpec("limited", 0, ("A", "A", "A", "A"))],
+            policies={"A": policies["A"]},
+            decision_limit=1,
+            schedule="fast_forward",
+            on_selector_decision=lambda _: None,
+            on_terminal=lambda _: pytest.fail("unexpected terminal"),
+        )

@@ -143,9 +143,12 @@ class Rollout:
 
 
 class Collector:
-    def __init__(self, version: int, phase: str) -> None:
+    def __init__(
+        self, version: int, phase: str, *, forced_from_terminal: bool = False
+    ) -> None:
         self.version = version
         self.phase = phase
+        self._forced_from_terminal = forced_from_terminal
         self.steps: dict[tuple[str, int], list[Step]] = {}
         self.stages = {
             category: dict.fromkeys(STAGE_NAMES, 0)
@@ -162,6 +165,10 @@ class Collector:
         request, index = event.request, event.index
         if request.policy_id != LEARNER:
             return
+        if event.forced and self._forced_from_terminal:
+            raise ValueError(
+                "unexpected forced decision when aggregating forced stats from terminal"
+            )
 
         decision = request.decision
         features = decision.candidate_features
@@ -236,6 +243,31 @@ class Collector:
                         )
                     counts["eligible"] += len(steps)
                     counts["forced"] += game.forced_by_seat[seat]
+                    if self._forced_from_terminal:
+                        if (
+                            game.forced_stages_by_seat is None
+                            or game.forced_action_kinds_by_seat is None
+                        ):
+                            raise ValueError(
+                                "terminal game is missing aggregated forced decision stats"
+                            )
+                        stage_counts = game.forced_stages_by_seat[seat]
+                        kind_counts = game.forced_action_kinds_by_seat[seat]
+                        if (
+                            len(stage_counts) != len(STAGE_NAMES)
+                            or sum(stage_counts) != game.forced_by_seat[seat]
+                            or len(kind_counts) != len(ACTION_KIND_NAMES)
+                            or sum(kind_counts) != game.forced_by_seat[seat]
+                        ):
+                            raise ValueError(
+                                "terminal forced decision stats do not match forced count"
+                            )
+                        for name, count in zip(STAGE_NAMES, stage_counts, strict=True):
+                            self.stages["forced"][name] += count
+                        for name, count in zip(
+                            ACTION_KIND_NAMES, kind_counts, strict=True
+                        ):
+                            self.action_kinds["forced"][name] += count
                     if steps:
                         trajectories.append(
                             Trajectory(steps, game.scores[seat] / SCORE_SCALE)
@@ -303,7 +335,7 @@ def collect(
     *,
     profiler: IterationProfile | None = None,
 ) -> tuple[Rollout, ExecutionDiagnostics | None]:
-    collector = Collector(learner.version, phase)
+    collector = Collector(learner.version, phase, forced_from_terminal=True)
     selectors: dict[str, Selector] = {LEARNER: learner, **history}
     if profiler is not None and profiler.trace is not None:
         selectors = {
@@ -315,10 +347,10 @@ def collect(
 
     section = profiler.rollout_section if profiler is not None else nullcontext
     if profiler is None:
-        on_decision = collector.accept
+        on_selector_decision = collector.accept
     else:
 
-        def on_decision(event: AcceptedDecision) -> None:
+        def on_selector_decision(event: AcceptedDecision) -> None:
             with section("collector_accept"):
                 collector.accept(event)
 
@@ -330,7 +362,7 @@ def collect(
         concurrent_games=config.concurrent_games,
         decision_limit=config.decision_limit,
         schedule=config.rollout_schedule,
-        on_decision=on_decision,
+        on_selector_decision=on_selector_decision,
         diagnostics=profiler is not None,
     )
     with section("collector_complete"):

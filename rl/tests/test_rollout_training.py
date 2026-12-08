@@ -484,3 +484,124 @@ def test_nonfinite_gradients_do_not_step_adam():
             model, optimizer, model.weight.sqrt().sum(), 0.5, checks=FiniteChecks()
         )
     assert not optimizer.state
+
+
+def test_collector_forced_from_terminal_validation():
+    spec = GameSpec("game-a", 7, ("N", "N", "T", "T"))
+    collector = Collector(1, "warmup", forced_from_terminal=True)
+    with pytest.raises(ValueError, match="unexpected forced"):
+        collector.accept(AcceptedDecision(request(spec, 0, 1, [2]), 0, True))
+
+    missing = GameResult(
+        spec.game_id,
+        spec.seed,
+        spec.seat_policies,
+        (16, -16, 0, 0),
+        (0,),
+        "wall_exhausted",
+        (1, 1, 1, 1),
+        (1, 1, 1, 1),
+    )
+    with pytest.raises(ValueError, match="missing aggregated forced"):
+        collector.complete([PlannedGame(spec, "2N2T", None)], [missing])
+
+
+def test_rl_collect_native_fast_forward_matches_slow_path(small_model):
+    import mahjong_eval
+    from mahjong_eval.execution import NativeTeacher, execute_games
+    from mahjong_rl import rollout as rollout_mod
+    from mahjong_rl._rollout_runtime import RolloutRuntime
+    from mahjong_rl.planning import LEARNER, TEACHER, Snapshot, build_plan
+    from mahjong_rl.recovery import Models
+
+    config = TrainConfig(
+        games_per_iteration=6,
+        mode_weights=(2, 2, 2),
+        concurrent_games=4,
+        batch_size=8,
+        rollout_schedule="fast_forward",
+        teacher_cache_bytes=27_787_264,
+    )
+    models = Models.create(small_model, config)
+    snapshot = Snapshot("eq-run", 0, "0" * 64)
+    plan, _, _ = build_plan(
+        config,
+        "eq-run",
+        1,
+        0,
+        {"2N2P": 0, "2N2T": 0},
+        (snapshot,),
+        __import__("random").Random(7),
+    )
+
+    def run_collect(use_slow_on_decision: bool):
+        gen = torch.Generator().manual_seed(99)
+        runtime = RolloutRuntime(
+            models.actor,
+            models.critic,
+            torch.device("cpu"),
+            gen,
+            config.history_capacity,
+            cuda_graphs=False,
+        )
+        runtime.adopt(snapshot, models.actor)
+        history = runtime.history_selectors(plan)
+        learner = LearnerSelector(
+            models.actor,
+            models.critic,
+            torch.device("cpu"),
+            gen,
+            1,
+            runtime=runtime,
+        )
+        cache = mahjong_eval.TeacherCache(config.teacher_cache_bytes)
+        if not use_slow_on_decision:
+            out, diag = rollout_mod.collect(
+                plan, learner, history, config, "ppo", cache
+            )
+            return out, diag, cache.status(), gen.get_state()
+
+        collector = Collector(1, "ppo", forced_from_terminal=False)
+        result = execute_games(
+            [item.spec for item in plan],
+            policies={LEARNER: learner, **history, TEACHER: NativeTeacher()},
+            teacher_cache=cache,
+            batch_size=config.batch_size,
+            concurrent_games=config.concurrent_games,
+            decision_limit=config.decision_limit,
+            schedule=config.rollout_schedule,
+            on_decision=collector.accept,
+            diagnostics=True,
+        )
+        return (
+            collector.complete(plan, result.games),
+            result.diagnostics,
+            cache.status(),
+            gen.get_state(),
+        )
+
+    fast_out, _, fast_cache, fast_rng = run_collect(use_slow_on_decision=False)
+    slow_out, _, slow_cache, slow_rng = run_collect(use_slow_on_decision=True)
+
+    assert fast_cache == slow_cache
+    assert torch.equal(fast_rng, slow_rng)
+    assert fast_out.diagnostics == slow_out.diagnostics
+    assert fast_out.games == slow_out.games
+    assert len(fast_out.trajectories) == len(slow_out.trajectories)
+    for fast_traj, slow_traj in zip(
+        fast_out.trajectories, slow_out.trajectories, strict=True
+    ):
+        assert fast_traj.terminal_reward == slow_traj.terminal_reward
+        assert len(fast_traj.steps) == len(slow_traj.steps)
+        for fast_step, slow_step in zip(
+            fast_traj.steps, slow_traj.steps, strict=True
+        ):
+            assert fast_step.stage == slow_step.stage
+            assert fast_step.behavior == slow_step.behavior
+            np.testing.assert_array_equal(
+                fast_step.state.view(np.uint32), slow_step.state.view(np.uint32)
+            )
+            np.testing.assert_array_equal(
+                fast_step.candidate_features.view(np.uint32),
+                slow_step.candidate_features.view(np.uint32),
+            )
