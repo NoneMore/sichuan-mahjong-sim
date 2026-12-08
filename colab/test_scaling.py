@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -17,6 +18,7 @@ class ScalingPublicationTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(scaling, "CONTENT", root))
+        self.enterContext(patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "rl"), *sys.path]))
         self.enterContext(patch.dict(os.environ, {}, clear=True))
         (root / "drive/MyDrive").mkdir(parents=True)
         self.exp_id, self.run, self.drive = scaling.settings()
@@ -32,6 +34,7 @@ class ScalingPublicationTest(unittest.TestCase):
         (self.run / scaling.COMMIT).write_bytes(f"commit {ppo} {variant}".encode())
         version = 1 + ppo
         diag_lines = []
+        digest_tip = hashlib.sha256(b"").hexdigest()
         for ordinal in range(1, version + 1):
             shard_name = f"iter-{ordinal:06d}.jsonl.gz"
             shard_bytes = f"games {ordinal} {variant if ordinal == version else 'a'}".encode()
@@ -49,9 +52,12 @@ class ScalingPublicationTest(unittest.TestCase):
                     "approx_old_new_kl": 0.002,
                 },
                 "games_sha256": hashlib.sha256(shard_bytes).hexdigest(),
+                "previous_sha256": digest_tip,
             }
-            diag_lines.append(json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n")
-        diag_bytes = "".join(diag_lines).encode("utf-8")
+            line = (json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8")
+            diag_lines.append(line)
+            digest_tip = hashlib.sha256(line).hexdigest()
+        diag_bytes = b"".join(diag_lines)
         (self.run / scaling.DIAGNOSTICS).write_bytes(diag_bytes)
         return {
             "schema_version": 2,
@@ -62,7 +68,8 @@ class ScalingPublicationTest(unittest.TestCase):
             "last_diagnostics": json.loads(diag_lines[-1])["diagnostics"],
             "history": {
                 "diagnostics_bytes": len(diag_bytes),
-                "diagnostics_sha256": hashlib.sha256(diag_bytes).hexdigest(),
+                "last_diagnostics_offset": len(diag_bytes) - len(diag_lines[-1]),
+                "diagnostics_chain_sha256": digest_tip,
             },
         }
 
@@ -130,6 +137,7 @@ class ScalingPublicationTest(unittest.TestCase):
 
             # Append uncommitted trailing garbage to local diagnostics.jsonl before chunk 2 publish.
             state1 = self.commit(1)
+            expected_diag = (self.run / scaling.DIAGNOSTICS).read_bytes()
             with (self.run / scaling.DIAGNOSTICS).open("ab") as handle:
                 handle.write(b'{"uncommitted":true}\n')
             pub1 = scaling.publish_run(self.run, self.drive, state1, [], pub0)
@@ -142,11 +150,7 @@ class ScalingPublicationTest(unittest.TestCase):
             report = json.load(archive.extractfile("report.json"))
             self.assertNotIn("iterations", report["status"])
             archived_diag = archive.extractfile(scaling.DIAGNOSTICS).read()
-            self.assertEqual(len(archived_diag), state1["history"]["diagnostics_bytes"])
-            self.assertEqual(
-                hashlib.sha256(archived_diag).hexdigest(),
-                state1["history"]["diagnostics_sha256"],
-            )
+            self.assertEqual(archived_diag, expected_diag)
 
     def test_divergent_local_history_cannot_replace_published_boundary(self):
         prior = scaling.publish_run(self.run, self.drive, self.commit(0, variant="other"), [], None)

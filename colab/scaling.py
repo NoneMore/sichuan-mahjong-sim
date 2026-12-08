@@ -104,26 +104,19 @@ def external_history(state: dict) -> bool:
     return version == 2
 
 
-def verify_diagnostics(data: bytes, anchor: dict, source: Path) -> None:
-    if (len(data) != anchor["diagnostics_bytes"]
-            or hashlib.sha256(data).hexdigest() != anchor["diagnostics_sha256"]):
-        raise ValueError(f"RL diagnostics log integrity check failed: {source}")
-
-
 def committed_diagnostics(run: Path, state: dict) -> bytes:
-    path = run / DIAGNOSTICS
-    anchor = state["history"]
-    with path.open("rb") as handle:
-        data = handle.read(min(anchor["diagnostics_bytes"], os.fstat(handle.fileno()).st_size))
-    verify_diagnostics(data, anchor, path)
-    return data
+    from mahjong_rl._history_format import history_anchor
+
+    end = history_anchor(state)["diagnostics_bytes"]
+    with (run / DIAGNOSTICS).open("rb") as handle:
+        return handle.read(min(end, os.fstat(handle.fileno()).st_size))
 
 
 def diagnostics_entries(data: bytes, state: dict) -> list[dict]:
-    lines = data.splitlines()
-    if len(lines) != state["progress"]["version"] or (data and not data.endswith(b"\n")):
-        raise ValueError("diagnostics log line count disagrees with committed version")
-    return [json.loads(line) for line in lines]
+    # Import only for v2 so the original pinned v1 runtime can still run this script.
+    from mahjong_rl._history_format import verify_diagnostics
+
+    return verify_diagnostics(data, state)
 
 
 def game_shard(ordinal: int) -> str:
@@ -188,7 +181,6 @@ def read_recovery(
                 raise ValueError(f"missing {DIAGNOSTICS} in {drive / RECOVERY}") from exc
             with stream:
                 data = stream.read()
-            verify_diagnostics(data, state["history"], drive / RECOVERY)
             entries = diagnostics_entries(data, state)
             if restore_to is not None:
                 (restore_to / DIAGNOSTICS).write_bytes(data)
@@ -238,18 +230,22 @@ def publish_run(run: Path, drive: Path, state: dict, timing: list[dict], previou
         raise ValueError("local and Drive recovery formats differ")
     diagnostics = None
     if has_history:
+        from mahjong_rl._history_format import history_anchor, verify_boundary
+
         diagnostics = committed_diagnostics(run, state)
+        entries = diagnostics_entries(diagnostics, state)
         published_version = 0
         if saved is not None:
-            # Ordinals can only be reused after proving the saved history is a prefix.
-            anchor = saved["history"]
+            # The verified local chain makes its matching saved boundary a prefix proof.
+            anchor = history_anchor(saved)
             if anchor != state["history"]:
                 try:
-                    verify_diagnostics(diagnostics[:anchor["diagnostics_bytes"]], anchor, run / DIAGNOSTICS)
+                    line = diagnostics[anchor["last_diagnostics_offset"]:anchor["diagnostics_bytes"]]
+                    verify_boundary(line, saved, anchor)
                 except ValueError as exc:
                     raise ValueError(f"local and Drive diagnostics histories disagree: {run} and {drive}") from exc
             published_version = saved["progress"]["version"]
-        for ordinal, entry in enumerate(diagnostics_entries(diagnostics, state), 1):
+        for ordinal, entry in enumerate(entries, 1):
             name = game_shard(ordinal)
             target = drive / GAMES / name
             if ordinal > published_version or not target.is_file():

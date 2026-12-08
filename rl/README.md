@@ -152,20 +152,28 @@ both optimizers so the new defaults apply. This does not migrate an existing
 
 `rl_last.pt` is the sole RL recovery commit (Schema v2). It stores models and
 optimizers, RNG and collection cursors, the active snapshot manifest, budget
-audit, `last_diagnostics`, and the byte length and hash of the committed
-`diagnostics.jsonl` prefix. Each line stores the iteration's diagnostics and
-the hash of its complete game records in `games/iter-NNNNNN.jsonl.gz`.
-`snapshots/` holds immutable v3 opponents beginning at P0; eviction removes an
-entry from the active manifest without deleting the file. Keep these files
+audit, `last_diagnostics`, and a fixed-size `history` anchor:
+`diagnostics_bytes` (committed end offset), `last_diagnostics_offset` (start of
+the final record), and `diagnostics_chain_sha256` (the chain tip). Each
+`diagnostics.jsonl` line stores the iteration diagnostics, the previous line's
+SHA-256 (SHA-256 of empty bytes for the first line), and the SHA-256 of the full
+game records in `games/iter-NNNNNN.jsonl.gz`. The tip hashes the final line
+including its newline. `snapshots/` holds immutable v3 opponents beginning at
+P0; eviction only removes an entry from the active manifest. Keep these files
 together when backing up a run.
 
-Use one writer per run directory on a local filesystem. The writer saves the
-game shard and appends diagnostics before atomically replacing `rl_last.pt`.
-Read-only queries ignore uncommitted data. `resume` verifies compatibility,
-active snapshots, committed diagnostics and game shard hashes, and collection
-cursors before discarding uncommitted history and repeating the interrupted
-iteration. Legacy Schema v1 commits support `status` and `export` but need the
-original runtime to resume; there is no automatic migration.
+Use one writer per run directory on a local filesystem. The writer persists
+the game shard and diagnostics before atomically replacing `rl_last.pt`.
+`resume` checks compatibility, active snapshots, the last committed
+diagnostics line and game shard, and the collection cursors before discarding
+an uncommitted tail or interrupted shard and repeating that iteration. The
+per-iteration commit and the default resume check do not read older history.
+Damage to older reporting data does not block training: run
+`mahjong-rl verify-history --run-dir runs/rl` to check the entire committed
+diagnostics chain and every game shard without modifying the run.
+
+Legacy Schema v1 commits support `status` and `export` but need the original
+runtime to resume; there is no automatic migration.
 
 Rollout scheduling, Optimize mode and optimizer settings stay fixed on resume
 because batch shapes and FP32 math can change results. The original BC file is
@@ -194,13 +202,14 @@ retry after an invalidated capture is unsafe because the CUDA context or
 PyTorch allocator may no longer be usable.
 
 `train` and `resume` print progress and the latest committed diagnostics.
-`status` reads only the checkpoint by default. Pass `--include-diagnostics`
-for committed per-iteration records or `--include-games` to also load game
-records. Use `--iteration N` or `--from-iteration A --to-iteration B` to select
-a 1-based iteration or inclusive range. Queries verify the committed
-diagnostics prefix and only open game shards requested by `--include-games`. Iterations record loss means, pre-clipping gradient
-norms, explained variance, policy divergence, entropy, clipping fraction and
-learner decision counters by mode, stage and action kind, including Hu
+Default `status` and `export` read no external history. Pass
+`--include-diagnostics` to `status` for committed iteration records or
+`--include-games` to also load game records. Use `--iteration N` or
+`--from-iteration A --to-iteration B` to select a 1-based iteration or inclusive
+range. History queries verify the committed diagnostics chain and only open
+the game shards requested by `--include-games`. Iterations record loss means,
+pre-clipping gradient norms, explained variance, policy divergence, entropy,
+clipping fraction and learner decision counters by mode, stage and action kind, including Hu
 declines. Game records give the split seed in 16-digit hexadecimal, seat
 assignments, the historical policy identity and hash where applicable, final
 scores, terminal reason and forced and eligible decision counts. Undefined
@@ -208,7 +217,9 @@ metrics and PPO-only metrics during warmup appear as JSON `null`.
 
 For local verification after installing the native package and pytest, run
 `python -m pytest rl/tests`. The CPU smoke test includes native collection,
-exhausted-budget extension and all six online compare placements.
+exhausted-budget extension and all six online compare placements. The
+129-iteration CPU regression measures history reads at short and long
+boundaries, rather than using wall time to infer scaling.
 
 ## Profile training iterations
 

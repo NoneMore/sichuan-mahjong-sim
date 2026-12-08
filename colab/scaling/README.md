@@ -44,6 +44,12 @@ Use one training writer per experiment across VMs. Train locally in
   files outside the published recovery point and verifies the game shard hashes.
 - `profiles/` and `eval/`: optional profiles and completed evaluations.
 
+Between chunks, RL resume reads only the latest committed diagnostics line
+and game shard, plus the active snapshots. Drive publication verifies and
+repacks the committed diagnostics prefix, but does not read or re-upload
+already-published game shards that are still present. A fresh-VM restore
+copies and verifies the full published game history.
+
 A Drive copy failure leaves the previous recovery point available. If the VM
 survives, rerun training to publish a newer local commit, even if it has
 exhausted the budget. If the VM is lost, resume from the last published Drive
@@ -55,7 +61,7 @@ On a fresh VM, mount Drive and reinstall the pinned runtime before running
 `colab/scaling.py` with the same experiment ID. Use the same GPU model and a
 compatible Colab image: the bundle does not contain PyTorch, NumPy or CUDA.
 [`mahjong-rl resume`](../../rl/README.md#recovery-and-diagnostics) checks the
-installed runtime and active snapshots before training. The original BC file
+installed runtime before training. The original BC file
 is not required on resume.
 
 ```sh

@@ -24,7 +24,7 @@ from mahjong_rl import (
     run,
 )
 from mahjong_rl.config import U64_MAX, TrainConfig
-from mahjong_rl.history import DIAGNOSTICS_LOG, GAMES_DIR, games_shard_name
+from mahjong_rl.history import DIAGNOSTICS_LOG, GAMES_DIR, PENDING_SHARD, games_shard_name
 from mahjong_rl.planning import Snapshot
 from mahjong_rl.recovery import COMMIT_NAME, SNAPSHOT_DIR, read_commit, write_commit
 
@@ -152,10 +152,9 @@ def test_atomic_replay_after_optimizer_and_snapshot_publication(
     ] == [0]
     assert len(list((interrupted / SNAPSHOT_DIR).glob("*.pt"))) == 2
     games_dir = interrupted / GAMES_DIR
-    assert (games_dir / games_shard_name(2)).is_file()
-    orphan = games_dir / games_shard_name(3)
-    orphan.write_bytes(b"uncommitted shard")
-    temp = games_dir / ".iter-000002.jsonl.gz.crash.tmp"
+    orphan = games_dir / games_shard_name(2)
+    assert orphan.is_file()
+    temp = games_dir / PENDING_SHARD
     temp.write_bytes(b"incomplete shard")
     log = interrupted / DIAGNOSTICS_LOG
     with log.open("ab") as handle:
@@ -167,7 +166,7 @@ def test_atomic_replay_after_optimizer_and_snapshot_publication(
     run.resume(interrupted)
     replay = read_commit(interrupted)
     assert log.stat().st_size == replay["history"]["diagnostics_bytes"]
-    assert not orphan.exists() and not temp.exists()
+    assert not temp.exists()
     assert traces == [warmup_trace, ppo_trace, ppo_trace]
     verify_pool(control, control_state)
     verify_pool(interrupted, replay)

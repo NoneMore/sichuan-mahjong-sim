@@ -12,7 +12,7 @@ from mahjong_eval.execution import ExecutionError
 
 from .config import TrainConfig
 from .profiling import ProfileOptions
-from .run import export_policy, resume, status, train
+from .run import export_policy, resume, status, train, verify_history
 
 
 def _profile_options(args: argparse.Namespace) -> ProfileOptions | None:
@@ -83,7 +83,10 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         help="last 1-based committed iteration to include (implies --include-diagnostics)",
     )
-    for command in (start, recovery, export, inspect):
+    verify = commands.add_parser(
+        "verify-history", help="verify all committed diagnostics and game shards without writing"
+    )
+    for command in (start, recovery, export, inspect, verify):
         command.add_argument("--run-dir", type=Path, required=True)
     for command in (start, recovery):
         command.add_argument(
@@ -133,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "export":
             result = export_policy(args.run_dir, args.out)
+        elif args.command == "verify-history":
+            result = verify_history(args.run_dir)
         else:
             result = status(
                 args.run_dir,

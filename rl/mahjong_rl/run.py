@@ -20,7 +20,8 @@ from .history import (
     DIAGNOSTICS_LOG,
     GAMES_DIR,
     HistoryWriter,
-    verify_history,
+    restore_history,
+    verify_committed_history,
 )
 from .planning import MIXED_MODES, Snapshot, build_plan
 from .profiling import InvocationProfile, ProfileOptions
@@ -235,7 +236,7 @@ def train(
         else None
     )
     history_writer = HistoryWriter.initialize(directory)
-    commit["history"] = history_writer.anchor()
+    commit["history"] = history_writer.anchor
     models.capture(commit)
     p0 = publish_snapshot(directory, models.actor, commit, 0)
     commit["pool"] = [asdict(p0)]
@@ -270,7 +271,7 @@ def resume(
     extended = config if ppo_iterations is None else config.extend(ppo_iterations)
     try:
         pool = validate_commit(commit, config)
-        history_writer, last_seed = verify_history(directory, commit)
+        history_writer, last_seed = restore_history(directory, commit)
         validate_cursors(commit, config, last_seed)
         models = Models.restore(commit, config)
         initial_history = {
@@ -334,6 +335,16 @@ def status(
         from_iteration=from_iteration,
         to_iteration=to_iteration,
     )
+
+
+def verify_history(directory: Path | str) -> dict:
+    """Read and authenticate the full committed v2 history without modifying the run."""
+    directory = Path(directory)
+    commit = read_commit(directory, allow_legacy=True)
+    if commit["schema_version"] != SCHEMA_VERSION:
+        raise ValueError("Schema v1 checkpoints do not have external history")
+    verify_committed_history(directory, commit)
+    return {"run_id": commit["run_id"], "verified_iterations": commit["progress"]["version"]}
 
 
 def export_policy(directory: Path | str, destination: Path | str) -> dict:

@@ -599,7 +599,7 @@ def build_status(
     if legacy:
         entries = commit["iterations"]
     else:
-        entries, _ = read_committed_entries(directory, commit)
+        entries = read_committed_entries(directory, commit)
     iterations = []
     for entry in entries[selection]:
         item = {"diagnostics": entry["diagnostics"]}

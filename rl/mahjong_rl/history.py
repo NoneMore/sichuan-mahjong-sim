@@ -10,14 +10,13 @@ import re
 import zlib
 from pathlib import Path
 
-from mahjong_bc.checkpoint import atomic_write_bytes
+from mahjong_bc.checkpoint import _fsync_directory, atomic_write_bytes
 
-from .config import integer
+from ._history_format import EMPTY_SHA256, history_anchor, verify_boundary, verify_diagnostics
 
 DIAGNOSTICS_LOG = "diagnostics.jsonl"
 GAMES_DIR = "games"
-_SHARD = re.compile(r"iter-([0-9]{6,})\.jsonl\.gz")
-_SHA256 = re.compile(r"[0-9a-f]{64}")
+PENDING_SHARD = ".pending"
 
 
 def games_shard_name(ordinal: int) -> str:
@@ -28,43 +27,22 @@ def _json_line(value: dict) -> bytes:
     return (json.dumps(value, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
-def read_committed_entries(directory: Path, commit: dict) -> tuple[list[dict], HistoryWriter]:
-    anchor = commit["history"]
-    if not isinstance(anchor, dict) or anchor.keys() != {"diagnostics_bytes", "diagnostics_sha256"}:
-        raise ValueError("invalid RL history anchor")
-    offset = integer(anchor["diagnostics_bytes"], "diagnostics offset", 0)
+def _read_diagnostics(directory: Path, start: int, end: int) -> bytes:
     path = directory / DIAGNOSTICS_LOG
     try:
         with path.open("rb") as handle:
-            prefix = handle.read(min(offset, os.fstat(handle.fileno()).st_size))
+            if os.fstat(handle.fileno()).st_size < end:
+                raise ValueError("RL diagnostics log is shorter than committed offset")
+            handle.seek(start)
+            return handle.read(end - start)
     except FileNotFoundError as exc:
         raise ValueError(f"missing RL diagnostics log: {path}") from exc
-    if len(prefix) != offset:
-        raise ValueError("RL diagnostics log is shorter than committed offset")
-    hasher = hashlib.sha256(prefix)
-    if hasher.hexdigest() != anchor["diagnostics_sha256"]:
-        raise ValueError("RL diagnostics log integrity check failed")
 
-    version = commit["progress"]["version"]
-    lines = prefix.splitlines()
-    if len(lines) != version or (prefix and not prefix.endswith(b"\n")):
-        raise ValueError("diagnostics log framing disagrees with committed version")
-    entries = []
-    for ordinal, line in enumerate(lines, 1):
-        entry = json.loads(line)
-        if (
-            not isinstance(entry, dict)
-            or type(entry.get("iteration")) is not int
-            or entry["iteration"] != ordinal
-            or not isinstance(entry.get("diagnostics"), dict)
-            or not isinstance(entry.get("games_sha256"), str)
-            or not _SHA256.fullmatch(entry["games_sha256"])
-        ):
-            raise ValueError(f"invalid diagnostics log entry at iteration {ordinal}")
-        entries.append(entry)
-    if (entries[-1]["diagnostics"] if entries else None) != commit["last_diagnostics"]:
-        raise ValueError("RL last_diagnostics disagrees with committed diagnostics log")
-    return entries, HistoryWriter(directory, offset, hasher)
+
+def read_committed_entries(directory: Path, commit: dict) -> list[dict]:
+    anchor = history_anchor(commit)
+    data = _read_diagnostics(directory, 0, anchor["diagnostics_bytes"])
+    return verify_diagnostics(data, commit)
 
 
 def _read_games_bytes(directory: Path, entry: dict) -> bytes:
@@ -95,16 +73,22 @@ def read_iteration_games(directory: Path, entry: dict, count: int) -> list[dict]
     return _decode_games(_read_games_bytes(directory, entry), count)
 
 
-def verify_history(directory: Path, commit: dict) -> tuple[HistoryWriter, str | None]:
-    """Verify before cleanup; only the boundary shard affects future collection."""
-    entries, writer = read_committed_entries(directory, commit)
+def verify_committed_history(directory: Path, commit: dict) -> None:
+    for entry in read_committed_entries(directory, commit):
+        _read_games_bytes(directory, entry)
+
+
+def restore_history(directory: Path, commit: dict) -> tuple[HistoryWriter, str | None]:
+    """Authenticate the boundary before cleanup; older shards are reports, not recovery state."""
+    anchor = history_anchor(commit)
+    line = _read_diagnostics(directory, anchor["last_diagnostics_offset"], anchor["diagnostics_bytes"])
+    entry = verify_boundary(line, commit, anchor)
+    writer = HistoryWriter(directory, anchor)
     if not (directory / GAMES_DIR).is_dir():
         raise ValueError(f"missing RL games directory: {directory / GAMES_DIR}")
-    if not entries:
+    if entry is None:
         return writer, None
-    for entry in entries[:-1]:
-        _read_games_bytes(directory, entry)
-    games = read_iteration_games(directory, entries[-1], commit["config"]["games_per_iteration"])
+    games = read_iteration_games(directory, entry, commit["config"]["games_per_iteration"])
     seed = games[-1].get("seed")
     if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{16}", seed):
         raise ValueError("invalid last committed seed")
@@ -112,10 +96,9 @@ def verify_history(directory: Path, commit: dict) -> tuple[HistoryWriter, str | 
 
 
 class HistoryWriter:
-    def __init__(self, directory: Path, offset: int = 0, hasher=None) -> None:
+    def __init__(self, directory: Path, anchor: dict) -> None:
         self.directory = directory
-        self.offset = offset
-        self.hasher = hashlib.sha256() if hasher is None else hasher
+        self.anchor = anchor
 
     @classmethod
     def initialize(cls, directory: Path) -> HistoryWriter:
@@ -125,25 +108,24 @@ class HistoryWriter:
             raise ValueError("RL history already exists; move the run directory aside before training")
         games.mkdir(parents=True)
         atomic_write_bytes(log, b"")
-        return cls(directory)
-
-    def anchor(self) -> dict:
-        return {"diagnostics_bytes": self.offset, "diagnostics_sha256": self.hasher.hexdigest()}
+        return cls(directory, {
+            "diagnostics_bytes": 0,
+            "last_diagnostics_offset": 0,
+            "diagnostics_chain_sha256": EMPTY_SHA256,
+        })
 
     def discard_uncommitted(self, version: int) -> None:
         log = self.directory / DIAGNOSTICS_LOG
-        if log.stat().st_size > self.offset:
+        offset = self.anchor["diagnostics_bytes"]
+        if log.stat().st_size > offset:
             with log.open("r+b") as handle:
-                handle.truncate(self.offset)
+                handle.truncate(offset)
                 handle.flush()
                 os.fsync(handle.fileno())
-        for path in (self.directory / GAMES_DIR).iterdir():
-            match = _SHARD.fullmatch(path.name)
-            if path.is_file() and (
-                (match and int(match[1]) > version)
-                or (path.name.startswith(".iter-") and path.suffix == ".tmp")
-            ):
-                path.unlink()
+        # A single writer can only leave its pending file or the next iteration's shard.
+        games = self.directory / GAMES_DIR
+        (games / PENDING_SHARD).unlink(missing_ok=True)
+        (games / games_shard_name(version + 1)).unlink(missing_ok=True)
 
     def append(self, ordinal: int, diagnostics: dict, games: list[dict]) -> dict:
         # The caller stops on failure; only the checkpoint publishes these writes.
@@ -152,15 +134,28 @@ class HistoryWriter:
             "iteration": ordinal,
             "diagnostics": diagnostics,
             "games_sha256": hashlib.sha256(data).hexdigest(),
+            "previous_sha256": self.anchor["diagnostics_chain_sha256"],
         })
-        atomic_write_bytes(self.directory / GAMES_DIR / games_shard_name(ordinal), data)
+        directory = self.directory / GAMES_DIR
+        pending = directory / PENDING_SHARD
+        with pending.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        pending.replace(directory / games_shard_name(ordinal))
+        _fsync_directory(directory)
+
+        offset = self.anchor["diagnostics_bytes"]
         with (self.directory / DIAGNOSTICS_LOG).open("r+b") as handle:
             handle.seek(0, os.SEEK_END)
-            if handle.tell() != self.offset:
+            if handle.tell() != offset:
                 raise ValueError("RL diagnostics log offset diverged before appending iteration")
             handle.write(line)
             handle.flush()
             os.fsync(handle.fileno())
-        self.offset += len(line)
-        self.hasher.update(line)
-        return self.anchor()
+        self.anchor = {
+            "diagnostics_bytes": offset + len(line),
+            "last_diagnostics_offset": offset,
+            "diagnostics_chain_sha256": hashlib.sha256(line).hexdigest(),
+        }
+        return self.anchor
