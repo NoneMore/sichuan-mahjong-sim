@@ -75,6 +75,51 @@ class AdamWConfig:
                 raise ValueError(f"AdamW {name} must be false")
 
 
+SCHEDULE_KINDS = ("constant", "linear", "cosine")
+
+
+@dataclass(frozen=True)
+class ScheduleConfig:
+    kind: Literal["constant", "linear", "cosine"] = "constant"
+    end_factor: float = 1.0
+    horizon: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or self.kind not in SCHEDULE_KINDS:
+            raise ValueError(
+                "schedule kind must be 'constant', 'linear', or 'cosine'"
+            )
+        end_factor = number(self.end_factor, "schedule end_factor")
+        if end_factor < 0:
+            raise ValueError("schedule end_factor must be nonnegative")
+        object.__setattr__(self, "end_factor", end_factor)
+        if self.kind == "constant":
+            if self.horizon is not None or self.end_factor != 1.0:
+                raise ValueError(
+                    "constant schedule requires end_factor=1.0 and horizon=None"
+                )
+        else:
+            if self.horizon is None:
+                raise ValueError(f"{self.kind} schedule requires a positive horizon")
+            integer(self.horizon, "schedule horizon")
+
+    def factor(self, ppo_step: int) -> float:
+        if self.kind == "constant" or ppo_step <= 0:
+            return 1.0
+        assert self.horizon is not None
+        if ppo_step >= self.horizon:
+            return self.end_factor
+        progress = ppo_step / self.horizon
+        if self.kind == "linear":
+            return 1.0 + (self.end_factor - 1.0) * progress
+        return self.end_factor + 0.5 * (1.0 - self.end_factor) * (
+            1.0 + math.cos(math.pi * progress)
+        )
+
+    def value(self, base: float, ppo_step: int) -> float:
+        return base * self.factor(ppo_step)
+
+
 @dataclass(frozen=True)
 class TrainConfig:
     run_seed: int = 7
@@ -94,12 +139,15 @@ class TrainConfig:
     minibatch_size: int = 128
     actor_optimizer: AdamWConfig = field(default_factory=lambda: AdamWConfig(lr=1e-4))
     critic_optimizer: AdamWConfig = field(default_factory=lambda: AdamWConfig(lr=3e-4))
+    actor_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
+    critic_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     actor_max_grad_norm: float = 0.5
     critic_max_grad_norm: float = 0.5
     gae_lambda: float = 0.95
     clip_epsilon: float = 0.2
     kl_coef: float = 0.02
     entropy_coef: float = 0.01
+    entropy_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     huber_delta: float = 1.0
     history_capacity: int = 4
     publication_interval: int = 1
@@ -151,6 +199,9 @@ class TrainConfig:
         for name in ("actor_optimizer", "critic_optimizer"):
             if not isinstance(getattr(self, name), AdamWConfig):
                 raise TypeError(f"{name} must be an AdamWConfig")
+        for name in ("actor_lr_schedule", "critic_lr_schedule", "entropy_schedule"):
+            if not isinstance(getattr(self, name), ScheduleConfig):
+                raise TypeError(f"{name} must be a ScheduleConfig")
         for name in (
             "actor_max_grad_norm",
             "critic_max_grad_norm",
@@ -216,6 +267,12 @@ class TrainConfig:
                 if not isinstance(settings, dict):
                     raise ValueError(f"{name} must be an object")
                 values[name] = AdamWConfig(**{"lr": lr, **settings})
+        for name in ("actor_lr_schedule", "critic_lr_schedule", "entropy_schedule"):
+            if name in values:
+                settings = values[name]
+                if not isinstance(settings, dict):
+                    raise ValueError(f"{name} must be an object")
+                values[name] = ScheduleConfig(**settings)
         return cls(**values)
 
     def to_dict(self) -> dict:

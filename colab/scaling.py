@@ -320,6 +320,16 @@ def device(default_env: str | None = None) -> str:
     return "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
+def schedule_env(name: str) -> dict | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must contain a JSON object")
+    return value
+
+
 def initial_config(ppo_budget: int | None, no_graphs: bool) -> dict:
     if custom := os.environ.get("MAHJONG_RL_CONFIG_JSON"):
         config = json.loads(Path(custom).read_text(encoding="utf-8"))
@@ -330,7 +340,7 @@ def initial_config(ppo_budget: int | None, no_graphs: bool) -> dict:
             "run_seed": number("MAHJONG_RL_SEED", 7),
             "train_seed_start": number("MAHJONG_RL_TRAIN_SEED_START", 6000000),
             "games_per_iteration": number("MAHJONG_RL_GAMES_PER_ITER", 64, 1),
-            "concurrent_games": number("MAHJONG_RL_CONCURRENT_GAMES", 32, 1),
+            "concurrent_games": number("MAHJONG_RL_CONCURRENT_GAMES", 64, 1),
             "batch_size": number("MAHJONG_RL_BATCH_SIZE", 64, 1),
             "warmup_iterations": number("MAHJONG_RL_WARMUP", 2, 1),
             "ppo_iterations": 256,
@@ -339,6 +349,17 @@ def initial_config(ppo_budget: int | None, no_graphs: bool) -> dict:
             "teacher_cache_bytes": 27787264,
             "device": device(),
         }
+        if (history_capacity := number("MAHJONG_RL_HISTORY_CAPACITY", None, 1)) is not None:
+            config["history_capacity"] = history_capacity
+        if (pub_interval := number("MAHJONG_RL_PUBLICATION_INTERVAL", None, 1)) is not None:
+            config["publication_interval"] = pub_interval
+        for env_name, field in (
+            ("MAHJONG_RL_ACTOR_LR_SCHEDULE", "actor_lr_schedule"),
+            ("MAHJONG_RL_CRITIC_LR_SCHEDULE", "critic_lr_schedule"),
+            ("MAHJONG_RL_ENTROPY_SCHEDULE", "entropy_schedule"),
+        ):
+            if (sched := schedule_env(env_name)) is not None:
+                config[field] = sched
     if ppo_budget is not None:
         config["ppo_iterations"] = ppo_budget
     if no_graphs and config.get("device", "cpu").startswith("cuda"):
@@ -574,7 +595,7 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
     options = [
         "--split", split, "--seeds", ",".join(map(str, seeds)), "--device", device_name,
         "--batch-size", str(number("MAHJONG_EVAL_BATCH_SIZE", 64, 1)),
-        "--concurrent-games", str(number("MAHJONG_EVAL_CONCURRENT_GAMES", 32, 1)),
+        "--concurrent-games", str(number("MAHJONG_EVAL_CONCURRENT_GAMES", 64, 1)),
     ]
     cache_bytes = number("MAHJONG_EVAL_TEACHER_CACHE_BYTES", None)
     compare_options = options if cache_bytes is None else [*options, "--teacher-cache-bytes", str(cache_bytes)]
@@ -625,6 +646,7 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
                 **{field: diag.get(field) for field in (
                     "explained_variance", "reference_kl", "entropy", "clipping_fraction",
                     "approx_old_new_kl", "actor_loss", "critic_loss",
+                    "actor_lr", "critic_lr", "entropy_coef",
                 )},
             })
 

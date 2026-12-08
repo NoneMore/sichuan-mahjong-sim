@@ -146,7 +146,12 @@ def _run_iterations(
                     )
                 with stage("optimize"):
                     metrics = optimizer.optimize(
-                        rollout, ordinal, phase, streams.shuffle, profiler=measured
+                        rollout,
+                        ordinal,
+                        phase,
+                        streams.shuffle,
+                        profiler=measured,
+                        ppo_step=progress["ppo"],
                     )
 
                 progress = {

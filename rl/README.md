@@ -123,6 +123,7 @@ one game of each mode per iteration.
 | `warmup_iterations`, `ppo_iterations` | 1, 2 | Committed iterations in each phase |
 | `epochs`, `minibatch_size` | 2, 128 | Shared passes and eligible rows per minibatch. Every row is visited, including the last short minibatch. |
 | `actor_optimizer`, `critic_optimizer` | AdamW, `lr` of 0.0001 and 0.0003 | Each accepts `lr`, `betas` (0.9, 0.999), `eps` (1e-8), `weight_decay` (0.01), and `amsgrad` (false). CUDA `graphs` uses fused, capturable AdamW. CUDA `eager` defaults to fused and also permits `foreach: true` or single-tensor `fused: false`. CPU and CUDA `exact` use single-tensor AdamW. |
+| `actor_lr_schedule`, `critic_lr_schedule`, `entropy_schedule` | `{"kind": "constant", "end_factor": 1.0, "horizon": null}` | Optional per-PPO-iteration decay schedules (`constant`, `linear`, or `cosine`) multiplying the base LR or `entropy_coef` from `1.0` at PPO iteration 1 to `end_factor` over `horizon` PPO iterations (clamped thereafter; warmup uses the base Critic LR). Fixed across budget extensions. |
 | `actor_max_grad_norm`, `critic_max_grad_norm` | 0.5, 0.5 | Independent gradient clipping limits |
 | `gae_lambda`, `clip_epsilon` | 0.95, 0.2 | GAE parameter in [0, 1] and PPO clipping parameter in (0, 1) |
 | `kl_coef`, `entropy_coef` | 0.02, 0.01 | Nonnegative coefficients for Actor KL to the BC reference and entropy |
@@ -207,7 +208,7 @@ Default `status` and `export` read no external history. Pass
 `--include-games` to also load game records. Use `--iteration N` or
 `--from-iteration A --to-iteration B` to select a 1-based iteration or inclusive
 range. History queries verify the committed diagnostics chain and only open
-the game shards requested by `--include-games`. Iterations record loss means,
+the game shards requested by `--include-games`. Iterations record loss means, scheduled `actor_lr`, `critic_lr` and `entropy_coef`,
 pre-clipping gradient norms, explained variance, policy divergence, entropy,
 clipping fraction and learner decision counters by mode, stage and action kind, including Hu
 declines. Game records give the split seed in 16-digit hexadecimal, seat

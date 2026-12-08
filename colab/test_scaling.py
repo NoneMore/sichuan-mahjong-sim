@@ -50,6 +50,9 @@ class ScalingPublicationTest(unittest.TestCase):
                     "entropy": 1.2,
                     "clipping_fraction": 0.05,
                     "approx_old_new_kl": 0.002,
+                    "actor_lr": 1e-4 / ordinal,
+                    "critic_lr": 3e-4 / ordinal,
+                    "entropy_coef": 0.002 / ordinal,
                 },
                 "games_sha256": hashlib.sha256(shard_bytes).hexdigest(),
                 "previous_sha256": digest_tip,
@@ -259,6 +262,9 @@ class ScalingPublicationTest(unittest.TestCase):
         ][0]
         self.assertEqual(p1_row["actor_loss"], 0.2)
         self.assertEqual(p1_row["explained_variance"], 0.5)
+        self.assertAlmostEqual(p1_row["actor_lr"], 5e-5)
+        self.assertAlmostEqual(p1_row["critic_lr"], 1.5e-4)
+        self.assertAlmostEqual(p1_row["entropy_coef"], 0.001)
 
         (self.run / "snapshots").mkdir(parents=True)
         (self.run / "games").mkdir()
@@ -291,6 +297,22 @@ class ScalingPublicationTest(unittest.TestCase):
 
 
 class ScalingTimingTest(unittest.TestCase):
+    def test_initial_config_supports_schedule_and_pool_env_overrides(self):
+        env = {
+            "MAHJONG_RL_HISTORY_CAPACITY": "8",
+            "MAHJONG_RL_PUBLICATION_INTERVAL": "8",
+            "MAHJONG_RL_ACTOR_LR_SCHEDULE": '{"kind":"cosine","end_factor":0.1,"horizon":512}',
+            "MAHJONG_RL_ENTROPY_SCHEDULE": '{"kind":"linear","end_factor":0.0,"horizon":320}',
+        }
+        with patch.dict(os.environ, env, clear=True), patch.object(scaling, "device", return_value="cpu"):
+            cfg = scaling.initial_config(512, False)
+        self.assertEqual(cfg["concurrent_games"], 64)
+        self.assertEqual(cfg["history_capacity"], 8)
+        self.assertEqual(cfg["publication_interval"], 8)
+        self.assertEqual(cfg["actor_lr_schedule"], {"kind": "cosine", "end_factor": 0.1, "horizon": 512})
+        self.assertEqual(cfg["entropy_schedule"], {"kind": "linear", "end_factor": 0.0, "horizon": 320})
+        self.assertNotIn("critic_lr_schedule", cfg)
+
     def test_gpu_hours_do_not_discount_an_unmeasured_chunk(self):
         timing = [
             {"from_version": 0, "to_version": 4, "elapsed_seconds": 3600},
