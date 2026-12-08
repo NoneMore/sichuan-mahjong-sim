@@ -20,7 +20,6 @@ from .history import (
     DIAGNOSTICS_LOG,
     GAMES_DIR,
     HistoryWriter,
-    empty_history_anchor,
     verify_history,
 )
 from .planning import MIXED_MODES, Snapshot, build_plan
@@ -43,6 +42,7 @@ from .recovery import (
     read_commit,
     report,
     validate_commit,
+    validate_cursors,
     write_commit,
 )
 from .rollout import LearnerSelector, collect
@@ -172,14 +172,12 @@ def _run_iterations(
                     diagnostics = {**rollout.diagnostics, **metrics}
                     if device.type == "cuda" and not cuda_graphs:
                         diagnostics["cuda_graphs_disabled"] = True
-                    staged = history_writer.stage(ordinal, diagnostics, rollout.games)
                     commit["last_diagnostics"] = diagnostics
-                    commit["history"] = staged.anchor
+                    commit["history"] = history_writer.append(ordinal, diagnostics, rollout.games)
                     del rollout
                     models.capture(commit)
                     commit["rng"] = streams.state()
                     write_commit(directory, commit)
-                    history_writer.mark_committed(staged)
             if measured is not None:
                 assert execution is not None
                 measured.publish(diagnostics, execution)
@@ -228,7 +226,6 @@ def train(
             "placements": dict.fromkeys(MIXED_MODES, 0),
         },
         "last_diagnostics": None,
-        "history": empty_history_anchor(),
         "budget_extensions": [],
         "rng": streams.state(),
     }
@@ -238,6 +235,7 @@ def train(
         else None
     )
     history_writer = HistoryWriter.initialize(directory)
+    commit["history"] = history_writer.anchor()
     models.capture(commit)
     p0 = publish_snapshot(directory, models.actor, commit, 0)
     commit["pool"] = [asdict(p0)]
@@ -272,7 +270,8 @@ def resume(
     extended = config if ppo_iterations is None else config.extend(ppo_iterations)
     try:
         pool = validate_commit(commit, config)
-        verified_history = verify_history(directory, commit, config)
+        history_writer, last_seed = verify_history(directory, commit)
+        validate_cursors(commit, config, last_seed)
         models = Models.restore(commit, config)
         initial_history = {
             snapshot: load_snapshot(directory, snapshot, commit, config).model
@@ -288,7 +287,7 @@ def resume(
         if profiling is not None
         else None
     )
-    history_writer = HistoryWriter.reconcile(directory, verified_history)
+    history_writer.discard_uncommitted(commit["progress"]["version"])
     if extended != config:
         progress = commit["progress"]
         commit["budget_extensions"].append(
@@ -342,8 +341,7 @@ def export_policy(directory: Path | str, destination: Path | str) -> dict:
     directory = Path(directory).resolve()
     destination = Path(destination).resolve()
     if any(
-        destination == (directory / name).resolve()
-        or destination.is_relative_to((directory / name).resolve())
+        destination.is_relative_to((directory / name).resolve())
         for name in (COMMIT_NAME, SNAPSHOT_DIR, DIAGNOSTICS_LOG, GAMES_DIR)
     ):
         raise ValueError(

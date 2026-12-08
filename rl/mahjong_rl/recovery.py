@@ -31,11 +31,7 @@ from mahjong_eval.records import load_checkpoint_with_identity
 from torch import nn
 
 from .config import U64_MAX, TrainConfig, allocate_games, integer
-from .history import (
-    read_committed_entries,
-    read_iteration_games,
-    validate_history_anchor,
-)
+from .history import read_committed_entries, read_iteration_games
 from .model import Critic, frozen, make_optimizer
 from .planning import MIXED_MODES, PAIRS, Snapshot
 from .training import finite_state
@@ -63,22 +59,7 @@ COMMIT_FIELDS = {
     "models",
     "optimizers",
 }
-COMMIT_FIELDS_V1 = {
-    "kind",
-    "schema_version",
-    "run_id",
-    "config",
-    "initial_checkpoint",
-    "compatibility",
-    "seed_split",
-    "progress",
-    "pool",
-    "iterations",
-    "budget_extensions",
-    "rng",
-    "models",
-    "optimizers",
-}
+COMMIT_FIELDS_V1 = COMMIT_FIELDS - {"last_diagnostics", "history"} | {"iterations"}
 INITIAL_FIELDS = {
     "path",
     "sha256",
@@ -470,11 +451,6 @@ def read_commit(directory: Path, *, allow_legacy: bool = False) -> dict:
 
 
 def validate_commit(commit: dict, config: TrainConfig) -> tuple[Snapshot, ...]:
-    if commit["schema_version"] != SCHEMA_VERSION:
-        raise ValueError(
-            f"RL recovery requires schema version {SCHEMA_VERSION}, "
-            f"got {commit['schema_version']}"
-        )
     if commit["config"] != config.to_dict() or commit["seed_split"] != SPLIT_ALGORITHM:
         raise ValueError(
             "RL recovery requires the resolved configuration and native seed split"
@@ -516,7 +492,6 @@ def validate_commit(commit: dict, config: TrainConfig) -> tuple[Snapshot, ...]:
             or last_diagnostics.get("phase") != progress["phase"]
         ):
             raise ValueError("inconsistent RL last_diagnostics metadata")
-    validate_cursors(commit, config)
     last_pub = ppo // config.publication_interval
     indices = range(max(0, last_pub + 1 - config.history_capacity), last_pub + 1)
     if not isinstance(commit["pool"], list) or len(commit["pool"]) != len(indices):
@@ -530,24 +505,19 @@ def validate_commit(commit: dict, config: TrainConfig) -> tuple[Snapshot, ...]:
     return pool
 
 
-def validate_cursors(commit: dict, config: TrainConfig) -> None:
+def validate_cursors(commit: dict, config: TrainConfig, boundary_seed: str | None) -> None:
     progress = commit["progress"]
-    version = progress["version"]
-    anchor = validate_history_anchor(
-        commit["history"], version, config.train_seed_start
-    )
-
-    # Only the boundary affects future collection. The earlier games are reports.
     cursor = config.train_seed_start
-    if version > 0:
-        seed = anchor["last_seed"]
-        last_seed = int(seed, 16)
+    if boundary_seed is not None:
+        last_seed = int(boundary_seed, 16)
         if last_seed < cursor or mahjong_eval.seed_split(last_seed) != "train":
             raise ValueError("invalid last committed train seed")
         cursor = last_seed + 1 if last_seed < U64_MAX else None
 
     allocation = allocate_games(config.games_per_iteration, config.mode_weights)
-    placements = {mode: version * allocation[mode] % len(PAIRS) for mode in MIXED_MODES}
+    placements = {
+        mode: progress["version"] * allocation[mode] % len(PAIRS) for mode in MIXED_MODES
+    }
     if progress["seed_cursor"] != cursor or progress["placements"] != placements:
         raise ValueError(
             "committed seed or placement cursor disagrees with game records"
@@ -555,12 +525,12 @@ def validate_cursors(commit: dict, config: TrainConfig) -> None:
 
 
 def report(commit: dict) -> dict:
-    """Build the O(1) lightweight public report from a v2 or legacy v1 commit."""
+    """Build the public summary without opening external history."""
     schema_version = commit["schema_version"]
     if schema_version == LEGACY_SCHEMA_VERSION:
         iterations = commit["iterations"]
         last_diagnostics = iterations[-1]["diagnostics"] if iterations else None
-        history = {"legacy_embedded": True, "iteration_count": len(iterations)}
+        history = None
     else:
         last_diagnostics = commit["last_diagnostics"]
         history = commit["history"]
@@ -579,38 +549,26 @@ def report(commit: dict) -> dict:
     }
 
 
-def _select_iteration_bounds(
+def _iteration_slice(
     version: int,
     *,
     iteration: int | None,
     from_iteration: int | None,
     to_iteration: int | None,
-) -> tuple[int, int] | None:
-    if iteration is not None and (
-        from_iteration is not None or to_iteration is not None
-    ):
-        raise ValueError(
-            "iteration cannot be combined with from_iteration or to_iteration"
-        )
+) -> slice:
     if iteration is not None:
-        ordinal = integer(iteration, "iteration")
-        if version == 0 or ordinal > version:
-            raise ValueError(
-                f"iteration {ordinal} is out of range for {version} committed iterations"
-            )
-        return ordinal, ordinal
-    if from_iteration is not None or to_iteration is not None:
-        start = 1 if from_iteration is None else integer(from_iteration, "from_iteration")
-        end = version if to_iteration is None else integer(to_iteration, "to_iteration")
-        if version == 0 or start > version or end > version or start > end:
-            raise ValueError(
-                f"iteration range [{start}, {end}] is out of range for "
-                f"{version} committed iterations"
-            )
-        return start, end
-    if version == 0:
-        return None
-    return 1, version
+        if from_iteration is not None or to_iteration is not None:
+            raise ValueError("iteration cannot be combined with from_iteration or to_iteration")
+        from_iteration = to_iteration = iteration
+    if from_iteration is None and to_iteration is None:
+        return slice(0, version)
+    start = 1 if from_iteration is None else integer(from_iteration, "from_iteration")
+    end = version if to_iteration is None else integer(to_iteration, "to_iteration")
+    if not 1 <= start <= end <= version:
+        raise ValueError(
+            f"iteration range [{start}, {end}] is out of range for {version} committed iterations"
+        )
+    return slice(start - 1, end)
 
 
 def build_status(
@@ -628,47 +586,29 @@ def build_status(
     range_requested = (
         iteration is not None or from_iteration is not None or to_iteration is not None
     )
-    need_diagnostics = include_diagnostics or include_games or range_requested
-    if not need_diagnostics:
+    if not (include_diagnostics or include_games or range_requested):
         return result
 
-    version = commit["progress"]["version"]
-    bounds = _select_iteration_bounds(
-        version,
+    selection = _iteration_slice(
+        commit["progress"]["version"],
         iteration=iteration,
         from_iteration=from_iteration,
         to_iteration=to_iteration,
     )
-    if bounds is None:
-        result["iterations"] = []
-        return result
-    start, end = bounds
-
-    if commit["schema_version"] == LEGACY_SCHEMA_VERSION:
-        selected = commit["iterations"][start - 1 : end]
-        if include_games:
-            result["iterations"] = [
-                {"diagnostics": item["diagnostics"], "games": item["games"]}
-                for item in selected
-            ]
-        else:
-            result["iterations"] = [
-                {"diagnostics": item["diagnostics"]} for item in selected
-            ]
-        return result
-
-    entries = read_committed_entries(directory, commit)
-    selected_entries = entries[start - 1 : end]
-    if include_games:
-        result["iterations"] = [
-            {
-                "diagnostics": entry["diagnostics"],
-                "games": read_iteration_games(directory, entry["games"]),
-            }
-            for entry in selected_entries
-        ]
+    legacy = commit["schema_version"] == LEGACY_SCHEMA_VERSION
+    if legacy:
+        entries = commit["iterations"]
     else:
-        result["iterations"] = [
-            {"diagnostics": entry["diagnostics"]} for entry in selected_entries
-        ]
+        entries, _ = read_committed_entries(directory, commit)
+    iterations = []
+    for entry in entries[selection]:
+        item = {"diagnostics": entry["diagnostics"]}
+        if include_games:
+            item["games"] = (
+                entry["games"] if legacy else read_iteration_games(
+                    directory, entry, commit["config"]["games_per_iteration"]
+                )
+            )
+        iterations.append(item)
+    result["iterations"] = iterations
     return result

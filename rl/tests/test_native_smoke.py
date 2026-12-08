@@ -190,17 +190,5 @@ def test_native_smoke_train_extend_export_and_compare(
     }
     assert all(game.seed == validation_seed and sum(game.scores) == 0 for game in games)
     capsys.readouterr()
-    assert cli.main(["status", *run_args]) == 0
-    summary = json.loads(capsys.readouterr().out)
-    assert "iterations" not in summary
-    assert summary["progress"]["version"] == 3
-    assert summary["last_diagnostics"]["collection_version"] == 3
-    assert cli.main(["status", "--include-diagnostics", *run_args]) == 0
-    diag_only = json.loads(capsys.readouterr().out)
-    assert len(diag_only["iterations"]) == 3
-    assert all("games" not in item for item in diag_only["iterations"])
     assert cli.main(["status", "--include-games", "--iteration", "2", *run_args]) == 0
-    single = json.loads(capsys.readouterr().out)
-    assert len(single["iterations"]) == 1
-    assert single["iterations"][0]["diagnostics"]["collection_version"] == 2
-    assert len(single["iterations"][0]["games"]) == 3
+    assert json.loads(capsys.readouterr().out)["iterations"] == final_full["iterations"][1:2]

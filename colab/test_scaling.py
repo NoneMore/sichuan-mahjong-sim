@@ -48,12 +48,7 @@ class ScalingPublicationTest(unittest.TestCase):
                     "clipping_fraction": 0.05,
                     "approx_old_new_kl": 0.002,
                 },
-                "games": {
-                    "file": shard_name,
-                    "sha256": hashlib.sha256(shard_bytes).hexdigest(),
-                    "count": 1,
-                    "last_seed": f"{ordinal:016x}",
-                },
+                "games_sha256": hashlib.sha256(shard_bytes).hexdigest(),
             }
             diag_lines.append(json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n")
         diag_bytes = "".join(diag_lines).encode("utf-8")
@@ -66,17 +61,8 @@ class ScalingPublicationTest(unittest.TestCase):
             "pool": [{"publication_index": ppo, "sha256": digest}],
             "last_diagnostics": json.loads(diag_lines[-1])["diagnostics"],
             "history": {
-                "diagnostics_file": scaling.DIAGNOSTICS,
                 "diagnostics_bytes": len(diag_bytes),
                 "diagnostics_sha256": hashlib.sha256(diag_bytes).hexdigest(),
-                "games_dir": scaling.GAMES,
-                "games_count": version,
-                "games_chain_sha256": hashlib.sha256(diag_bytes).hexdigest(),
-                "last_games_file": f"iter-{version:06d}.jsonl.gz",
-                "last_games_sha256": hashlib.sha256(
-                    (self.run / "games" / f"iter-{version:06d}.jsonl.gz").read_bytes()
-                ).hexdigest(),
-                "last_seed": f"{version:016x}",
             },
         }
 
@@ -120,7 +106,6 @@ class ScalingPublicationTest(unittest.TestCase):
         published = scaling.read_recovery(self.drive)
         self.assertEqual(published["status"]["progress"], retry_state["progress"])
         self.assertEqual(published["timing"], timing)
-        self.assertEqual(published["games"], ["iter-000001.jsonl.gz", "iter-000002.jsonl.gz"])
         self.assertEqual(
             (self.drive / "games" / "iter-000002.jsonl.gz").read_bytes(),
             b"games 2 final",
@@ -133,14 +118,14 @@ class ScalingPublicationTest(unittest.TestCase):
         copied = []
         real_copy = scaling.atomic_copy
 
-        def spy_copy(source, target):
+        def spy_copy(source, target, **options):
             copied.append((source.parent.name, source.name))
-            return real_copy(source, target)
+            return real_copy(source, target, **options)
 
         with patch.object(scaling, "atomic_copy", side_effect=spy_copy):
             state0 = self.commit(0)
             pub0 = scaling.publish_run(self.run, self.drive, state0, [], None)
-            self.assertEqual(copied, [("snapshots", pub0["snapshots"][0]), ("games", "iter-000001.jsonl.gz")])
+            self.assertCountEqual(copied, [("snapshots", pub0["snapshots"][0]), ("games", "iter-000001.jsonl.gz")])
             copied.clear()
 
             # Append uncommitted trailing garbage to local diagnostics.jsonl before chunk 2 publish.
@@ -149,7 +134,7 @@ class ScalingPublicationTest(unittest.TestCase):
                 handle.write(b'{"uncommitted":true}\n')
             pub1 = scaling.publish_run(self.run, self.drive, state1, [], pub0)
             # Only the new snapshot and new game shard are uploaded; shard 1 is never re-copied.
-            self.assertEqual(copied, [("snapshots", pub1["snapshots"][1]), ("games", "iter-000002.jsonl.gz")])
+            self.assertCountEqual(copied, [("snapshots", pub1["snapshots"][1]), ("games", "iter-000002.jsonl.gz")])
 
         # recovery.tar contains lightweight report.json + rl_last.pt + exact committed diagnostics.jsonl.
         with tarfile.open(self.drive / scaling.RECOVERY, "r:") as archive:
@@ -163,7 +148,48 @@ class ScalingPublicationTest(unittest.TestCase):
                 state1["history"]["diagnostics_sha256"],
             )
 
-    def test_eval_reuses_completed_runs_and_reads_diagnostics_from_recovery_archive(self):
+    def test_divergent_local_history_cannot_replace_published_boundary(self):
+        prior = scaling.publish_run(self.run, self.drive, self.commit(0, variant="other"), [], None)
+        archive = self.drive / scaling.RECOVERY
+        published = archive.read_bytes()
+        next_state = self.commit(1)
+        with self.assertRaisesRegex(ValueError, "diagnostics histories disagree"):
+            scaling.publish_run(self.run, self.drive, next_state, [], prior)
+        self.assertEqual(archive.read_bytes(), published)
+        self.assertEqual((self.drive / "games" / "iter-000001.jsonl.gz").read_bytes(), b"games 1 other")
+
+    def test_corrupt_games_are_rejected_on_publish_and_restore(self):
+        previous = scaling.publish_run(self.run, self.drive, self.commit(0), [], None)
+        next_state = self.commit(1)
+        (self.run / "games" / "iter-000002.jsonl.gz").write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "shard integrity"):
+            scaling.publish_run(self.run, self.drive, next_state, [], previous)
+        self.assertEqual(scaling.read_recovery(self.drive), previous)
+
+        (self.drive / "games" / "iter-000001.jsonl.gz").write_bytes(b"damaged")
+        restored = self.run.with_name("fresh-vm")
+        with self.assertRaisesRegex(ValueError, "shard integrity"):
+            scaling.restore_run(restored, self.drive)
+        self.assertFalse(restored.exists())
+
+    def test_v2_archive_requires_committed_diagnostics(self):
+        state = self.commit(0)
+        scaling.publish_run(self.run, self.drive, state, [], None)
+        recovery = self.drive / scaling.RECOVERY
+        incomplete = recovery.with_suffix(".incomplete")
+        with tarfile.open(recovery) as source, tarfile.open(incomplete, "w:") as target:
+            for name in ("report.json", scaling.COMMIT):
+                with source.extractfile(name) as stream:
+                    target.addfile(source.getmember(name), stream)
+        incomplete.replace(recovery)
+        with self.assertRaisesRegex(ValueError, "missing diagnostics.jsonl"):
+            scaling.read_recovery(self.drive, include_diagnostics=True)
+        restored = self.run.with_name("fresh-vm")
+        with self.assertRaisesRegex(ValueError, "missing diagnostics.jsonl"):
+            scaling.restore_run(restored, self.drive)
+        self.assertFalse(restored.exists())
+
+    def test_eval_reuses_completed_runs_and_reads_committed_diagnostics(self):
         state0 = self.commit(0)
         pub0 = scaling.publish_run(self.run, self.drive, state0, [], None)
         state1 = self.commit(1)
@@ -230,79 +256,34 @@ class ScalingPublicationTest(unittest.TestCase):
         self.assertEqual(p1_row["actor_loss"], 0.2)
         self.assertEqual(p1_row["explained_variance"], 0.5)
 
-    def test_eval_local_only_requests_diagnostics_and_legacy_v1_archive_still_reads(self):
-        state0 = self.commit(0)
-        state1 = self.commit(1)
-        seen_status_args = []
-
-        def fake_cli(module, command, *options, output=None):
-            if module == "mahjong_rl" and command == "status":
-                seen_status_args.append(options)
-                return json.dumps(
-                    {
-                        **state1,
-                        "iterations": [
-                            {"diagnostics": {"iteration": 1, "actor_loss": None}},
-                            {"diagnostics": {"iteration": 2, "actor_loss": 0.25, "explained_variance": 0.6}},
-                        ],
-                    }
-                )
-            if command == "compare":
-                out = options[options.index("--out") + 1]
-                out.mkdir()
-                (out / "summary.json").write_text(json.dumps({"neural_mean": 0.1, "neural_mean_se": 0.2}))
-            elif command == "analyze":
-                out = options[options.index("--out") + 1]
-                out.write_text(json.dumps({"series": {"p1": {"gain_vs_baseline": {"mean": 0.05}}}, "comparability": {}}))
-            elif command == "arena":
-                out = options[options.index("--out") + 1]
-                out.mkdir()
-                (out / "summary.json").write_text(
-                    json.dumps({"pairwise": [{"policy_a": "p1", "policy_b": "p0", "head_to_head": {"mean": 0.04}}]})
-                )
-            return ""
-
+        (self.run / "snapshots").mkdir(parents=True)
+        (self.run / "games").mkdir()
+        self.commit(0)
         with (
-            patch.object(scaling, "cli", side_effect=fake_cli),
+            patch.object(scaling, "status", return_value=self.commit(1)),
+            patch.object(scaling, "cli", side_effect=run_cli),
             patch.object(scaling, "eval_identity", return_value={}),
             patch.object(scaling, "eval_seeds", return_value=[2, 10]),
             patch.dict(os.environ, {"MAHJONG_EVAL_DEVICE": "cpu", "MAHJONG_EVAL_MILESTONES": "1"}),
         ):
             scaling.evaluate(self.exp_id, self.run, None)
-        self.assertEqual(seen_status_args, [("--run-dir", self.run, "--include-diagnostics")])
         local_summary = next((scaling.CONTENT / "eval" / self.exp_id).glob("*/scaling_summary.json"))
-        p1_row = [
-            row for row in json.loads(local_summary.read_text())["milestones"] if row["ppo_iteration"] == 1
-        ][0]
-        self.assertEqual(p1_row["actor_loss"], 0.25)
+        self.assertEqual(json.loads(local_summary.read_text())["milestones"],
+                         json.loads(summaries[0].read_text())["milestones"])
 
-        # Legacy v1 recovery.tar (no diagnostics.jsonl member) still yields diagnostics for evaluate().
-        legacy_report = {
-            "status": {
-                "schema_version": 1,
-                "run_id": state0["run_id"],
-                "config": state1["config"],
-                "progress": state1["progress"],
-                "pool": state1["pool"],
-                "iterations": [
-                    {"diagnostics": {"iteration": 1}},
-                    {"diagnostics": {"iteration": 2, "actor_loss": 0.33}},
-                ],
-            },
-            "timing": [],
-            "snapshots": [],
-        }
-        legacy_drive = self.drive.with_name("legacy-v1")
-        legacy_drive.mkdir()
-        with tempfile.TemporaryDirectory() as temp:
-            work = Path(temp)
-            (work / "report.json").write_text(scaling.document(legacy_report), encoding="utf-8")
-            (work / scaling.COMMIT).write_bytes(b"v1")
-            with tarfile.open(legacy_drive / scaling.RECOVERY, "w:") as archive:
-                archive.add(work / "report.json", arcname="report.json")
-                archive.add(work / scaling.COMMIT, arcname=scaling.COMMIT)
-        read = scaling.read_recovery(legacy_drive, include_diagnostics=True)
-        self.assertEqual(read["iterations"][1]["diagnostics"]["actor_loss"], 0.33)
+    def test_restores_and_reads_original_v1_archive(self):
+        state = self.commit(0)
+        del state["schema_version"], state["history"], state["last_diagnostics"]
+        state["iterations"] = [{"diagnostics": {"iteration": 1, "actor_loss": 0.33}}]
+        scaling.publish_run(self.run, self.drive, state, [], None)
+        with tarfile.open(self.drive / scaling.RECOVERY) as archive:
+            self.assertNotIn(scaling.DIAGNOSTICS, archive.getnames())
+        read = scaling.read_recovery(self.drive, include_diagnostics=True)
+        self.assertEqual(read["iterations"], state["iterations"])
+        restored = self.run.with_name("fresh-vm")
+        scaling.restore_run(restored, self.drive)
+        self.assertEqual((restored / scaling.COMMIT).read_bytes(), b"commit 0 a")
+        self.assertFalse((restored / scaling.GAMES).exists())
 
 
 class ScalingTimingTest(unittest.TestCase):

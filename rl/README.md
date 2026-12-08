@@ -150,32 +150,27 @@ both optimizers so the new defaults apply. This does not migrate an existing
 
 ## Recovery and diagnostics
 
-`rl_last.pt` is the RL recovery commit (Schema v2). The initial commit contains
-the BC-initialized Actor, independent Critic, permanent frozen BC reference,
-and an empty history anchor. Later commits update models and optimizers, RNG
-and seed cursors, snapshot manifest, budget audit, the latest iteration's
-`last_diagnostics`, and the fixed-size `history` anchor (committed byte offset,
-rolling hashes, and boundary shard metadata). Full per-iteration diagnostics
-are appended to `diagnostics.jsonl`, and complete per-game records are stored
-as immutable gzip-compressed JSONL shards under `games/iter-NNNNNN.jsonl.gz`.
-`snapshots/` holds immutable v3 opponents, starting with P0. Eviction removes
-an entry from the active manifest while retaining its file.
+`rl_last.pt` is the sole RL recovery commit (Schema v2). It stores models and
+optimizers, RNG and collection cursors, the active snapshot manifest, budget
+audit, `last_diagnostics`, and the byte length and hash of the committed
+`diagnostics.jsonl` prefix. Each line stores the iteration's diagnostics and
+the hash of its complete game records in `games/iter-NNNNNN.jsonl.gz`.
+`snapshots/` holds immutable v3 opponents beginning at P0; eviction removes an
+entry from the active manifest without deleting the file. Keep these files
+together when backing up a run.
 
-Use one writer per run directory on a local filesystem. Each iteration writes
-its game shard and appends to `diagnostics.jsonl` before atomically replacing
-`rl_last.pt`, which remains the sole commit point. A failure before that rename
-leaves the previous commit authoritative: read-only commands ignore any
-uncommitted tail or orphan shard, and `resume` verifies current source content,
-dependency versions, runtime settings, active snapshot byte hashes, committed
-history offsets/hashes, and collection cursors before truncating uncommitted
-`diagnostics.jsonl` tails, removing orphan game shards, and repeating the
-uncommitted iteration. Legacy Schema v1 `rl_last.pt` files remain readable for
-`status` and `export`, but `resume` requires Schema v2 and does not migrate v1
-commits. Rollout scheduling, Optimize mode and optimizer settings stay fixed on
-resume: changing batch shapes or FP32 math can change results. The original BC
-file is unnecessary after initialization. Keep CPU thread settings stable across
-invocations, for example `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1` in the
-environment.
+Use one writer per run directory on a local filesystem. The writer saves the
+game shard and appends diagnostics before atomically replacing `rl_last.pt`.
+Read-only queries ignore uncommitted data. `resume` verifies compatibility,
+active snapshots, committed diagnostics and game shard hashes, and collection
+cursors before discarding uncommitted history and repeating the interrupted
+iteration. Legacy Schema v1 commits support `status` and `export` but need the
+original runtime to resume; there is no automatic migration.
+
+Rollout scheduling, Optimize mode and optimizer settings stay fixed on resume
+because batch shapes and FP32 math can change results. The original BC file is
+unnecessary after initialization. Keep CPU thread settings stable across
+invocations (for example, `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`).
 
 See the [rollout runtime](mahjong_rl/_rollout_runtime.py)
 for CUDA Graph and history-cache behavior.
@@ -199,12 +194,11 @@ retry after an invalidated capture is unsafe because the CUDA context or
 PyTorch allocator may no longer be usable.
 
 `train` and `resume` print progress and the latest committed diagnostics.
-`status` returns a lightweight $O(1)$ summary by default (resolved
-configuration, progress, active pool, `last_diagnostics`, `history` anchor, and
-budget extensions) without scanning full history. Pass `--include-diagnostics`
-for per-iteration diagnostics, `--include-games` for per-game records, and
-`--iteration N` or `--from-iteration A --to-iteration B` to query a specific
-1-based iteration or range. Iterations record loss means, pre-clipping gradient
+`status` reads only the checkpoint by default. Pass `--include-diagnostics`
+for committed per-iteration records or `--include-games` to also load game
+records. Use `--iteration N` or `--from-iteration A --to-iteration B` to select
+a 1-based iteration or inclusive range. Queries verify the committed
+diagnostics prefix and only open game shards requested by `--include-games`. Iterations record loss means, pre-clipping gradient
 norms, explained variance, policy divergence, entropy, clipping fraction and
 learner decision counters by mode, stage and action kind, including Hu
 declines. Game records give the split seed in 16-digit hexadecimal, seat

@@ -71,21 +71,17 @@ def verify_pool(directory, commit):
         assert hashlib.sha256(path.read_bytes()).hexdigest() == snapshot.sha256
 
 
-def logical_state(commit, directory=None):
+def logical_state(commit, directory):
     value = deepcopy(commit)
     value.pop("budget_extensions")
     for entry in value["pool"]:
         entry.pop("sha256")
-    history = value["history"]
-    for key in ("diagnostics_sha256", "games_chain_sha256", "last_games_sha256"):
-        history.pop(key)
-    if directory is not None:
-        full = run.status(directory, include_games=True)["iterations"]
-        for iteration in full:
-            for game in iteration["games"]:
-                if game["opponent"] is not None:
-                    game["opponent"].pop("sha256")
-        value["iterations"] = full
+    value.pop("history")
+    value["iterations"] = run.status(directory, include_games=True)["iterations"]
+    for iteration in value["iterations"]:
+        for game in iteration["games"]:
+            if game["opponent"] is not None:
+                game["opponent"].pop("sha256")
     return value
 
 
@@ -155,14 +151,23 @@ def test_atomic_replay_after_optimizer_and_snapshot_publication(
         entry["publication_index"] for entry in read_commit(interrupted)["pool"]
     ] == [0]
     assert len(list((interrupted / SNAPSHOT_DIR).glob("*.pt"))) == 2
-    assert (interrupted / GAMES_DIR / games_shard_name(2)).is_file()
-    assert (interrupted / DIAGNOSTICS_LOG).stat().st_size > boundary["history"][
-        "diagnostics_bytes"
-    ]
-    pre_resume = run.status(interrupted, include_games=True)
-    assert len(pre_resume["iterations"]) == 1
+    games_dir = interrupted / GAMES_DIR
+    assert (games_dir / games_shard_name(2)).is_file()
+    orphan = games_dir / games_shard_name(3)
+    orphan.write_bytes(b"uncommitted shard")
+    temp = games_dir / ".iter-000002.jsonl.gz.crash.tmp"
+    temp.write_bytes(b"incomplete shard")
+    log = interrupted / DIAGNOSTICS_LOG
+    with log.open("ab") as handle:
+        handle.write(b'{"torn":\xff')
+    uncommitted = log.read_bytes()
+    assert len(uncommitted) > boundary["history"]["diagnostics_bytes"]
+    assert len(run.status(interrupted, include_games=True)["iterations"]) == 1
+    assert log.read_bytes() == uncommitted and orphan.exists() and temp.exists()
     run.resume(interrupted)
     replay = read_commit(interrupted)
+    assert log.stat().st_size == replay["history"]["diagnostics_bytes"]
+    assert not orphan.exists() and not temp.exists()
     assert traces == [warmup_trace, ppo_trace, ppo_trace]
     verify_pool(control, control_state)
     verify_pool(interrupted, replay)
@@ -547,7 +552,6 @@ def test_warmup_ordinals_and_an_exhausted_seed_cursor(
     )
     last = read_commit(exhausted)
     last_full = run.status(exhausted, include_games=True)
-    assert last["history"]["last_seed"] == "ffffffffffffffff"
     assert last_full["iterations"][0]["games"][0]["seed"] == "ffffffffffffffff"
     assert last["progress"]["seed_cursor"] is None
     with pytest.raises(ValueError, match="train seed cursor exhausted"):

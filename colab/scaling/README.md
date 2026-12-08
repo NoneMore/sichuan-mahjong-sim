@@ -36,17 +36,12 @@ Use one training writer per experiment across VMs. Train locally in
 (`/content/drive/MyDrive/mahjong-colab/scaling/<exp_id>` by default) contains:
 
 - `runtime.tar.gz`: the bootstrap bundle pinned before training.
-- `recovery.tar`: the latest published `rl_last.pt`, committed
-  `diagnostics.jsonl`, and lightweight `report.json` (status summary, timing
-  records, and committed snapshot/game shard names). Read status with
-  `tar -xOf recovery.tar report.json` or diagnostics with
-  `tar -xOf recovery.tar diagnostics.jsonl`.
-- `snapshots/`: immutable policies copied incrementally before publishing
-  `recovery.tar`. Loose files left by an interrupted copy are not published
-  milestones.
-- `games/`: immutable per-iteration gzipped game shards copied incrementally
-  before publishing `recovery.tar`. Loose files left by an interrupted copy are
-  ignored on restore and overwritten on later publication.
+- `recovery.tar`: the published `rl_last.pt`, committed `diagnostics.jsonl`,
+  and `report.json` (status, timing, and snapshot names). Inspect them with
+  `tar -xOf recovery.tar report.json` or `tar -xOf recovery.tar diagnostics.jsonl`.
+- `snapshots/` and `games/`: immutable policies and per-iteration game shards
+  copied incrementally before replacing `recovery.tar`. Restore ignores loose
+  files outside the published recovery point and verifies the game shard hashes.
 - `profiles/` and `eval/`: optional profiles and completed evaluations.
 
 A Drive copy failure leaves the previous recovery point available. If the VM
@@ -70,8 +65,9 @@ colab exec -s rl-scale-2 --timeout 900 -f colab/bootstrap.py \
 ```
 
 If recovery reports a stale or unrelated local run, move that directory aside
-before rerunning; the recipe does not replace it. A legacy Drive directory with
-a loose `rl_last.pt` is left intact: copy the checkpoint and `snapshots/` to a
+before rerunning; the recipe does not replace it. Older archives without `diagnostics.jsonl`
+keep their diagnostics in `report.json`; use the pinned runtime to continue
+those runs. A legacy Drive directory with a loose `rl_last.pt` is left intact: copy the checkpoint and `snapshots/` to a
 local run directory to use the original runtime and `mahjong-rl resume` directly.
 For local-only use, set `MAHJONG_REQUIRE_DRIVE=0` and save the run yourself before
 stopping the VM.
