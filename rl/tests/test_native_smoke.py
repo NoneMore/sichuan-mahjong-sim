@@ -11,8 +11,8 @@ from mahjong_bc.policy import CandidatePolicy, greedy_indices
 from mahjong_eval import cli as compare_cli
 from mahjong_eval import records
 from mahjong_eval.inference import FrozenPolicy
-from mahjong_rl import cli
-from mahjong_rl.recovery import read_commit
+from mahjong_rl import cli, run
+from mahjong_rl.recovery import SCHEMA_VERSION, read_commit
 
 
 def assert_same_tensors(expected, actual):
@@ -76,25 +76,29 @@ def test_native_smoke_train_extend_export_and_compare(
     )
     assert cli.main(["resume", *run_args]) == 0
     first = read_commit(directory)
+    first_history = run.status(directory, include_games=True)["iterations"]
+    assert first["schema_version"] == SCHEMA_VERSION
     assert first["progress"]["ppo"] == 1 and first["progress"]["version"] == 2
     assert [entry["publication_index"] for entry in first["pool"]] == [1]
     bc_checkpoint.unlink()
     assert cli.main(["resume", "--ppo-iterations", "2", *run_args]) == 0
     final = read_commit(directory)
-    assert [item["diagnostics"]["phase"] for item in final["iterations"]] == [
+    final_full = run.status(directory, include_games=True)
+    assert [item["diagnostics"]["phase"] for item in final_full["iterations"]] == [
         "warmup",
         "ppo",
         "ppo",
     ]
     assert final["progress"]["ppo"] == 2 and final["progress"]["version"] == 3
-    assert final["iterations"][:2] == first["iterations"]
+    assert final_full["iterations"][:2] == first_history
+    assert final["last_diagnostics"] == final_full["iterations"][-1]["diagnostics"]
     assert [entry["publication_index"] for entry in final["pool"]] == [2]
     assert_same_tensors(frozen_initial, final["models"]["reference"])
     assert any(
         not torch.equal(value, final["models"]["actor"][key])
         for key, value in frozen_initial.items()
     )
-    for ordinal, iteration in enumerate(final["iterations"], 1):
+    for ordinal, iteration in enumerate(final_full["iterations"], 1):
         diagnostics = iteration["diagnostics"]
         assert diagnostics["collection_version"] == ordinal
         assert diagnostics["critic_grad_norms"]
@@ -186,5 +190,5 @@ def test_native_smoke_train_extend_export_and_compare(
     }
     assert all(game.seed == validation_seed and sum(game.scores) == 0 for game in games)
     capsys.readouterr()
-    assert cli.main(["status", *run_args]) == 0
-    assert len(json.loads(capsys.readouterr().out)["iterations"]) == 3
+    assert cli.main(["status", "--include-games", "--iteration", "2", *run_args]) == 0
+    assert json.loads(capsys.readouterr().out)["iterations"] == final_full["iterations"][1:2]

@@ -12,7 +12,7 @@ from mahjong_eval.execution import ExecutionError
 
 from .config import TrainConfig
 from .profiling import ProfileOptions
-from .run import export_policy, resume, status, train
+from .run import export_policy, resume, status, train, verify_history
 
 
 def _profile_options(args: argparse.Namespace) -> ProfileOptions | None:
@@ -56,9 +56,37 @@ def main(argv: list[str] | None = None) -> int:
     )
     export.add_argument("--out", type=Path, required=True)
     inspect = commands.add_parser(
-        "status", help="read committed diagnostics and game records"
+        "status", help="read committed status and optional history records"
     )
-    for command in (start, recovery, export, inspect):
+    inspect.add_argument(
+        "--include-diagnostics",
+        action="store_true",
+        help="include committed per-iteration diagnostics",
+    )
+    inspect.add_argument(
+        "--include-games",
+        action="store_true",
+        help="include committed per-game records (implies --include-diagnostics)",
+    )
+    inspect.add_argument(
+        "--iteration",
+        type=int,
+        help="select a single 1-based committed iteration (implies --include-diagnostics)",
+    )
+    inspect.add_argument(
+        "--from-iteration",
+        type=int,
+        help="first 1-based committed iteration to include (implies --include-diagnostics)",
+    )
+    inspect.add_argument(
+        "--to-iteration",
+        type=int,
+        help="last 1-based committed iteration to include (implies --include-diagnostics)",
+    )
+    verify = commands.add_parser(
+        "verify-history", help="verify all committed diagnostics and game shards without writing"
+    )
+    for command in (start, recovery, export, inspect, verify):
         command.add_argument("--run-dir", type=Path, required=True)
     for command in (start, recovery):
         command.add_argument(
@@ -108,17 +136,24 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "export":
             result = export_policy(args.run_dir, args.out)
+        elif args.command == "verify-history":
+            result = verify_history(args.run_dir)
         else:
-            result = status(args.run_dir)
+            result = status(
+                args.run_dir,
+                include_diagnostics=args.include_diagnostics,
+                include_games=args.include_games,
+                iteration=args.iteration,
+                from_iteration=args.from_iteration,
+                to_iteration=args.to_iteration,
+            )
         if args.command in ("train", "resume"):
-            iterations = result["iterations"]
+            last_iteration = result["last_diagnostics"]
             result = {
                 name: result[name]
                 for name in ("run_id", "progress", "budget_extensions")
             }
-            result["last_iteration"] = (
-                iterations[-1]["diagnostics"] if iterations else None
-            )
+            result["last_iteration"] = last_iteration
         print(json.dumps(result, indent=2, allow_nan=False))
     except (
         MahjongBCError,

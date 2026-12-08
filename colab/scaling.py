@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -18,6 +19,8 @@ from pathlib import Path
 
 CONTENT = Path("/content")
 COMMIT = "rl_last.pt"
+DIAGNOSTICS = "diagnostics.jsonl"
+GAMES = "games"
 RECOVERY = "recovery.tar"
 SNAPSHOT = re.compile(r"p(\d+)-([0-9a-f]{64})\.pt")
 
@@ -51,11 +54,21 @@ def document(data) -> str:
     return json.dumps(data, indent=2, allow_nan=False) + "\n"
 
 
-def atomic_copy(source: Path, target: Path) -> None:
+def copy_file(source: Path, target: Path, *, sha256: str | None = None) -> None:
+    if sha256 is None:
+        shutil.copyfile(source, target)
+        return
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError(f"RL games shard integrity check failed: {source}")
+    target.write_bytes(data)
+
+
+def atomic_copy(source: Path, target: Path, *, sha256: str | None = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         staged = Path(temp) / target.name
-        shutil.copyfile(source, staged)
+        copy_file(source, staged, sha256=sha256)
         staged.replace(target)
 
 
@@ -77,8 +90,37 @@ def cli(module: str, *args, output=subprocess.DEVNULL):
     ).stdout
 
 
-def status(run: Path) -> dict:
-    return json.loads(cli("mahjong_rl", "status", "--run-dir", run, output=subprocess.PIPE))
+def status(run: Path, *extra_args: str) -> dict:
+    return json.loads(
+        cli("mahjong_rl", "status", "--run-dir", run, *extra_args, output=subprocess.PIPE)
+    )
+
+
+def external_history(state: dict) -> bool:
+    # The original status command did not emit a schema version.
+    version = state.get("schema_version", 1)
+    if version not in (1, 2):
+        raise ValueError(f"unsupported RL recovery schema: {version}")
+    return version == 2
+
+
+def committed_diagnostics(run: Path, state: dict) -> bytes:
+    from mahjong_rl._history_format import history_anchor
+
+    end = history_anchor(state)["diagnostics_bytes"]
+    with (run / DIAGNOSTICS).open("rb") as handle:
+        return handle.read(min(end, os.fstat(handle.fileno()).st_size))
+
+
+def diagnostics_entries(data: bytes, state: dict) -> list[dict]:
+    # Import only for v2 so the original pinned v1 runtime can still run this script.
+    from mahjong_rl._history_format import verify_diagnostics
+
+    return verify_diagnostics(data, state)
+
+
+def game_shard(ordinal: int) -> str:
+    return f"iter-{ordinal:06d}.jsonl.gz"
 
 
 def snapshot_index(run: Path, state: dict, published=()) -> dict[int, Path]:
@@ -122,13 +164,41 @@ def write_timing(run: Path, timing: list[dict]) -> None:
     atomic_text(run / "timing.jsonl", "".join(json.dumps(row) + "\n" for row in timing))
 
 
-def read_recovery(drive: Path, restore_to: Path | None = None) -> dict:
+def read_recovery(
+    drive: Path, restore_to: Path | None = None, *, include_diagnostics: bool = False
+) -> dict:
     with tarfile.open(drive / RECOVERY, "r:") as archive:
         with archive.extractfile("report.json") as stream:
             report = json.load(stream)
+        state = report["status"]
+        if restore_to is None and not include_diagnostics:
+            return report
+
+        if external_history(state):
+            try:
+                stream = archive.extractfile(DIAGNOSTICS)
+            except KeyError as exc:
+                raise ValueError(f"missing {DIAGNOSTICS} in {drive / RECOVERY}") from exc
+            with stream:
+                data = stream.read()
+            entries = diagnostics_entries(data, state)
+            if restore_to is not None:
+                (restore_to / DIAGNOSTICS).write_bytes(data)
+                (restore_to / GAMES).mkdir()
+                for ordinal, entry in enumerate(entries, 1):
+                    name = game_shard(ordinal)
+                    copy_file(
+                        drive / GAMES / name, restore_to / GAMES / name,
+                        sha256=entry["games_sha256"],
+                    )
+        else:
+            entries = state["iterations"]
+
         if restore_to is not None:
             with archive.extractfile(COMMIT) as stream, (restore_to / COMMIT).open("wb") as target:
                 shutil.copyfileobj(stream, target)
+        if include_diagnostics:
+            report["iterations"] = [{"diagnostics": entry["diagnostics"]} for entry in entries]
     return report
 
 
@@ -154,21 +224,55 @@ def restore_run(run: Path, drive: Path) -> dict:
 
 
 def publish_run(run: Path, drive: Path, state: dict, timing: list[dict], previous: dict | None) -> dict:
+    saved = previous["status"] if previous is not None else None
+    has_history = external_history(state)
+    if saved is not None and external_history(saved) != has_history:
+        raise ValueError("local and Drive recovery formats differ")
+    diagnostics = None
+    if has_history:
+        from mahjong_rl._history_format import history_anchor, verify_boundary
+
+        diagnostics = committed_diagnostics(run, state)
+        entries = diagnostics_entries(diagnostics, state)
+        published_version = 0
+        if saved is not None:
+            # The verified local chain makes its matching saved boundary a prefix proof.
+            anchor = history_anchor(saved)
+            if anchor != state["history"]:
+                try:
+                    line = diagnostics[anchor["last_diagnostics_offset"]:anchor["diagnostics_bytes"]]
+                    verify_boundary(line, saved, anchor)
+                except ValueError as exc:
+                    raise ValueError(f"local and Drive diagnostics histories disagree: {run} and {drive}") from exc
+            published_version = saved["progress"]["version"]
+        for ordinal, entry in enumerate(entries, 1):
+            name = game_shard(ordinal)
+            target = drive / GAMES / name
+            if ordinal > published_version or not target.is_file():
+                atomic_copy(run / GAMES / name, target, sha256=entry["games_sha256"])
+    elif "iterations" not in state:
+        raise ValueError("publishing Schema v1 requires the original RL runtime")
+
     snapshots = snapshot_index(run, state, previous["snapshots"] if previous else ())
     for source in snapshots.values():
         target = drive / "snapshots" / source.name
         if not target.is_file():
             atomic_copy(source, target)
     report = {"status": state, "timing": timing, "snapshots": [p.name for p in snapshots.values()]}
-    # Only the archive publishes a new recovery point; loose Drive snapshots are not authoritative.
+    # Only the archive publishes a new recovery point; loose files are not authoritative.
     with tempfile.TemporaryDirectory(dir=drive) as temp:
-        work = Path(temp)
-        metadata = work / "report.json"
-        metadata.write_text(document(report), encoding="utf-8")
-        with tarfile.open(work / RECOVERY, "w:") as archive:
-            archive.add(metadata, arcname=metadata.name)
+        staged = Path(temp) / RECOVERY
+        with tarfile.open(staged, "w:") as archive:
+            for name, data in (
+                ("report.json", document(report).encode("utf-8")),
+                (DIAGNOSTICS, diagnostics),
+            ):
+                if data is not None:
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
             archive.add(run / COMMIT, arcname=COMMIT)
-        (work / RECOVERY).replace(drive / RECOVERY)
+        staged.replace(drive / RECOVERY)
     return report
 
 
@@ -200,7 +304,10 @@ def coordinate_run(run: Path, drive: Path | None) -> tuple[dict | None, dict | N
         if (saved["progress"]["version"] > state["progress"]["version"]
                 or saved["config"]["ppo_iterations"] > state["config"]["ppo_iterations"]):
             raise ValueError(f"Drive recovery is ahead of {run}; move the stale local directory aside")
-        if saved["progress"] == state["progress"] and saved["pool"] != state["pool"]:
+        if saved["progress"]["version"] == state["progress"]["version"] and (
+            saved["pool"] != state["pool"]
+            or (external_history(saved) and saved["history"] != state.get("history"))
+        ):
             raise ValueError(f"different RL histories share {run} and {drive}; move the local directory aside")
     return state, previous
 
@@ -442,8 +549,8 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
     if drive is not None:
         if not (drive / RECOVERY).is_file():
             raise ValueError(f"no published recovery at {drive / RECOVERY}")
-        report = read_recovery(drive)
-        state, timing = report["status"], report["timing"]
+        report = read_recovery(drive, include_diagnostics=True)
+        state, timing, iterations = report["status"], report["timing"], report["iterations"]
         interval = state["config"]["publication_interval"]
         snapshots = {
             int(SNAPSHOT.fullmatch(name)[1]) * interval: drive / "snapshots" / name
@@ -451,6 +558,12 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
         }
     else:
         state, timing = status(run), read_timing(run)
+        if external_history(state):
+            iterations = diagnostics_entries(committed_diagnostics(run, state), state)
+        elif "iterations" in state:
+            iterations = state["iterations"]
+        else:
+            iterations = status(run, "--include-diagnostics")["iterations"]
         snapshots = snapshot_index(run, state)
     milestones, pairs = selection(set(snapshots))
     split = os.environ.get("MAHJONG_EVAL_SPLIT", "validation").strip()
@@ -502,7 +615,7 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
             summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
             gain = gains[f"p{ppo}"]["gain_vs_baseline"] if ppo else {"mean": 0.0}
             hours = gpu_hours(ppo, warmup, timing) if cuda_training else None
-            diag = state["iterations"][warmup + ppo - 1]["diagnostics"] if ppo else {}
+            diag = iterations[warmup + ppo - 1]["diagnostics"] if ppo else {}
             rows.append({
                 "ppo_iteration": ppo, "checkpoint": snapshots[ppo].name, "gpu_hours": hours,
                 "vs_teacher_mean": summary["neural_mean"], "vs_teacher_se": summary["neural_mean_se"],

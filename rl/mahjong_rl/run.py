@@ -16,6 +16,13 @@ from mahjong_bc.policy import CandidatePolicy
 from ._optimize_runtime import OptimizeRuntime
 from ._rollout_runtime import RolloutRuntime
 from .config import TrainConfig, integer
+from .history import (
+    DIAGNOSTICS_LOG,
+    GAMES_DIR,
+    HistoryWriter,
+    restore_history,
+    verify_committed_history,
+)
 from .planning import MIXED_MODES, Snapshot, build_plan
 from .profiling import InvocationProfile, ProfileOptions
 from .recovery import (
@@ -26,6 +33,7 @@ from .recovery import (
     Models,
     Streams,
     build_actor,
+    build_status,
     compatibility,
     initial_identity,
     load_snapshot,
@@ -35,6 +43,7 @@ from .recovery import (
     read_commit,
     report,
     validate_commit,
+    validate_cursors,
     write_commit,
 )
 from .rollout import LearnerSelector, collect
@@ -63,6 +72,7 @@ def _run_iterations(
     iteration_limit: int | None,
     profiler: InvocationProfile | None,
     initial_history: dict[Snapshot, CandidatePolicy],
+    history_writer: HistoryWriter,
     *,
     cuda_graphs: bool = True,
 ) -> dict:
@@ -163,9 +173,8 @@ def _run_iterations(
                     diagnostics = {**rollout.diagnostics, **metrics}
                     if device.type == "cuda" and not cuda_graphs:
                         diagnostics["cuda_graphs_disabled"] = True
-                    commit["iterations"].append(
-                        {"diagnostics": diagnostics, "games": rollout.games}
-                    )
+                    commit["last_diagnostics"] = diagnostics
+                    commit["history"] = history_writer.append(ordinal, diagnostics, rollout.games)
                     del rollout
                     models.capture(commit)
                     commit["rng"] = streams.state()
@@ -217,7 +226,7 @@ def train(
             "seed_cursor": config.train_seed_start,
             "placements": dict.fromkeys(MIXED_MODES, 0),
         },
-        "iterations": [],
+        "last_diagnostics": None,
         "budget_extensions": [],
         "rng": streams.state(),
     }
@@ -226,6 +235,8 @@ def train(
         if profiling is not None
         else None
     )
+    history_writer = HistoryWriter.initialize(directory)
+    commit["history"] = history_writer.anchor
     models.capture(commit)
     p0 = publish_snapshot(directory, models.actor, commit, 0)
     commit["pool"] = [asdict(p0)]
@@ -239,6 +250,7 @@ def train(
         iteration_limit,
         profiler,
         {p0: models.actor},
+        history_writer,
     )
 
 
@@ -259,6 +271,8 @@ def resume(
     extended = config if ppo_iterations is None else config.extend(ppo_iterations)
     try:
         pool = validate_commit(commit, config)
+        history_writer, last_seed = restore_history(directory, commit)
+        validate_cursors(commit, config, last_seed)
         models = Models.restore(commit, config)
         initial_history = {
             snapshot: load_snapshot(directory, snapshot, commit, config).model
@@ -274,6 +288,7 @@ def resume(
         if profiling is not None
         else None
     )
+    history_writer.discard_uncommitted(commit["progress"]["version"])
     if extended != config:
         progress = commit["progress"]
         commit["budget_extensions"].append(
@@ -295,25 +310,55 @@ def resume(
         iteration_limit,
         profiler,
         initial_history,
+        history_writer,
         cuda_graphs=cuda_graphs,
     )
 
 
-def status(directory: Path | str) -> dict:
-    return report(read_commit(Path(directory)))
+def status(
+    directory: Path | str,
+    *,
+    include_diagnostics: bool = False,
+    include_games: bool = False,
+    iteration: int | None = None,
+    from_iteration: int | None = None,
+    to_iteration: int | None = None,
+) -> dict:
+    run_dir = Path(directory)
+    commit = read_commit(run_dir, allow_legacy=True)
+    return build_status(
+        run_dir,
+        commit,
+        include_diagnostics=include_diagnostics,
+        include_games=include_games,
+        iteration=iteration,
+        from_iteration=from_iteration,
+        to_iteration=to_iteration,
+    )
+
+
+def verify_history(directory: Path | str) -> dict:
+    """Read and authenticate the full committed v2 history without modifying the run."""
+    directory = Path(directory)
+    commit = read_commit(directory, allow_legacy=True)
+    if commit["schema_version"] != SCHEMA_VERSION:
+        raise ValueError("Schema v1 checkpoints do not have external history")
+    verify_committed_history(directory, commit)
+    return {"run_id": commit["run_id"], "verified_iterations": commit["progress"]["version"]}
 
 
 def export_policy(directory: Path | str, destination: Path | str) -> dict:
     """Write the committed Actor as a standalone BC v3 policy."""
     directory = Path(directory).resolve()
     destination = Path(destination).resolve()
-    if destination == (directory / COMMIT_NAME).resolve() or destination.is_relative_to(
-        (directory / SNAPSHOT_DIR).resolve()
+    if any(
+        destination.is_relative_to((directory / name).resolve())
+        for name in (COMMIT_NAME, SNAPSHOT_DIR, DIAGNOSTICS_LOG, GAMES_DIR)
     ):
         raise ValueError(
-            "export destination overlaps the RL recovery file or snapshot directory"
+            "export destination overlaps RL recovery, snapshot, or history paths"
         )
-    commit = read_commit(directory)
+    commit = read_commit(directory, allow_legacy=True)
     metrics = policy_metrics(commit)
     save_checkpoint(destination, build_actor(commit), role=ROLE_POLICY, metrics=metrics)
     return {"checkpoint": str(destination), "role": ROLE_POLICY, **metrics}

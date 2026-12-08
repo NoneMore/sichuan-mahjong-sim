@@ -21,6 +21,7 @@ from torch.profiler import (
 )
 
 from .config import integer
+from .history import DIAGNOSTICS_LOG, GAMES_DIR
 from .planning import LEARNER, TEACHER
 from .recovery import COMMIT_NAME, SNAPSHOT_DIR
 
@@ -50,7 +51,7 @@ class InvocationProfile:
         self.output = Path(options.output).resolve()
         if run_dir.is_relative_to(self.output) or any(
             self.output.is_relative_to((run_dir / name).resolve())
-            for name in (COMMIT_NAME, SNAPSHOT_DIR)
+            for name in (COMMIT_NAME, SNAPSHOT_DIR, DIAGNOSTICS_LOG, GAMES_DIR)
         ):
             raise ValueError("profile output overlaps RL recovery paths")
         self.device = torch.device(device)

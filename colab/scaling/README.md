@@ -36,12 +36,19 @@ Use one training writer per experiment across VMs. Train locally in
 (`/content/drive/MyDrive/mahjong-colab/scaling/<exp_id>` by default) contains:
 
 - `runtime.tar.gz`: the bootstrap bundle pinned before training.
-- `recovery.tar`: the latest published `rl_last.pt` and `report.json`, with the
-  corresponding RL status, timing records and committed snapshot names. Read
-  diagnostics with `tar -xOf recovery.tar report.json`.
-- `snapshots/`: immutable policies copied before publishing `recovery.tar`.
-  Loose files left by an interrupted copy are not published milestones.
+- `recovery.tar`: the published `rl_last.pt`, committed `diagnostics.jsonl`,
+  and `report.json` (status, timing, and snapshot names). Inspect them with
+  `tar -xOf recovery.tar report.json` or `tar -xOf recovery.tar diagnostics.jsonl`.
+- `snapshots/` and `games/`: immutable policies and per-iteration game shards
+  copied incrementally before replacing `recovery.tar`. Restore ignores loose
+  files outside the published recovery point and verifies the game shard hashes.
 - `profiles/` and `eval/`: optional profiles and completed evaluations.
+
+Between chunks, RL resume reads only the latest committed diagnostics line
+and game shard, plus the active snapshots. Drive publication verifies and
+repacks the committed diagnostics prefix, but does not read or re-upload
+already-published game shards that are still present. A fresh-VM restore
+copies and verifies the full published game history.
 
 A Drive copy failure leaves the previous recovery point available. If the VM
 survives, rerun training to publish a newer local commit, even if it has
@@ -54,7 +61,7 @@ On a fresh VM, mount Drive and reinstall the pinned runtime before running
 `colab/scaling.py` with the same experiment ID. Use the same GPU model and a
 compatible Colab image: the bundle does not contain PyTorch, NumPy or CUDA.
 [`mahjong-rl resume`](../../rl/README.md#recovery-and-diagnostics) checks the
-installed runtime and active snapshots before training. The original BC file
+installed runtime before training. The original BC file
 is not required on resume.
 
 ```sh
@@ -64,8 +71,9 @@ colab exec -s rl-scale-2 --timeout 900 -f colab/bootstrap.py \
 ```
 
 If recovery reports a stale or unrelated local run, move that directory aside
-before rerunning; the recipe does not replace it. A legacy Drive directory with
-a loose `rl_last.pt` is left intact: copy the checkpoint and `snapshots/` to a
+before rerunning; the recipe does not replace it. Older archives without `diagnostics.jsonl`
+keep their diagnostics in `report.json`; use the pinned runtime to continue
+those runs. A legacy Drive directory with a loose `rl_last.pt` is left intact: copy the checkpoint and `snapshots/` to a
 local run directory to use the original runtime and `mahjong-rl resume` directly.
 For local-only use, set `MAHJONG_REQUIRE_DRIVE=0` and save the run yourself before
 stopping the VM.

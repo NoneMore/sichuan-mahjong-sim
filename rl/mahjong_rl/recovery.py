@@ -31,6 +31,7 @@ from mahjong_eval.records import load_checkpoint_with_identity
 from torch import nn
 
 from .config import U64_MAX, TrainConfig, allocate_games, integer
+from .history import read_committed_entries, read_iteration_games
 from .model import Critic, frozen, make_optimizer
 from .planning import MIXED_MODES, PAIRS, Snapshot
 from .training import finite_state
@@ -38,7 +39,8 @@ from .training import finite_state
 COMMIT_NAME = "rl_last.pt"
 SNAPSHOT_DIR = "snapshots"
 KIND = "mahjong-rl-recovery"
-SCHEMA_VERSION = 1
+LEGACY_SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 COMMIT_FIELDS = {
     "kind",
@@ -50,12 +52,14 @@ COMMIT_FIELDS = {
     "seed_split",
     "progress",
     "pool",
-    "iterations",
+    "last_diagnostics",
+    "history",
     "budget_extensions",
     "rng",
     "models",
     "optimizers",
 }
+COMMIT_FIELDS_V1 = COMMIT_FIELDS - {"last_diagnostics", "history"} | {"iterations"}
 INITIAL_FIELDS = {
     "path",
     "sha256",
@@ -415,7 +419,7 @@ def write_commit(directory: Path, commit: dict) -> None:
     atomic_torch_save(commit, directory / COMMIT_NAME)
 
 
-def read_commit(directory: Path) -> dict:
+def read_commit(directory: Path, *, allow_legacy: bool = False) -> dict:
     path = directory / COMMIT_NAME
     try:
         commit = torch.load(path, map_location="cpu", weights_only=True)
@@ -425,10 +429,22 @@ def read_commit(directory: Path) -> dict:
         not isinstance(commit, dict)
         or commit.get("kind") != KIND
         or type(commit.get("schema_version")) is not int
-        or commit["schema_version"] != SCHEMA_VERSION
     ):
         raise ValueError(f"{path} is not a supported RL recovery checkpoint")
-    require_keys(commit, COMMIT_FIELDS, "commit")
+    schema_version = commit["schema_version"]
+    if schema_version == SCHEMA_VERSION:
+        require_keys(commit, COMMIT_FIELDS, "commit")
+    elif schema_version == LEGACY_SCHEMA_VERSION:
+        if not allow_legacy:
+            raise ValueError(
+                f"RL recovery schema version {LEGACY_SCHEMA_VERSION} is read-only "
+                f"(status/export only); resume requires schema version {SCHEMA_VERSION}"
+            )
+        require_keys(commit, COMMIT_FIELDS_V1, "legacy commit")
+        if not isinstance(commit["iterations"], list):
+            raise ValueError("invalid legacy RL iteration history")
+    else:
+        raise ValueError(f"{path} is not a supported RL recovery checkpoint")
     if not isinstance(commit["budget_extensions"], list):
         raise TypeError("invalid PPO budget extension history")
     return commit
@@ -464,7 +480,18 @@ def validate_commit(commit: dict, config: TrainConfig) -> tuple[Snapshot, ...]:
         or progress["phase"] != ("ppo" if ppo else "warmup" if warmup else "initial")
     ):
         raise ValueError("inconsistent RL iteration counters")
-    validate_cursors(commit, config)
+    last_diagnostics = commit["last_diagnostics"]
+    if progress["version"] == 0:
+        if last_diagnostics is not None:
+            raise ValueError("initial RL commit cannot have last_diagnostics")
+    else:
+        if (
+            not isinstance(last_diagnostics, dict)
+            or last_diagnostics.get("iteration") != progress["version"]
+            or last_diagnostics.get("collection_version") != progress["version"]
+            or last_diagnostics.get("phase") != progress["phase"]
+        ):
+            raise ValueError("inconsistent RL last_diagnostics metadata")
     last_pub = ppo // config.publication_interval
     indices = range(max(0, last_pub + 1 - config.history_capacity), last_pub + 1)
     if not isinstance(commit["pool"], list) or len(commit["pool"]) != len(indices):
@@ -478,29 +505,19 @@ def validate_commit(commit: dict, config: TrainConfig) -> tuple[Snapshot, ...]:
     return pool
 
 
-def validate_cursors(commit: dict, config: TrainConfig) -> None:
+def validate_cursors(commit: dict, config: TrainConfig, boundary_seed: str | None) -> None:
     progress = commit["progress"]
-    iterations = commit["iterations"]
-    version = progress["version"]
-    if not isinstance(iterations, list) or len(iterations) != version:
-        raise ValueError("missing committed iteration records")
-
-    # Only the boundary affects future collection. The earlier games are reports.
     cursor = config.train_seed_start
-    if iterations:
-        games = iterations[-1]["games"]
-        if not isinstance(games, list) or len(games) != config.games_per_iteration:
-            raise ValueError("incomplete last committed game plan")
-        seed = games[-1]["seed"]
-        if not isinstance(seed, str) or re.fullmatch("[0-9a-f]{16}", seed) is None:
-            raise ValueError("invalid last committed seed")
-        last_seed = int(seed, 16)
+    if boundary_seed is not None:
+        last_seed = int(boundary_seed, 16)
         if last_seed < cursor or mahjong_eval.seed_split(last_seed) != "train":
             raise ValueError("invalid last committed train seed")
         cursor = last_seed + 1 if last_seed < U64_MAX else None
 
     allocation = allocate_games(config.games_per_iteration, config.mode_weights)
-    placements = {mode: version * allocation[mode] % len(PAIRS) for mode in MIXED_MODES}
+    placements = {
+        mode: progress["version"] * allocation[mode] % len(PAIRS) for mode in MIXED_MODES
+    }
     if progress["seed_cursor"] != cursor or progress["placements"] != placements:
         raise ValueError(
             "committed seed or placement cursor disagrees with game records"
@@ -508,18 +525,90 @@ def validate_cursors(commit: dict, config: TrainConfig) -> None:
 
 
 def report(commit: dict) -> dict:
-    """Regenerate the public report from the authoritative recovery document."""
+    """Build the public summary without opening external history."""
+    schema_version = commit["schema_version"]
+    if schema_version == LEGACY_SCHEMA_VERSION:
+        iterations = commit["iterations"]
+        last_diagnostics = iterations[-1]["diagnostics"] if iterations else None
+        history = None
+    else:
+        last_diagnostics = commit["last_diagnostics"]
+        history = commit["history"]
     return {
-        name: commit[name]
-        for name in (
-            "run_id",
-            "config",
-            "initial_checkpoint",
-            "compatibility",
-            "seed_split",
-            "progress",
-            "pool",
-            "iterations",
-            "budget_extensions",
-        )
+        "schema_version": schema_version,
+        "run_id": commit["run_id"],
+        "config": commit["config"],
+        "initial_checkpoint": commit["initial_checkpoint"],
+        "compatibility": commit["compatibility"],
+        "seed_split": commit["seed_split"],
+        "progress": commit["progress"],
+        "pool": commit["pool"],
+        "last_diagnostics": last_diagnostics,
+        "history": history,
+        "budget_extensions": commit["budget_extensions"],
     }
+
+
+def _iteration_slice(
+    version: int,
+    *,
+    iteration: int | None,
+    from_iteration: int | None,
+    to_iteration: int | None,
+) -> slice:
+    if iteration is not None:
+        if from_iteration is not None or to_iteration is not None:
+            raise ValueError("iteration cannot be combined with from_iteration or to_iteration")
+        from_iteration = to_iteration = iteration
+    if from_iteration is None and to_iteration is None:
+        return slice(0, version)
+    start = 1 if from_iteration is None else integer(from_iteration, "from_iteration")
+    end = version if to_iteration is None else integer(to_iteration, "to_iteration")
+    if not 1 <= start <= end <= version:
+        raise ValueError(
+            f"iteration range [{start}, {end}] is out of range for {version} committed iterations"
+        )
+    return slice(start - 1, end)
+
+
+def build_status(
+    directory: Path,
+    commit: dict,
+    *,
+    include_diagnostics: bool = False,
+    include_games: bool = False,
+    iteration: int | None = None,
+    from_iteration: int | None = None,
+    to_iteration: int | None = None,
+) -> dict:
+    """Return lightweight status by default and load committed history on demand."""
+    result = report(commit)
+    range_requested = (
+        iteration is not None or from_iteration is not None or to_iteration is not None
+    )
+    if not (include_diagnostics or include_games or range_requested):
+        return result
+
+    selection = _iteration_slice(
+        commit["progress"]["version"],
+        iteration=iteration,
+        from_iteration=from_iteration,
+        to_iteration=to_iteration,
+    )
+    legacy = commit["schema_version"] == LEGACY_SCHEMA_VERSION
+    if legacy:
+        entries = commit["iterations"]
+    else:
+        entries = read_committed_entries(directory, commit)
+    iterations = []
+    for entry in entries[selection]:
+        item = {"diagnostics": entry["diagnostics"]}
+        if include_games:
+            item["games"] = (
+                entry["games"] if legacy else read_iteration_games(
+                    directory, entry, commit["config"]["games_per_iteration"]
+                )
+            )
+        iterations.append(item)
+    result["iterations"] = iterations
+    return result
