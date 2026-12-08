@@ -159,6 +159,8 @@ class GameResult:
     decisions_by_seat: tuple[int, int, int, int]
     forced_by_seat: tuple[int, int, int, int]
     trace: tuple[DecisionTrace, ...] | None = None
+    forced_stages_by_seat: tuple[tuple[int, ...], ...] | None = None
+    forced_action_kinds_by_seat: tuple[tuple[int, ...], ...] | None = None
 
     @property
     def decisions(self) -> int:
@@ -210,6 +212,7 @@ class _RunStats:
         self.selections = {policy: _SelectionStats() for policy in registry}
         self.reset_seconds = 0.0
         self.step_seconds = 0.0
+        self.native_teacher_seconds = 0.0
 
     def finish(
         self, games: tuple[GameResult, ...], total: float
@@ -235,13 +238,14 @@ class _RunStats:
             env_resets=len(games),
             env_steps=sum(game.decisions for game in games),
             env_reset_seconds=self.reset_seconds,
-            env_step_seconds=self.step_seconds,
+            env_step_seconds=max(0.0, self.step_seconds - self.native_teacher_seconds),
             total_seconds=total,
         )
 
 
 class _RunningGame:
     __slots__ = (
+        "_request",
         "accepted",
         "count",
         "decision_id",
@@ -254,20 +258,36 @@ class _RunningGame:
         "policy_id",
         "seat",
         "spec",
+        "teacher_mask",
         "trace",
     )
 
     def __init__(
-        self, spec: GameSpec, env: Any, pending: Decision, trace: bool
+        self,
+        spec: GameSpec,
+        env: Any,
+        pending: Decision | None,
+        trace: bool,
+        teacher_mask: int = 0,
     ) -> None:
         self.spec = spec
         self.env = env
         self.decisions = 0
         self.accepted = [0] * SEAT_COUNT
         self.forced = [0] * SEAT_COUNT
+        self.teacher_mask = teacher_mask
         self.trace: list[DecisionTrace] | None = [] if trace else None
         self.metadata: object = None
-        self.set_pending(pending)
+        self._request: DecisionRequest | None = None
+        if pending is None:
+            self.pending: Any = None
+            self.seat = -1
+            self.policy_id = ""
+            self.count = 0
+            self.decision_id = 0
+            self.index = 0
+        else:
+            self.set_pending(pending)
 
     def set_pending(self, pending: Decision) -> None:
         try:
@@ -286,14 +306,18 @@ class _RunningGame:
         self.count = count
         self.decision_id = decision_id
         self.index = 0
+        self._request = None
 
     def request(self) -> DecisionRequest:
-        return DecisionRequest(
-            self.spec.game_id, self.spec.seed, self.policy_id, self.pending
-        )
+        req = self._request
+        if req is None:
+            req = DecisionRequest(
+                self.spec.game_id, self.spec.seed, self.policy_id, self.pending
+            )
+            self._request = req
+        return req
 
-    def accept(self, on_decision: Callable[[AcceptedDecision], None] | None) -> None:
-        forced = self.count == FORCED_CANDIDATE_COUNT
+    def record_decision(self, forced: bool) -> None:
         self.decisions += 1
         self.accepted[self.seat] += 1
         self.forced[self.seat] += forced
@@ -310,43 +334,38 @@ class _RunningGame:
                     self.index,
                 )
             )
-        if on_decision is not None:
-            self.notify(
-                "accepted-decision",
-                on_decision,
-                AcceptedDecision(self.request(), self.index, forced, self.metadata),
-            )
-        self.metadata = None
 
     def notify(self, name: str, callback: Callable, event: object) -> None:
         try:
             returned = callback(event)
-            if isawaitable(returned):
+            if returned is not None and isawaitable(returned):
                 if iscoroutine(returned):
                     returned.close()
                 raise TypeError("observer must run synchronously")
         except Exception as exc:
             raise self.error(f"{name} callback failed", exc) from exc
 
-    def finish(self, terminal: Any) -> GameResult:
+    def finish(self, terminal: Any, *, native_env: bool) -> GameResult:
         try:
-            if not is_int(terminal.seed) or terminal.seed != self.spec.seed:
-                raise ValueError(
-                    f"environment terminal seed {terminal.seed!r} does not match "
-                    f"planned seed {self.spec.seed}"
-                )
-            decisions = terminal.decisions
-            if not is_int(decisions) or decisions != self.decisions:
-                raise ValueError(
-                    f"environment terminal decision count {decisions!r} does not match "
-                    f"scheduler decision count {self.decisions}"
-                )
+            if not native_env:
+                if not is_int(terminal.seed) or terminal.seed != self.spec.seed:
+                    raise ValueError(
+                        f"environment terminal seed {terminal.seed!r} does not match "
+                        f"planned seed {self.spec.seed}"
+                    )
+                decisions = terminal.decisions
+                if not is_int(decisions) or decisions != self.decisions:
+                    raise ValueError(
+                        f"environment terminal decision count {decisions!r} does not match "
+                        f"scheduler decision count {self.decisions}"
+                    )
             scores = tuple(terminal.scores)
             flags = tuple(terminal.winners)
             if len(flags) != SEAT_COUNT or any(type(won) is not bool for won in flags):
                 raise ValueError("environment terminal winners must be four seat flags")
             winners = tuple(seat for seat, won in enumerate(flags) if won)
-            winners = validate_settlement(scores, winners, terminal.end_reason)
+            end_reason = terminal.end_reason
+            winners = validate_settlement(scores, winners, end_reason)
         except (AttributeError, TypeError, ValueError) as exc:
             raise self.error("terminal result is invalid", exc) from exc
         return GameResult(
@@ -355,13 +374,17 @@ class _RunningGame:
             self.spec.seat_policies,
             scores,
             winners,
-            terminal.end_reason,
-            tuple(self.accepted),
-            tuple(self.forced),
+            end_reason,
+            terminal.decisions_by_seat if native_env else tuple(self.accepted),
+            terminal.forced_by_seat if native_env else tuple(self.forced),
             None if self.trace is None else tuple(self.trace),
+            terminal.forced_stages_by_seat if native_env else None,
+            terminal.forced_action_kinds_by_seat if native_env else None,
         )
 
     def error(self, message: str, cause: Exception | None = None) -> ExecutionError:
+        if self.pending is None:
+            return _game_error(self.spec, message, cause=cause)
         context = (
             f"decision {self.decision_id}, seat {self.seat}, "
             f"stage {getattr(self.pending, 'stage', '?')}, "
@@ -380,6 +403,7 @@ def execute_games(
     decision_limit: int | None = None,
     schedule: Literal["lockstep", "fast_forward"] = "lockstep",
     on_decision: Callable[[AcceptedDecision], None] | None = None,
+    on_selector_decision: Callable[[AcceptedDecision], None] | None = None,
     on_terminal: Callable[[GameResult], None] | None = None,
     trace: bool = False,
     diagnostics: bool = False,
@@ -391,7 +415,11 @@ def execute_games(
     :class:`ExecutionError`. Steps and callback effects already accepted remain
     in effect. Keep policies stable for the run and callbacks non-reentrant.
     With ``fast_forward``, forced and native Teacher turns run between rounds
-    of ordinary selector decisions instead of occupying round slots.
+    of ordinary selector decisions instead of occupying round slots. When
+    ``on_decision`` and ``trace`` are omitted on the native ``Env``, forced and
+    native Teacher progression runs inside Rust without feature encoding or
+    NumPy allocation; pass ``on_selector_decision`` to observe only accepted
+    non-forced selector decisions.
     ``env_factory`` supplies a trusted Env-compatible test double when needed.
     """
 
@@ -407,6 +435,7 @@ def execute_games(
         concurrent_games,
         decision_limit,
         on_decision,
+        on_selector_decision,
         on_terminal,
         trace,
         diagnostics,
@@ -417,14 +446,17 @@ def execute_games(
         for policy, selector in registry.items()
         if isinstance(selector, NativeTeacher)
     }
-    if teachers:
-        if teacher_cache is None:
-            teacher_cache = _disabled_cache()
-        elif env_factory is None:
-            from . import TeacherCache
+    native_env = env_factory is None
+    if not teachers:
+        teacher_cache = None
+    elif teacher_cache is None:
+        teacher_cache = _disabled_cache()
+    elif native_env:
+        from . import TeacherCache
 
-            if not isinstance(teacher_cache, TeacherCache):
-                raise ExecutionError("teacher_cache must be a TeacherCache")
+        if not isinstance(teacher_cache, TeacherCache):
+            raise ExecutionError("teacher_cache must be a TeacherCache")
+    native_fast_forward = fast_forward and native_env and not trace and on_decision is None
     if env_factory is None:
         from . import Env
 
@@ -447,28 +479,62 @@ def execute_games(
                 f"{game.decisions} accepted decisions"
             )
 
+    def finish(game: _RunningGame, outcome: Any) -> bool:
+        result = game.finish(outcome, native_env=native_env)
+        if native_fast_forward and stats is not None:
+            for policy, queries, seconds in zip(
+                game.spec.seat_policies,
+                outcome.teacher_queries_by_seat,
+                outcome.teacher_seconds_by_seat,
+                strict=True,
+            ):
+                selection = stats.selections[policy]
+                selection.queries += queries
+                selection.seconds += seconds
+                stats.native_teacher_seconds += seconds
+        if on_terminal is not None:
+            game.notify("terminal", on_terminal, result)
+        results[result.game_id] = result
+        game.env = None  # Release completed handles before refill.
+        return False
+
     def step(game: _RunningGame) -> bool:
         begin = time.perf_counter() if stats is not None else 0.0
         try:
-            outcome = game.env.step(game.decision_id, game.index)
+            if native_fast_forward:
+                outcome = game.env.commit(game.decision_id, game.index)
+            else:
+                outcome = game.env.step(game.decision_id, game.index)
         except Exception as exc:
             raise game.error(
                 f"environment step failed for candidate index {game.index}", exc
             ) from exc
         if stats is not None:
             stats.step_seconds += time.perf_counter() - begin
-        game.accept(on_decision)
-        if not hasattr(outcome, "end_reason"):
+        forced = game.count == FORCED_CANDIDATE_COUNT
+        if not native_fast_forward:
+            game.record_decision(forced)
+        observer = on_decision
+        if observer is None and not forced and game.policy_id not in teachers:
+            observer = on_selector_decision
+        if observer is not None:
+            game.notify(
+                "accepted-decision",
+                observer,
+                AcceptedDecision(game.request(), game.index, forced, game.metadata),
+            )
+        game.metadata = None
+        if native_fast_forward:
+            if outcome is not None:
+                return finish(game, outcome)
+            game.pending = game._request = None
+        elif hasattr(outcome, "end_reason"):
+            return finish(game, outcome)
+        else:
             game.set_pending(outcome)
-            return True
-        result = game.finish(outcome)
-        if on_terminal is not None:
-            game.notify("terminal", on_terminal, result)
-        results[result.game_id] = result
-        game.env = None
-        return False
+        return True
 
-    def advance(game: _RunningGame) -> bool:
+    def advance_python(game: _RunningGame) -> bool:
         while True:
             check_limit(game)
             if game.count != FORCED_CANDIDATE_COUNT:
@@ -481,14 +547,38 @@ def execute_games(
             if not step(game):
                 return False
 
+    def advance_native(game: _RunningGame) -> bool:
+        begin = time.perf_counter() if stats is not None else 0.0
+        try:
+            outcome = game.env.advance(
+                game.teacher_mask, cache=teacher_cache, measure_teacher=stats is not None
+            )
+        except Exception as exc:
+            raise game.error("environment advance failed", exc) from exc
+        if stats is not None:
+            stats.step_seconds += time.perf_counter() - begin
+        if hasattr(outcome, "end_reason"):
+            return finish(game, outcome)
+        game.set_pending(outcome)
+        return True
+
+    advance = advance_native if native_fast_forward else advance_python
     while next_game < len(plan) or running:
         if not fast_forward:
             # Check survivors before creating any replacement handles.
             for game in running:
                 check_limit(game)
         while next_game < len(plan) and len(running) < concurrent_games:
+            spec = plan[next_game]
+            teacher_mask = None
+            if native_fast_forward:
+                teacher_mask = sum(
+                    1 << seat
+                    for seat, policy in enumerate(spec.seat_policies)
+                    if policy in teachers
+                )
             game = _start_game(
-                plan[next_game], env_factory, decision_limit, trace, stats
+                spec, env_factory, decision_limit, trace, stats, teacher_mask=teacher_mask
             )
             next_game += 1
             if not fast_forward or advance(game):
@@ -496,8 +586,11 @@ def execute_games(
 
         if not running:
             break  # Refill exhausted an entirely forced/Teacher plan.
-        _select_round(running, registry, teachers, teacher_cache, batch_size, stats)
-        # Finish the validated round and its callbacks before advancing survivors.
+        _select_round(
+            running, registry, teachers, teacher_cache, batch_size, stats,
+            selector_only=fast_forward,
+        )
+        # Commit the entire validated round and notify observers before advancing.
         running = [game for game in running if step(game)]
         if fast_forward:
             running = [game for game in running if advance(game)]
@@ -520,6 +613,7 @@ def _validate_inputs(
     concurrent_games: int,
     decision_limit: int | None,
     on_decision: Callable[[AcceptedDecision], None] | None,
+    on_selector_decision: Callable[[AcceptedDecision], None] | None,
     on_terminal: Callable[[GameResult], None] | None,
     trace: bool,
     diagnostics: bool,
@@ -563,8 +657,13 @@ def _validate_inputs(
             raise ExecutionError(f"{name} must be a positive integer, got {limit!r}")
     if decision_limit is not None and decision_limit > U64_MAX:
         raise ExecutionError("decision_limit must fit in an unsigned u64")
+    if on_decision is not None and on_selector_decision is not None:
+        raise ExecutionError(
+            "on_decision and on_selector_decision cannot both be provided"
+        )
     for name, callback in (
         ("on_decision", on_decision),
+        ("on_selector_decision", on_selector_decision),
         ("on_terminal", on_terminal),
         ("env_factory", env_factory),
     ):
@@ -616,6 +715,8 @@ def _start_game(
     decision_limit: int,
     trace: bool,
     stats: _RunStats | None,
+    *,
+    teacher_mask: int | None,
 ) -> _RunningGame:
     try:
         env = env_factory(decision_limit=decision_limit)
@@ -623,12 +724,16 @@ def _start_game(
         raise _game_error(spec, "environment creation failed", cause=exc) from exc
     begin = time.perf_counter() if stats is not None else 0.0
     try:
-        pending = env.reset(spec.seed)
+        if teacher_mask is None:
+            pending = env.reset(spec.seed)
+        else:
+            env.reset_fast(spec.seed)
+            pending = None
     except Exception as exc:
         raise _game_error(spec, "environment reset failed", cause=exc) from exc
     if stats is not None:
         stats.reset_seconds += time.perf_counter() - begin
-    return _RunningGame(spec, env, pending, trace)
+    return _RunningGame(spec, env, pending, trace, teacher_mask or 0)
 
 
 def _select_round(
@@ -638,11 +743,17 @@ def _select_round(
     cache: TeacherCache | None,
     batch_size: int,
     stats: _RunStats | None,
+    *,
+    selector_only: bool,
 ) -> None:
     teacher_groups: defaultdict[str, list[_RunningGame]] = defaultdict(list)
     selector_groups: defaultdict[str, list[_RunningGame]] = defaultdict(list)
     for game in running:
-        groups = teacher_groups if game.policy_id in teachers else selector_groups
+        groups = (
+            teacher_groups
+            if not selector_only and game.policy_id in teachers
+            else selector_groups
+        )
         groups[game.policy_id].append(game)
 
     for policy, group in teacher_groups.items():
@@ -655,13 +766,11 @@ def _select_round(
         selector = registry[policy]
         assert not isinstance(selector, NativeTeacher)
         for offset in range(0, len(group), batch_size):
-            eligible = [
-                game
-                for game in group[offset : offset + batch_size]
-                if game.count > FORCED_CANDIDATE_COUNT
-            ]
-            if eligible:
-                _select_batch(eligible, selector, selection)
+            batch = group[offset : offset + batch_size]
+            if not selector_only:
+                batch = [game for game in batch if game.count > FORCED_CANDIDATE_COUNT]
+            if batch:
+                _select_batch(batch, selector, selection)
 
 
 def _query_teacher(
@@ -722,7 +831,10 @@ def _select_batch(
         if isinstance(value, Choice):
             game.metadata = value.metadata
             value = value.index
-        game.index = _require_index(game, value, source)
+        if type(value) is int and 0 <= value < game.count:
+            game.index = value
+        else:
+            game.index = _require_index(game, value, source)
 
 
 def _require_index(game: _RunningGame, index: int, source: str) -> int:

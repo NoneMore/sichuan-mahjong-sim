@@ -74,30 +74,29 @@ class _HostPadder:
                 -1, CANDIDATE_WIDTH
             )
             self._mask = self._storage.mask.numpy().reshape(-1)
+            self._positions = np.arange(self._columns)
 
         # Keep the active layout contiguous at the true batch width. Using a
         # strided view of the capacity would change the eager transfer/GEMM layout.
+        n = len(counts)
         features = self._candidates[: rows * columns].reshape(rows, columns, -1)
         mask = self._mask[: rows * columns].reshape(rows, columns)
+        features.fill(0.0)
+        np.stack(
+            [decision.state for decision in decisions], out=self._states[:n], casting="no"
+        )
         for row, (decision, count) in enumerate(zip(decisions, counts, strict=True)):
-            state, candidates = decision.state, decision.candidate_features
-            if state.shape != (STATE_WIDTH,) or candidates.shape != (
-                count,
-                CANDIDATE_WIDTH,
-            ):
-                raise ValueError("invalid rollout state or candidate shape")
-            np.copyto(self._states[row], state, casting="no")
+            candidates = decision.candidate_features
+            if candidates.shape != (count, CANDIDATE_WIDTH):
+                raise ValueError("invalid rollout candidate shape")
             np.copyto(features[row, :count], candidates, casting="no")
-            features[row, count:] = 0
-            mask[row, :count] = True
-            mask[row, count:] = False
-        if len(counts) < rows:
+        np.less(self._positions[:columns], np.asarray(counts)[:, None], out=mask[:n])
+        if n < rows:
             # Dummy rows need one legal candidate for log-softmax. They never
             # participate in finiteness checks, sampling or readback.
-            self._states[len(counts) : rows] = 0
-            features[len(counts) :] = 0
-            mask[len(counts) :] = False
-            mask[len(counts) :, 0] = True
+            self._states[n:rows] = 0
+            mask[n:rows] = False
+            mask[n:rows, 0] = True
         storage = self._storage
         return DecisionInputs(
             storage.states[:rows],

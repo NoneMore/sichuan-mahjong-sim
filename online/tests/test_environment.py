@@ -333,7 +333,15 @@ def test_observation_surface_is_isolated_and_hidden_information_free() -> None:
         "state",
     }
     env_names = {name for name in dir(env) if not name.startswith("__")}
-    assert env_names == {"decision_limit", "reset", "step", "teacher_index"}
+    assert env_names == {
+        "advance",
+        "commit",
+        "decision_limit",
+        "reset",
+        "reset_fast",
+        "step",
+        "teacher_index",
+    }
 
     # The encoded state has exactly one per-tile own-hand vector; every other
     # seat contributes only the public player group (concealed count, missing
@@ -592,6 +600,107 @@ def test_native_teacher_replay_decision_limit() -> None:
         native.native_teacher_replay(0, decision_limit=0)
     with pytest.raises(native.DecisionLimitError, match="decision limit 1"):
         native.native_teacher_replay(0, decision_limit=1)
+
+
+def test_env_reset_fast_commit_advance_contract() -> None:
+    # All-teacher game completes in a single advance() without encoding any state.
+    seed = 0
+    expected = native.native_teacher_replay(seed, cache=mahjong_eval.TeacherCache(0))
+    cache = mahjong_eval.TeacherCache(budget_bytes=0)
+    env = mahjong_eval.Env()
+    with pytest.raises(native.EnvironmentStateError):
+        env.advance(0b1111, cache=cache)
+    with pytest.raises(ValueError, match="teacher_mask"):
+        env.advance(0b1_0000, cache=cache)
+
+    assert env.reset_fast(seed) is None
+    with pytest.raises(native.EnvironmentStateError, match="no pending decision"):
+        env.commit((1 << 32) | 1, 0)
+    with pytest.raises(native.EnvironmentStateError, match="no pending decision"):
+        env.step((1 << 32) | 1, 0)
+    with pytest.raises(native.EnvironmentStateError, match="no pending decision"):
+        env.teacher_index()
+
+    terminal = env.advance(0b1111, cache=cache, measure_teacher=True)
+    assert isinstance(terminal, mahjong_eval.Terminal)
+    assert terminal.seed == seed
+    assert terminal.decisions == expected["decisions"]
+    assert terminal.scores == tuple(expected["scores"])
+    assert terminal.winners == tuple(expected["winners"])
+    assert terminal.end_reason == expected["end_reason"]
+    assert sum(terminal.decisions_by_seat) == terminal.decisions
+    for seat in range(4):
+        expected_forced = sum(
+            1
+            for entry in expected["trace"]
+            if entry["actor_seat"] == seat and entry["candidate_count"] == 1
+        )
+        expected_total = sum(
+            1 for entry in expected["trace"] if entry["actor_seat"] == seat
+        )
+        assert terminal.decisions_by_seat[seat] == expected_total
+        assert terminal.forced_by_seat[seat] == expected_forced
+        assert terminal.teacher_queries_by_seat[seat] == expected_total - expected_forced
+        assert sum(terminal.forced_stages_by_seat[seat]) == expected_forced
+        assert sum(terminal.forced_action_kinds_by_seat[seat]) == expected_forced
+        assert terminal.teacher_seconds_by_seat[seat] >= 0.0
+    assert sum(terminal.teacher_seconds_by_seat) > 0.0
+
+    # Separated commit/advance preserves OWNDATA, rejection before mutation,
+    # and matches the slow scripted trace fixture bit-for-bit.
+    fixture = load_fixture(TRACE_FIXTURE)
+    decisions = fixture["decisions"]
+    env = mahjong_eval.Env(decision_limit=fixture["decision_limit"])
+    assert env.reset_fast(fixture["seed"]) is None
+    cursor = 0
+    while True:
+        outcome = env.advance(0, cache=None, measure_teacher=False)
+        if isinstance(outcome, mahjong_eval.Terminal):
+            break
+        assert isinstance(outcome, mahjong_eval.Decision)
+        while decisions[cursor]["candidate_count"] == 1:
+            cursor += 1
+        expected_row = decisions[cursor]
+        assert_snapshot(outcome, expected_row, check_storage=True)
+        if cursor == 0:
+            with pytest.raises(native.EnvironmentStateError, match="already has a pending"):
+                env.advance(0)
+            with pytest.raises(native.StaleDecisionError):
+                env.commit(outcome.decision_id + 1, 0)
+            with pytest.raises(native.CandidateIndexError):
+                env.commit(outcome.decision_id, outcome.candidate_count)
+        committed = env.commit(outcome.decision_id, expected_row["chosen_index"])
+        cursor += 1
+        if committed is not None:
+            outcome = committed
+            break
+
+    assert isinstance(outcome, mahjong_eval.Terminal)
+    assert outcome.decisions == fixture["terminal"]["decisions"]
+    assert outcome.scores == tuple(fixture["terminal"]["scores"])
+    assert outcome.end_reason == fixture["terminal"]["end_reason"]
+    assert outcome.teacher_queries_by_seat == (0, 0, 0, 0)
+    assert outcome.teacher_seconds_by_seat == (0.0, 0.0, 0.0, 0.0)
+    for seat in range(4):
+        forced_rows = [
+            row
+            for row in decisions
+            if row["actor_seat"] == seat and row["candidate_count"] == 1
+        ]
+        assert outcome.forced_by_seat[seat] == len(forced_rows)
+        for stage in range(5):
+            assert outcome.forced_stages_by_seat[seat][stage] == sum(
+                1 for row in forced_rows if row["stage"] == stage
+            )
+
+    # Decision limit triggers before returning a pending decision during advance.
+    limited = mahjong_eval.Env(decision_limit=1)
+    assert limited.reset_fast(0) is None
+    first = limited.advance(0)
+    assert isinstance(first, mahjong_eval.Decision)
+    assert limited.commit(first.decision_id, 0) is None
+    with pytest.raises(native.DecisionLimitError, match="decision limit 1"):
+        limited.advance(0)
 
 
 def test_package_import_does_not_require_the_native_extension() -> None:

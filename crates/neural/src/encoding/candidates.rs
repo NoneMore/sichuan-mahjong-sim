@@ -64,37 +64,55 @@ impl Candidate {
 pub(super) fn candidate_actions(decision: &Decision<'_>) -> Vec<Action> {
     match decision.legal_actions {
         LegalActions::Exchange { eligible_suits } => {
-            exchange_actions(decision.observation.own_hand, eligible_suits)
+            exchange_actions(decision.observation.own_hand, eligible_suits).collect()
         }
         LegalActions::Actions(offered) => ordinary_actions(offered),
     }
 }
 
-/// Every unordered three-tile multiset of one eligible suit held by the hand,
-/// in ascending tile order and therefore already canonical and sorted.
-fn exchange_actions(own_hand: &Hand, eligible_suits: [bool; 3]) -> Vec<Action> {
-    let mut actions = Vec::new();
-    for (suit_index, &eligible) in eligible_suits.iter().enumerate() {
-        if !eligible {
-            continue;
+/// Returns the canonical action if it is the only candidate, without encoding
+/// features or allocating a candidate list.
+pub fn sole_action(decision: &Decision<'_>) -> Option<Action> {
+    match decision.legal_actions {
+        LegalActions::Actions(offered) => {
+            let (&first, rest) = offered.split_first()?;
+            let sole = canonicalize(first);
+            rest.iter()
+                .all(|&action| canonicalize(action) == sole)
+                .then_some(sole)
         }
-        let base = suit_index * 9;
-        for low in 0..9 {
-            for middle in low..9 {
-                for high in middle..9 {
-                    let tiles = [
-                        Tile::ALL[base + low],
-                        Tile::ALL[base + middle],
-                        Tile::ALL[base + high],
-                    ];
-                    if own_hand.contains_tiles(&tiles) {
-                        actions.push(Action::Exchange(tiles));
-                    }
-                }
-            }
+        LegalActions::Exchange { eligible_suits } => {
+            let mut actions = exchange_actions(decision.observation.own_hand, eligible_suits);
+            let first = actions.next()?;
+            actions.next().is_none().then_some(first)
         }
     }
-    actions
+}
+
+/// Every unordered three-tile multiset of an eligible suit held by the hand,
+/// in ascending tile order and therefore already canonical and sorted.
+fn exchange_actions(
+    own_hand: &Hand,
+    eligible_suits: [bool; 3],
+) -> impl Iterator<Item = Action> + '_ {
+    eligible_suits
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, eligible)| eligible)
+        .flat_map(move |(suit, _)| {
+            let base = suit * 9;
+            let tiles = &Tile::ALL[base..base + 9];
+            (0..9).flat_map(move |low| {
+                (low..9).flat_map(move |middle| {
+                    (middle..9).filter_map(move |high| {
+                        let triple = [tiles[low], tiles[middle], tiles[high]];
+                        own_hand
+                            .contains_tiles(&triple)
+                            .then_some(Action::Exchange(triple))
+                    })
+                })
+            })
+        })
 }
 
 /// Canonical, deduplicated, and sorted offered actions.
