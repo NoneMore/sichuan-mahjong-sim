@@ -216,59 +216,24 @@ fn compiled_source(py: Python<'_>) -> PyResult<Py<PyAny>> {
     Ok(root.into_any().unbind())
 }
 
-fn optional_env(value: Option<&'static str>) -> Option<&'static str> {
-    value.filter(|value| !value.is_empty())
-}
-
 fn extension_build_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
+    let nonempty = |value: &'static str| (!value.is_empty()).then_some(value);
     let dict = PyDict::new(py);
     dict.set_item("package_version", env!("CARGO_PKG_VERSION"))?;
-    dict.set_item("git_commit", optional_env(option_env!("EXT_GIT_COMMIT")))?;
-    dict.set_item(
-        "git_available",
-        option_env!("EXT_GIT_AVAILABLE") == Some("1"),
-    )?;
-    dict.set_item("git_dirty", option_env!("EXT_GIT_DIRTY") != Some("0"))?;
-    dict.set_item(
-        "source_sha256",
-        option_env!("EXT_SOURCE_SHA256").unwrap_or(""),
-    )?;
-    dict.set_item(
-        "source_identity",
-        option_env!("EXT_SOURCE_IDENTITY").unwrap_or(""),
-    )?;
-    let scope: Vec<&str> = option_env!("EXT_SOURCE_SCOPE")
-        .unwrap_or("")
-        .split('+')
-        .filter(|value| !value.is_empty())
-        .collect();
+    dict.set_item("git_commit", nonempty(env!("EXT_GIT_COMMIT")))?;
+    dict.set_item("git_available", env!("EXT_GIT_AVAILABLE") == "1")?;
+    dict.set_item("git_dirty", env!("EXT_GIT_DIRTY") == "1")?;
+    dict.set_item("source_sha256", env!("EXT_SOURCE_SHA256"))?;
+    dict.set_item("source_identity", env!("EXT_SOURCE_IDENTITY"))?;
+    let scope: Vec<_> = env!("EXT_SOURCE_SCOPE").split('+').collect();
     dict.set_item("source_scope", scope)?;
-    let files: Vec<&str> = option_env!("EXT_SOURCE_FILES")
-        .unwrap_or("")
-        .split(';')
-        .filter(|value| !value.is_empty())
-        .collect();
+    let files: Vec<_> = env!("EXT_SOURCE_FILES").split_terminator(';').collect();
     dict.set_item("source_files", files)?;
-    dict.set_item(
-        "source_complete",
-        option_env!("EXT_SOURCE_COMPLETE") == Some("1"),
-    )?;
-    dict.set_item(
-        "rustc_version",
-        optional_env(option_env!("EXT_RUSTC_VERSION")),
-    )?;
-    dict.set_item(
-        "profile",
-        option_env!("EXT_BUILD_PROFILE").unwrap_or("unknown"),
-    )?;
-    dict.set_item(
-        "opt_level",
-        option_env!("EXT_BUILD_OPT_LEVEL").unwrap_or("unknown"),
-    )?;
-    dict.set_item(
-        "target",
-        option_env!("EXT_BUILD_TARGET").unwrap_or("unknown"),
-    )?;
+    dict.set_item("source_complete", env!("EXT_SOURCE_COMPLETE") == "1")?;
+    dict.set_item("rustc_version", nonempty(env!("EXT_RUSTC_VERSION")))?;
+    dict.set_item("profile", env!("EXT_BUILD_PROFILE"))?;
+    dict.set_item("opt_level", env!("EXT_BUILD_OPT_LEVEL"))?;
+    dict.set_item("target", env!("EXT_BUILD_TARGET"))?;
     dict.set_item("debug_assertions", cfg!(debug_assertions))?;
     Ok(dict.unbind())
 }
@@ -284,7 +249,7 @@ fn environment_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
             .map(|value| value.get())
             .unwrap_or(1),
     )?;
-    dict.set_item("pointer_width", (std::mem::size_of::<usize>() * 8) as u32)?;
+    dict.set_item("pointer_width", usize::BITS)?;
     Ok(dict.unbind())
 }
 

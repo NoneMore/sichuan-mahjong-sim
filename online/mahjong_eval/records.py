@@ -303,23 +303,22 @@ def _git_source_identity(
 def hash_source_directory(directory: Path | str) -> str:
     """Return the stable SHA-256 of one package's sorted Python sources."""
 
-    resolved = Path(directory).resolve()
-    files = sorted(
-        (
-            path
-            for path in resolved.rglob("*.py")
-            if path.is_file() and "__pycache__" not in path.parts
-        ),
-        key=lambda path: path.relative_to(resolved).as_posix(),
-    )
+    root = Path(directory)
+    files = []
+    for path in root.rglob("*.py"):
+        relative = path.relative_to(root)
+        if "__pycache__" not in relative.parts and path.is_file():
+            files.append(relative.as_posix())
+    files.sort()
+
     digest = hashlib.sha256()
     digest.update(_SOURCE_HASH_DOMAIN)
     digest.update(len(files).to_bytes(8, "big"))
-    for path in files:
-        relative = path.relative_to(resolved).as_posix().encode("utf-8")
-        contents = path.read_bytes()
-        digest.update(len(relative).to_bytes(8, "big"))
-        digest.update(relative)
+    for relative in files:
+        name = relative.encode("utf-8")
+        contents = (root / relative).read_bytes()
+        digest.update(len(name).to_bytes(8, "big"))
+        digest.update(name)
         digest.update(len(contents).to_bytes(8, "big"))
         digest.update(contents)
     return digest.hexdigest()

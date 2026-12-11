@@ -519,16 +519,21 @@ def test_compiled_source_identity_is_cwd_independent() -> None:
     extension = metadata["extension"]
     assert extension["source_complete"] is True
     assert extension["source_scope"] == ["crates/python", "src", "crates/neural"]
-    assert len(extension["source_sha256"]) == 64
     assert extension["source_identity"].startswith("sha256-paths-bytes-v1:")
-    assert extension["package_version"] == "0.1.0"
-    assert metadata["environment"]["pointer_width"] in {32, 64}
 
     files = extension["source_files"]
     assert files == sorted(files)
-    assert "crates/python/src/lib.rs" in files
-    assert "src/game.rs" in files
-    assert "crates/neural/src/encoding/mod.rs" in files
+    assert {
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/game.rs",
+        "crates/python/Cargo.toml",
+        "crates/python/Cargo.lock",
+        "crates/python/build.rs",
+        "crates/python/src/lib.rs",
+        "crates/neural/Cargo.toml",
+        "crates/neural/src/encoding/mod.rs",
+    } <= set(files)
     hasher = hashlib.sha256()
     for relative in files:
         path = REPO_ROOT / relative

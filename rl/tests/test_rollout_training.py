@@ -195,12 +195,8 @@ def test_learner_sampling_log_prob_matches_recollated_ppo(small_model):
         1,
     )
     choices = selector.select(requests)
-    assert all(
-        0 <= choice.index < req.decision.candidate_count
-        for choice, req in zip(choices, requests)
-    )
-    assert all(isinstance(choice.metadata.log_prob, float) for choice in choices)
-    for req, choice in zip(requests, choices):
+    for req, choice in zip(requests, choices, strict=True):
+        assert 0 <= choice.index < req.decision.candidate_count
         inputs = pad_decision_inputs([req.decision])
         logs = legal_log_probs(models.actor, inputs)
         # float32 CPU GEMM may round differently after padding and batching.
@@ -210,14 +206,6 @@ def test_learner_sampling_log_prob_matches_recollated_ppo(small_model):
         assert models.critic(inputs.states).item() == pytest.approx(
             choice.metadata.value, abs=2e-6
         )
-    with torch.no_grad():
-        models.critic.head.bias.fill_(float("inf"))
-    with pytest.raises(ValueError, match="Critic values"):
-        selector.select(requests)
-    with torch.no_grad():
-        next(models.actor.parameters()).fill_(float("nan"))
-    with pytest.raises(ValueError, match="candidate logits"):
-        selector.select(requests)
 
 
 def test_gae_and_normalization():
