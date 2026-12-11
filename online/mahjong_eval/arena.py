@@ -44,7 +44,7 @@ MATCHUP_MODES = (
     "custom",
 )
 VALID_SPLITS = ("validation", "test")
-VALID_SCHEDULES = ("lockstep", "fast_forward")
+VALID_SCHEDULES = ("fast_forward",)
 DEFAULT_ARENA_SCHEDULE = "fast_forward"
 
 Z_95 = 1.96
@@ -340,10 +340,11 @@ def _standard_placements(mode: str, order: Sequence[str]) -> list[list[str]]:
     if mode in ("1v3", "3v1"):
         solo, trio = order if mode == "1v3" else order[::-1]
         return [[solo if seat == i else trio for seat in range(SEAT_COUNT)] for i in range(SEAT_COUNT)]
+    pairs = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
     return [
         [left if seat in pair else right for seat in range(SEAT_COUNT)]
         for left, right in itertools.combinations(order, 2)
-        for pair in records.PLACEMENTS
+        for pair in pairs
     ]
 
 
@@ -1328,7 +1329,6 @@ def run_arena(
                 batch_size=selection["batch_size"],
                 concurrent_games=selection["concurrent_games"],
                 decision_limit=plan.decision_limit,
-                schedule=plan.metadata["schedule"],
                 on_terminal=lambda game: writer.append(
                     ArenaRecord.from_game_result(game)
                 ),

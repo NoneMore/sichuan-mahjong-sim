@@ -15,7 +15,7 @@ from mahjong_eval.execution import (
 )
 from mahjong_eval.inference import FrozenPolicy, SamplingSelector
 from test_environment import TRACE_FIXTURE, load_fixture, visible_winner
-from test_scheduler import EnvLog, make_env_factory, script
+from _fake_env import EnvLog, make_env_factory, script
 
 
 @pytest.fixture(scope="module")
@@ -187,8 +187,8 @@ def test_forced_kernel_choices_leave_sampling_generator_untouched(policies):
     assert result.diagnostics.policies["sampled"].selector_batches == 0
 
 
-@pytest.mark.parametrize("fast_forward", [False, True])
-def test_native_limit_stops_before_another_selection(fast_forward):
+@pytest.mark.parametrize("use_selector_observer", [False, True])
+def test_native_limit_stops_before_another_selection(use_selector_observer):
     events = []
     selected = []
 
@@ -197,14 +197,13 @@ def test_native_limit_stops_before_another_selection(fast_forward):
             selected.extend(requests)
             return [0] * len(requests)
 
-    observer = "on_selector_decision" if fast_forward else "on_decision"
+    observer = "on_selector_decision" if use_selector_observer else "on_decision"
     with pytest.raises(ExecutionError, match="decision limit 1"):
         execute_games(
             [GameSpec(game_id, 0, ("first",) * 4) for game_id in ("left", "right")],
             policies={"first": FirstCandidate()},
             concurrent_games=2,
             decision_limit=1,
-            schedule="fast_forward" if fast_forward else "lockstep",
             on_terminal=lambda _: pytest.fail("unexpected terminal"),
             **{observer: events.append},
         )
@@ -274,7 +273,6 @@ def test_native_fast_forward_matches_slow_fast_forward_exactly(policies):
             teacher_cache=cache,
             batch_size=4,
             concurrent_games=5,
-            schedule="fast_forward",
             diagnostics=True,
             on_terminal=lambda game: events.append(("terminal", game.game_id)),
             **{observer: record_selector},

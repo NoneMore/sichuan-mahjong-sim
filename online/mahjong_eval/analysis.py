@@ -256,46 +256,6 @@ def _run_series(
     )
 
 
-def _load_legacy_compare_series(
-    directory: Path,
-    raw_plan: Mapping[str, Any],
-    *,
-    label: str,
-    policy_id: str | None,
-) -> DealSeries:
-    plan = records.EvaluationPlan.from_dict(raw_plan)
-    if plan.neural_policy == plan.heuristic_policy:
-        raise AnalysisError(f"compare run {directory} uses the same ID for both policies")
-    identities = {
-        plan.neural_policy: plan.metadata["checkpoint"]["sha256"],
-        plan.heuristic_policy: arena.POLICY_KIND_TEACHER,
-    }
-    if policy_id is None:
-        policy_id = plan.neural_policy
-    elif policy_id not in identities:
-        aliases = {"neural": plan.neural_policy, "heuristic": plan.heuristic_policy}
-        policy_id = aliases.get(policy_id, policy_id)
-    if policy_id not in identities:
-        raise AnalysisError(
-            f"compare run {directory} does not contain policy {policy_id!r}; "
-            f"available: {sorted(identities)}"
-        )
-    game_records = records.read_records(
-        records.run_paths(directory).records, plan, require_complete=True
-    )
-    return _run_series(
-        directory, plan, label=label, policy_id=policy_id,
-        policy_identities=identities, matchup_mode="2v2",
-        games=(
-            (rec.seed, tuple(
-                plan.neural_policy if seat in rec.neural_seats else plan.heuristic_policy
-                for seat in range(SEAT_COUNT)
-            ), rec.scores)
-            for rec in game_records
-        ),
-    )
-
-
 def _resolve_arena_policy_id(
     plan: arena.ArenaPlan, directory: Path, policy_id: str | None
 ) -> str:
@@ -367,10 +327,6 @@ def load_run_series(
     try:
         if fmt == arena.ARENA_PLAN_FORMAT:
             return _load_arena_series(
-                root, raw_plan, label=series_label, policy_id=policy_id
-            )
-        if fmt == records.PLAN_FORMAT:
-            return _load_legacy_compare_series(
                 root, raw_plan, label=series_label, policy_id=policy_id
             )
     except records.RecordError as exc:

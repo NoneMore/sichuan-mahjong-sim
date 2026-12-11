@@ -380,24 +380,6 @@ def test_from_loaded_moves_independent_copy_to_cuda(best_checkpoint):
     assert cpu_policy.select_indices([_decision(rng, 2)])[0] in (0, 1)
 
 
-def test_legacy_format2_best_checkpoint_is_readable(tmp_path):
-    model = build_model(hidden=8, seed=5)
-    payload = build_payload(model, role=ROLE_POLICY, metrics={"nll": 0.25})
-    payload["role"] = ROLE_BEST
-    payload["checkpoint_format_version"] = 2
-    payload["training"] = None
-    path = tmp_path / "legacy-best.pt"
-    atomic_torch_save(payload, path)
-
-    policy = FrozenPolicy(path)
-    assert policy.role == ROLE_BEST
-    metadata = policy.metadata()
-    assert metadata["checkpoint_format_version"] == 2
-    assert metadata["has_training_state"] is False
-    rng = np.random.default_rng(20)
-    assert policy.select_indices([_decision(rng, 2)])[0] in (0, 1)
-
-
 def test_unsupported_checkpoint_versions_are_rejected(tmp_path):
     model = build_model(hidden=8, seed=5)
     payload = build_payload(model, role=ROLE_POLICY, metrics={"nll": 0.25})

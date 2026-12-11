@@ -1,42 +1,12 @@
-"""Plan, raw terminal records, and seed-block summaries for online evaluation.
+"""Shared crash-safe persistence, checkpoint identity, and provenance helpers.
 
-One run directory holds four artifacts:
-
-``state.json``
-    The run's persistent completion state. :func:`create_run` publishes it as
-    ``"incomplete"`` before any other artifact. Only a clean close of the
-    record stream changes it to ``"complete"``; a failed append or close leaves
-    it incomplete even when every record already reached the disk.
-``plan.json``
-    The fixed six-placement plan and its reproducibility metadata, published
-    before the first game.
-``games.jsonl``
-    One compact JSON object per completed game, appended and flushed as each
-    game reaches a terminal result.
-``summary.json``
-    Published only after every persisted record validates, the complete
-    summary has been recomputed from the files above, and the run state says
-    the record stream closed cleanly.
-
-The summary never trusts an in-memory game list: :func:`summarize_run` reads
-``plan.json`` and ``games.jsonl`` again. A game, write, or record-consistency failure stops
-the run while leaving every completed record in place.
-
-The comparison is a free-for-all over the six neural-seat pairs
-``[0,1] [0,2] [0,3] [1,2] [1,3] [2,3]``; the other two seats use the heuristic
-policy. The primary strength observation is ``neural_mean``, the mean terminal
-net score per neural seat. The summary also reports ``delta`` (neural mean
-minus heuristic mean) and both seed-block standard errors. The caller chooses
-the checkpoint.
-
-This module deliberately does not import a native extension. Checkpoint
-loading uses the optional offline ``mahjong_bc`` package; record persistence
-and source hashing do not.
+Used by :mod:`mahjong_eval.arena` and :mod:`mahjong_eval.analysis`, plus RL
+checkpoint loading. One Arena run directory holds ``state.json``,
+``plan.json``, ``games.jsonl``, ``costs.json``, and ``summary.json``.
 """
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import os
@@ -44,31 +14,13 @@ import re
 import statistics
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Generic, Self, TextIO, TypeVar
 
-from ._terminal import END_REASONS, SEAT_COUNT, validate_settlement
-from ._terminal import U64_MAX as _U64_MAX
-
-#: Neural-seat pairs, in the order games are played within each seed block.
-PLACEMENTS: tuple[tuple[int, int], ...] = (
-    (0, 1),
-    (0, 2),
-    (0, 3),
-    (1, 2),
-    (1, 3),
-    (2, 3),
-)
-
-NEURAL_SEATS_PER_GAME = 2
-
-PLAN_FORMAT = "mahjong-python-eval-plan"
-PLAN_FORMAT_VERSION = 1
-SUMMARY_FORMAT = "mahjong-python-eval-summary"
-SUMMARY_FORMAT_VERSION = 1
+from ._terminal import END_REASONS, SEAT_COUNT
 
 STATE_FILENAME = "state.json"
 PLAN_FILENAME = "plan.json"
@@ -84,42 +36,6 @@ STATE_COMPLETE = "complete"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _STATE_KEYS = frozenset({"format", "format_version", "status"})
-_PLAN_KEYS = frozenset(
-    {
-        "format",
-        "format_version",
-        "seeds",
-        "placements",
-        "neural_policy",
-        "heuristic_policy",
-        "decision_limit",
-        "metadata",
-    }
-)
-_RECORD_KEYS = frozenset(
-    {
-        "seed",
-        "neural_seats",
-        "scores",
-        "winners",
-        "end_reason",
-        "decisions",
-    }
-)
-_REQUIRED_METADATA_KEYS = frozenset(
-    {
-        "checkpoint",
-        "python_source",
-        "rust_runtime",
-        "training_provenance",
-        "encoding_version",
-        "model_format_version",
-        "split_algorithm",
-        "selection",
-        "teacher_cache",
-        "dependencies",
-    }
-)
 _CHECKPOINT_KEYS = frozenset(
     {
         "sha256",
@@ -137,20 +53,14 @@ _CHECKPOINT_KEYS = frozenset(
 _SOURCE_RECORD_KEYS = frozenset(
     {"package", "package_version", "hash", "revision", "dirty"}
 )
-_SELECTION_KEYS = frozenset({"mode", "device", "batch_size"})
-_SOURCE_ROLES = ("online_evaluator", "offline_policy")
+_SOURCE_HASH_DOMAIN = b"mahjong-bc-python-source-v1\0"
 
 __all__ = [
+    "COSTS_FILENAME",
     "END_REASONS",
-    "EvaluationPlan",
-    "NEURAL_SEATS_PER_GAME",
-    "PLACEMENTS",
     "PLAN_FILENAME",
-    "PLAN_FORMAT",
-    "PLAN_FORMAT_VERSION",
     "RECORDS_FILENAME",
     "RecordError",
-    "RecordWriter",
     "RunPaths",
     "SEAT_COUNT",
     "STATE_COMPLETE",
@@ -159,23 +69,13 @@ __all__ = [
     "STATE_FORMAT_VERSION",
     "STATE_INCOMPLETE",
     "SUMMARY_FILENAME",
-    "SUMMARY_FORMAT",
-    "SUMMARY_FORMAT_VERSION",
-    "TerminalRecord",
-    "build_plan_metadata",
     "checkpoint_identity_record",
     "collect_python_source",
-    "compute_summary",
-    "create_run",
     "finalize_run",
     "load_checkpoint_with_identity",
-    "read_plan",
-    "read_records",
     "run_paths",
     "summarize_run",
     "training_provenance",
-    "validate_record",
-    "write_plan",
     "write_summary",
 ]
 
@@ -261,200 +161,6 @@ def _loads_json(text: str, label: str) -> Any:
         ) from exc
 
 
-def _placement_text(placement: Sequence[int]) -> str:
-    return f"[{placement[0]}, {placement[1]}]"
-
-
-@dataclass(frozen=True)
-class TerminalRecord:
-    """One completed game's raw result.
-
-    ``winners`` contains winning seat indices; ``decisions`` counts every
-    accepted decision, including forced choices. Scores are seat-ordered and
-    must sum to zero. The shape and end-reason/winner-count consistency are
-    checked when the record is constructed; membership in the fixed plan and
-    the decision limit are checked by :func:`validate_record`.
-    """
-
-    seed: int
-    neural_seats: tuple[int, int]
-    scores: tuple[int, int, int, int]
-    winners: tuple[int, ...]
-    end_reason: str
-    decisions: int
-
-    def __post_init__(self) -> None:
-        try:
-            neural = tuple(self.neural_seats)
-            scores = tuple(self.scores)
-            winners = tuple(self.winners)
-        except TypeError as exc:
-            raise RecordError(
-                "record seats, scores, and winners must be sequences"
-            ) from exc
-        object.__setattr__(self, "neural_seats", neural)
-        object.__setattr__(self, "scores", scores)
-        object.__setattr__(self, "winners", winners)
-
-        _require_int(self.seed, "seed", minimum=0, maximum=_U64_MAX)
-        if len(neural) != NEURAL_SEATS_PER_GAME:
-            raise RecordError(
-                f"neural_seats must contain {NEURAL_SEATS_PER_GAME} seats"
-            )
-        for seat in neural:
-            _require_int(seat, "neural seat", minimum=0, maximum=SEAT_COUNT - 1)
-        if neural[0] == neural[1]:
-            raise RecordError("neural_seats must name two distinct seats")
-        if neural[0] > neural[1]:
-            neural = (neural[1], neural[0])
-            object.__setattr__(self, "neural_seats", neural)
-
-        try:
-            winners = validate_settlement(scores, winners, self.end_reason)
-        except ValueError as exc:
-            raise RecordError(str(exc)) from exc
-        object.__setattr__(self, "winners", winners)
-        _require_int(
-            self.decisions, "decisions", minimum=1, maximum=_U64_MAX
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "seed": self.seed,
-            "neural_seats": list(self.neural_seats),
-            "scores": list(self.scores),
-            "winners": list(self.winners),
-            "end_reason": self.end_reason,
-            "decisions": self.decisions,
-        }
-
-    @classmethod
-    def from_dict(cls, value: Any) -> "TerminalRecord":
-        record = _require_mapping(value, "terminal record")
-        _require_exact_keys(record, _RECORD_KEYS, "terminal record")
-        return cls(
-            seed=record["seed"],
-            neural_seats=record["neural_seats"],
-            scores=record["scores"],
-            winners=record["winners"],
-            end_reason=record["end_reason"],
-            decisions=record["decisions"],
-        )
-
-
-def validate_record(plan: "EvaluationPlan", record: TerminalRecord) -> None:
-    """Reject a record that does not belong to the fixed plan."""
-
-    if not isinstance(record, TerminalRecord):
-        raise RecordError("record must be a TerminalRecord")
-    if record.seed not in plan.seeds:
-        raise RecordError(f"seed {record.seed} is not a planned game seed")
-    if record.neural_seats not in plan.placements:
-        raise RecordError(
-            f"neural seats {_placement_text(record.neural_seats)} are not one "
-            "of the six planned placements"
-        )
-    if record.decisions > plan.decision_limit:
-        raise RecordError(
-            f"decision count {record.decisions} exceeds the configured limit "
-            f"{plan.decision_limit}"
-        )
-
-
-@dataclass(frozen=True)
-class EvaluationPlan:
-    """The fixed seed/placement plan and pre-run reproducibility metadata."""
-
-    seeds: tuple[int, ...]
-    metadata: Mapping[str, Any]
-    decision_limit: int
-    neural_policy: str = "neural-checkpoint"
-    heuristic_policy: str = "heuristic"
-    placements: tuple[tuple[int, int], ...] = PLACEMENTS
-
-    def __post_init__(self) -> None:
-        try:
-            seeds = tuple(self.seeds)
-            placements = tuple(tuple(pair) for pair in self.placements)
-        except TypeError as exc:
-            raise RecordError("seeds and placements must be sequences") from exc
-        if not seeds:
-            raise RecordError("the comparison requires at least one game seed")
-        for seed in seeds:
-            _require_int(seed, "seed", minimum=0, maximum=_U64_MAX)
-        if len(set(seeds)) != len(seeds):
-            raise RecordError("seeds must be unique")
-        if placements != PLACEMENTS:
-            raise RecordError(
-                f"placements must be the fixed six-pair table {list(PLACEMENTS)}"
-            )
-        object.__setattr__(self, "seeds", seeds)
-        object.__setattr__(self, "placements", placements)
-
-        _require_int(
-            self.decision_limit,
-            "decision_limit",
-            minimum=1,
-            maximum=_U64_MAX,
-        )
-        _require_str(self.neural_policy, "neural_policy")
-        _require_str(self.heuristic_policy, "heuristic_policy")
-        metadata = _require_mapping(self.metadata, "plan metadata")
-        object.__setattr__(self, "metadata", dict(metadata))
-        _validate_metadata(self.metadata)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "format": PLAN_FORMAT,
-            "format_version": PLAN_FORMAT_VERSION,
-            "seeds": list(self.seeds),
-            "placements": [list(pair) for pair in self.placements],
-            "neural_policy": self.neural_policy,
-            "heuristic_policy": self.heuristic_policy,
-            "decision_limit": self.decision_limit,
-            "metadata": self.metadata,
-        }
-
-    @classmethod
-    def from_dict(cls, value: Any) -> "EvaluationPlan":
-        plan = _require_mapping(value, "plan")
-        _require_exact_keys(plan, _PLAN_KEYS, "plan")
-        if plan["format"] != PLAN_FORMAT:
-            raise RecordError(
-                f"unsupported plan format {plan['format']!r}; expected {PLAN_FORMAT!r}"
-            )
-        format_version = _require_int(
-            plan["format_version"], "plan format_version", minimum=1
-        )
-        if format_version != PLAN_FORMAT_VERSION:
-            raise RecordError(
-                f"unsupported plan format version {format_version!r}; "
-                f"expected {PLAN_FORMAT_VERSION}"
-            )
-        return cls(
-            seeds=plan["seeds"],
-            metadata=plan["metadata"],
-            decision_limit=plan["decision_limit"],
-            neural_policy=plan["neural_policy"],
-            heuristic_policy=plan["heuristic_policy"],
-            placements=plan["placements"],
-        )
-
-
-def _revalidate_plan(plan: EvaluationPlan) -> None:
-    """Re-run full plan validation before a plan is persisted.
-
-    ``EvaluationPlan`` copies its metadata only shallowly, so a caller can
-    mutate nested values after construction. Persisting such a plan would
-    publish a document that :func:`read_plan` rejects, so every writer repeats
-    validation on the current object before producing output.
-    """
-
-    if not isinstance(plan, EvaluationPlan):
-        raise RecordError("plan must be an EvaluationPlan")
-    EvaluationPlan.from_dict(plan.to_dict())
-
-
 def _validate_checkpoint_identity(value: Any) -> Mapping[str, Any]:
     checkpoint = _require_mapping(value, "metadata.checkpoint")
     missing = sorted(_CHECKPOINT_KEYS - set(checkpoint))
@@ -520,148 +226,6 @@ def _validate_source_record(value: Any, label: str) -> Mapping[str, Any]:
     return source
 
 
-def _validate_metadata(value: Any) -> Mapping[str, Any]:
-    metadata = _require_mapping(value, "plan metadata")
-    missing = sorted(_REQUIRED_METADATA_KEYS - set(metadata))
-    if missing:
-        raise RecordError(f"plan metadata is missing keys: {missing}")
-
-    checkpoint = _validate_checkpoint_identity(metadata["checkpoint"])
-    python_source = _require_mapping(
-        metadata["python_source"], "metadata.python_source"
-    )
-    for role in _SOURCE_ROLES:
-        if role not in python_source:
-            raise RecordError(f"metadata.python_source is missing {role!r}")
-        _validate_source_record(
-            python_source[role], f"metadata.python_source.{role}"
-        )
-
-    encoding_version = _require_int(
-        metadata["encoding_version"], "metadata.encoding_version", minimum=1
-    )
-    model_format_version = _require_int(
-        metadata["model_format_version"],
-        "metadata.model_format_version",
-        minimum=1,
-    )
-    if encoding_version != checkpoint["encoding_version"]:
-        raise RecordError(
-            "metadata.encoding_version differs from metadata.checkpoint"
-        )
-    if model_format_version != checkpoint["model_format_version"]:
-        raise RecordError(
-            "metadata.model_format_version differs from metadata.checkpoint"
-        )
-
-    rust_runtime = _require_mapping(
-        metadata["rust_runtime"], "metadata.rust_runtime"
-    )
-    if not rust_runtime:
-        raise RecordError("metadata.rust_runtime must not be empty")
-
-    _require_str(metadata["split_algorithm"], "metadata.split_algorithm")
-    selection = _require_mapping(metadata["selection"], "metadata.selection")
-    missing_selection = sorted(_SELECTION_KEYS - set(selection))
-    if missing_selection:
-        raise RecordError(
-            f"metadata.selection is missing keys: {missing_selection}"
-        )
-    _require_str(selection["mode"], "metadata.selection.mode")
-    _require_str(selection["device"], "metadata.selection.device")
-    _require_int(selection["batch_size"], "metadata.selection.batch_size", minimum=1)
-    teacher_cache = metadata["teacher_cache"]
-    if not (
-        isinstance(teacher_cache, Mapping)
-        or (
-            isinstance(teacher_cache, int)
-            and not isinstance(teacher_cache, bool)
-            and teacher_cache >= 0
-        )
-    ):
-        raise RecordError(
-            "metadata.teacher_cache must be a nonnegative integer or a JSON object"
-        )
-    _require_mapping(metadata["dependencies"], "metadata.dependencies")
-
-    training_provenance = metadata["training_provenance"]
-    if training_provenance is not None:
-        _require_mapping(training_provenance, "metadata.training_provenance")
-    return metadata
-
-
-def build_plan_metadata(
-    *,
-    checkpoint: Mapping[str, Any],
-    rust_runtime: Any,
-    split_algorithm: str,
-    selection: Mapping[str, Any],
-    teacher_cache: Any,
-    dependencies: Mapping[str, Any],
-    training_provenance: Mapping[str, Any] | None = None,
-    python_source: Mapping[str, Any] | None = None,
-    extra: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Assemble the pre-run metadata for :class:`EvaluationPlan`.
-
-    ``checkpoint`` is normally the identity returned by
-    :func:`load_checkpoint_with_identity`. ``training_provenance`` stays a
-    separate field and is never part of checkpoint/evaluation identity.
-    ``rust_runtime`` is a nonempty mapping stored verbatim: the native layer
-    owns its structure. ``teacher_cache`` is either ``0`` for no cache or a
-    JSON object describing the configured cache.
-    ``extra`` may add further top-level metadata keys but cannot replace a
-    required one.
-    """
-
-    checkpoint_value = copy.deepcopy(
-        dict(_require_mapping(checkpoint, "checkpoint"))
-    )
-    sources = copy.deepcopy(
-        collect_python_source()
-        if python_source is None
-        else dict(_require_mapping(python_source, "python_source"))
-    )
-    metadata: dict[str, Any] = {
-        "checkpoint": checkpoint_value,
-        "python_source": sources,
-        "rust_runtime": rust_runtime,
-        "training_provenance": (
-            None
-            if training_provenance is None
-            else copy.deepcopy(
-                dict(
-                    _require_mapping(
-                        training_provenance, "training_provenance"
-                    )
-                )
-            )
-        ),
-        "encoding_version": checkpoint_value.get("encoding_version"),
-        "model_format_version": checkpoint_value.get("model_format_version"),
-        "split_algorithm": split_algorithm,
-        "selection": copy.deepcopy(dict(_require_mapping(selection, "selection"))),
-        "teacher_cache": teacher_cache,
-        "dependencies": copy.deepcopy(
-            dict(_require_mapping(dependencies, "dependencies"))
-        ),
-    }
-    if extra is not None:
-        extra_value = dict(_require_mapping(extra, "extra metadata"))
-        collisions = sorted(set(extra_value) & set(metadata))
-        if collisions:
-            raise RecordError(
-                f"extra metadata cannot replace required keys: {collisions}"
-            )
-        metadata.update(extra_value)
-    _validate_metadata(metadata)
-    return metadata
-
-
-# ---------------------------------------------------------------------------
-# Checkpoint identity and executing-source records
-
-
 def checkpoint_identity_record(
     loaded: Any,
     *,
@@ -669,13 +233,7 @@ def checkpoint_identity_record(
     size_bytes: int,
     path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Build identity metadata for an already-loaded policy checkpoint.
-
-    The caller must supply the SHA-256 and byte length of the exact checkpoint
-    content used to produce ``loaded``. Keeping this explicit is what lets a
-    caller avoid recording the identity of a path that was replaced after the
-    model was loaded. :func:`load_checkpoint_with_identity` does this itself.
-    """
+    """Build identity metadata for an already-loaded policy checkpoint."""
 
     loaded_metadata = loaded.metadata()
     if not isinstance(sha256, str):
@@ -703,13 +261,7 @@ def load_checkpoint_with_identity(
     *,
     device: Any = "cpu",
 ) -> tuple[Any, dict[str, Any]]:
-    """Load a policy checkpoint and identify the exact bytes that were loaded.
-
-    The file is read once, hashed, and loaded from a temporary copy of those
-    bytes. Replacing the original path afterwards cannot change the recorded
-    identity. Unsupported checkpoint/model/encoding versions still fail in the
-    offline loader before evaluation starts.
-    """
+    """Load a policy checkpoint and identify the exact bytes that were loaded."""
 
     from mahjong_bc.checkpoint import load_policy_checkpoint
 
@@ -747,30 +299,12 @@ def load_checkpoint_with_identity(
 
 
 def training_provenance(loaded: Any) -> dict[str, Any] | None:
-    """Return optional training provenance separately from evaluation identity.
-
-    A policy-only checkpoint has no training state and returns ``None``.
-    Optimizer, RNG, and embedded best-weight state are deliberately omitted:
-    evaluating a frozen checkpoint never needs them.
-    """
+    """Return optional JSON-safe training metadata from a loaded checkpoint."""
 
     state = loaded.training
     if state is None:
         return None
-    if isinstance(state, Mapping):
-        return dict(state)
-    return {
-        "training_config": state.training_config.to_dict(),
-        "train_dataset_identity": state.train_dataset_identity.to_dict(),
-        "validation_dataset_identity": state.validation_dataset_identity.to_dict(),
-        "dependencies": state.dependencies.to_dict(),
-        "device_type": state.device_type,
-        "completed_epochs": state.completed_epochs,
-        "global_step": state.global_step,
-        "samples_seen": state.samples_seen,
-        "best_validation_nll": state.best_validation_nll,
-        "best_epoch": state.best_epoch,
-    }
+    return dict(state) if isinstance(state, Mapping) else None
 
 
 def _git_output(
@@ -822,12 +356,7 @@ def _git_source_identity(
     return revision, dirty
 
 
-_SOURCE_HASH_DOMAIN = b"mahjong-bc-python-source-v1\0"
-
-
 def _hash_source_directory(directory: Path) -> str:
-    """Return the stable SHA-256 of one package's sorted Python sources."""
-
     resolved = directory.resolve()
     files = sorted(
         (
@@ -880,8 +409,6 @@ def _package_source_record(
 
 
 def _online_package_version() -> str | None:
-    """Read installed metadata without importing the native-backed package."""
-
     try:
         from importlib import metadata
 
@@ -899,16 +426,7 @@ def collect_python_source(
     git_executable: str = "git",
     include_offline: bool = True,
 ) -> dict[str, Any]:
-    """Identify the executing online evaluator and optional offline policy sources.
-
-    Both hashes cover the Python files actually present in the imported package
-    directories, not the process working directory. Repository revision/dirty
-    state is attached only when the package sits at its expected repository
-    path, matching the offline package's source-record behavior.
-
-    The optional directories and versions exist for fixtures; normal runs use
-    the imported package locations.
-    """
+    """Identify the executing online evaluator and optional policy package sources."""
 
     offline: dict[str, Any] | None = None
     if include_offline:
@@ -941,16 +459,17 @@ def collect_python_source(
     return {"online_evaluator": online, "offline_policy": offline}
 
 
-# ---------------------------------------------------------------------------
-# Plan persistence and raw-record streaming
-
-
 @contextmanager
 def _atomic_text_writer(destination: Path) -> Iterator[TextIO]:
     destination.parent.mkdir(parents=True, exist_ok=True)
     handle = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", newline="\n", dir=destination.parent,
-        prefix=f".{destination.name}.", suffix=".tmp", delete=False,
+        mode="w",
+        encoding="utf-8",
+        newline="\n",
+        dir=destination.parent,
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+        delete=False,
     )
     try:
         with handle:
@@ -1023,9 +542,7 @@ def _read_run_state(path: Path | str) -> str:
         text = source.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise RecordError(f"cannot read run state {source}: {exc}") from exc
-    state = _require_mapping(
-        _loads_json(text, f"run state {source}"), "run state"
-    )
+    state = _require_mapping(_loads_json(text, f"run state {source}"), "run state")
     _require_exact_keys(state, _STATE_KEYS, "run state")
     if state["format"] != STATE_FORMAT:
         raise RecordError(
@@ -1060,22 +577,11 @@ def _require_complete_run_state(path: Path | str) -> None:
         )
 
 
-def write_plan(plan: EvaluationPlan, path: Path | str) -> None:
-    """Atomically publish a validated plan before play starts."""
-
-    _revalidate_plan(plan)
-    _write_plan_document(path, plan.to_dict())
-
-
 def _write_plan_document(path: Path | str, document: Mapping[str, Any]) -> None:
     try:
         _atomic_write_json(path, document)
     except (OSError, TypeError, ValueError) as exc:
         raise RecordError(f"failed to write plan {path}: {exc}") from exc
-
-
-def read_plan(path: Path | str) -> EvaluationPlan:
-    return EvaluationPlan.from_dict(_read_plan_json(path))
 
 
 def _append_line(handle: Any, line: str) -> None:
@@ -1156,12 +662,16 @@ class _BaseRecordWriter(Generic[_Plan, _Record]):
                 raise
         return False
 
-    def _validated_record(self, record: _Record | Mapping[str, Any]) -> tuple[Any, str, Mapping[str, Any]]:
+    def _validated_record(
+        self, record: _Record | Mapping[str, Any]
+    ) -> tuple[Any, str, Mapping[str, Any]]:
         raise NotImplementedError
 
     def append(self, record: _Record | Mapping[str, Any]) -> None:
         if self._failed is not None:
-            raise RecordError(f"record writer cannot continue after a failure: {self._failed}")
+            raise RecordError(
+                f"record writer cannot continue after a failure: {self._failed}"
+            )
         if self._handle is None:
             raise RecordError("record writer is closed")
         label = "terminal record"
@@ -1169,7 +679,9 @@ class _BaseRecordWriter(Generic[_Plan, _Record]):
             key, label, payload = self._validated_record(record)
             if key in self._seen:
                 raise RecordError(f"duplicate record for {label}")
-            line = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            line = json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
             _append_line(self._handle, line + "\n")
         except Exception as exc:
             self._failed = f"{type(exc).__name__}: {exc}"
@@ -1179,8 +691,6 @@ class _BaseRecordWriter(Generic[_Plan, _Record]):
         self._seen.add(key)
 
     def close(self) -> None:
-        """Close the record stream and mark the run complete when clean."""
-
         self._close(mark_complete=True)
 
     def _close(self, *, mark_complete: bool) -> None:
@@ -1204,8 +714,6 @@ class _BaseRecordWriter(Generic[_Plan, _Record]):
             raise RecordError(f"failed to mark run complete: {exc}") from exc
 
     def finalize(self) -> dict[str, Any]:
-        """Recompute and publish ``summary.json`` from the persisted files."""
-
         failure = self._failed
         try:
             self.close()
@@ -1214,42 +722,14 @@ class _BaseRecordWriter(Generic[_Plan, _Record]):
                 failure = str(exc)
         if failure is not None:
             raise RecordError(
-                "record writer failed; refusing to publish a summary: "
-                f"{failure}"
+                f"record writer failed; refusing to publish a summary: {failure}"
             )
         return finalize_run(self._paths.directory)
-
-
-class RecordWriter(_BaseRecordWriter[EvaluationPlan, TerminalRecord]):
-    """Stream completed 2N2T games to games.jsonl; use create_run."""
-
-    def _validated_record(self, record: TerminalRecord | Mapping[str, Any]):
-        if isinstance(record, Mapping):
-            record = TerminalRecord.from_dict(record)
-        validate_record(self.plan, record)
-        label = f"seed {record.seed} placement {_placement_text(record.neural_seats)}"
-        return (record.seed, record.neural_seats), label, record.to_dict()
-
-
-def create_run(directory: Path | str, plan: EvaluationPlan) -> RecordWriter:
-    """Create a fresh run directory, write the plan, and open the record file.
-
-    The plan is revalidated before anything is created. The run state is
-    published as ``"incomplete"`` first, then the plan, then the record file.
-    Existing state/plan/record/summary artifacts are refused so a failed or
-    completed run cannot be silently mixed with a new one. A later open failure
-    still leaves the run state and plan.
-    """
-
-    _revalidate_plan(plan)
-    paths, handle = _prepare_run_directory(directory, plan.to_dict())
-    return RecordWriter(paths.directory, plan, handle)
 
 
 def _read_jsonl_records(
     path: Path | str, parse_record: Callable[[Any], _Record]
 ) -> list[_Record]:
-    """Read non-blank JSONL lines with line-numbered record errors."""
     source = Path(path)
     parsed = []
     try:
@@ -1258,7 +738,9 @@ def _read_jsonl_records(
                 if not line.strip():
                     continue
                 try:
-                    parsed.append(parse_record(_loads_json(line, f"records line {line_number}")))
+                    parsed.append(
+                        parse_record(_loads_json(line, f"records line {line_number}"))
+                    )
                 except RecordError as exc:
                     raise RecordError(f"{source}: line {line_number}: {exc}") from exc
     except (OSError, UnicodeError) as exc:
@@ -1266,63 +748,14 @@ def _read_jsonl_records(
     return parsed
 
 
-def read_records(
-    path: Path | str,
-    plan: EvaluationPlan,
-    *,
-    require_complete: bool = False,
-) -> list[TerminalRecord]:
-    """Read, shape-check, and plan-check every persisted terminal record."""
-
-    records = _read_jsonl_records(path, TerminalRecord.from_dict)
-    _index_records(plan, records, require_complete=require_complete)
-    return records
-
-
-def _index_records(
-    plan: EvaluationPlan,
-    records: Iterable[TerminalRecord],
-    *,
-    require_complete: bool,
-) -> dict[int, list[TerminalRecord]]:
-    expected = {
-        (seed, placement) for seed in plan.seeds for placement in plan.placements
-    }
-    seen: dict[tuple[int, tuple[int, int]], int] = {}
-    by_seed: dict[int, list[TerminalRecord]] = {seed: [] for seed in plan.seeds}
-    for position, record in enumerate(records, 1):
-        validate_record(plan, record)
-        key = (record.seed, record.neural_seats)
-        if key in seen:
-            raise RecordError(
-                f"duplicate record for seed {record.seed} placement "
-                f"{_placement_text(record.neural_seats)} "
-                f"(positions {seen[key]} and {position})"
-            )
-        seen[key] = position
-        by_seed[record.seed].append(record)
-
-    if require_complete:
-        missing = [key for key in sorted(expected) if key not in seen]
-        if missing:
-            first = missing[0]
-            raise RecordError(
-                f"record set is incomplete: {len(missing)} of "
-                f"{len(expected)} planned games are missing "
-                f"(first missing: seed {first[0]} placement "
-                f"{_placement_text(first[1])})"
-            )
-    return by_seed
-
-
-def _finish_counts(records: Sequence[TerminalRecord]) -> dict[str, int]:
+def _finish_counts(records: Sequence[Any]) -> dict[str, int]:
     counts = {reason: 0 for reason in END_REASONS}
     for record in records:
         counts[record.end_reason] += 1
     return counts
 
 
-def _decision_counts(records: Sequence[TerminalRecord]) -> dict[str, Any]:
+def _decision_counts(records: Sequence[Any]) -> dict[str, Any]:
     values = [record.decisions for record in records]
     return {
         "total": sum(values),
@@ -1338,145 +771,6 @@ def _sample_sd(values: Sequence[float]) -> float | None:
     return statistics.stdev(values)
 
 
-@dataclass(frozen=True)
-class _BlockScores:
-    """Per-seat and per-game scores in deterministic record order."""
-
-    neural_scores: tuple[int, ...]
-    heuristic_scores: tuple[int, ...]
-    neural_game_means: tuple[float, ...]
-    game_deltas: tuple[float, ...]
-
-
-def _score_block(records: Sequence[TerminalRecord]) -> _BlockScores:
-    """Compute the score values shared by block and overall summaries.
-
-    Keep this comprehension order stable: the published summary depends on the
-    resulting floating-point aggregation order.
-    """
-
-    return _BlockScores(
-        neural_scores=tuple(
-            record.scores[seat]
-            for record in records
-            for seat in record.neural_seats
-        ),
-        heuristic_scores=tuple(
-            record.scores[seat]
-            for record in records
-            for seat in range(SEAT_COUNT)
-            if seat not in record.neural_seats
-        ),
-        neural_game_means=tuple(
-            statistics.fmean(record.scores[seat] for seat in record.neural_seats)
-            for record in records
-        ),
-        game_deltas=tuple(
-            statistics.fmean(record.scores[seat] for seat in record.neural_seats)
-            - statistics.fmean(
-                record.scores[seat]
-                for seat in range(SEAT_COUNT)
-                if seat not in record.neural_seats
-            )
-            for record in records
-        ),
-    )
-
-
-def _seed_block_summary(
-    seed: int,
-    records: Sequence[TerminalRecord],
-    scores: _BlockScores,
-) -> dict[str, Any]:
-    return {
-        "seed": seed,
-        "games": len(records),
-        "neural_mean": statistics.fmean(scores.neural_scores),
-        "delta": statistics.fmean(scores.game_deltas),
-        "spread": {
-            "neural_seat_score_sd": _sample_sd(scores.neural_scores),
-            "neural_game_mean_sd": _sample_sd(scores.neural_game_means),
-        },
-        "finish_reasons": _finish_counts(records),
-        "decision_counts": _decision_counts(records),
-    }
-
-
-def compute_summary(
-    plan: EvaluationPlan, records: Sequence[TerminalRecord]
-) -> dict[str, Any]:
-    """Recompute the complete seed-block summary from validated records.
-
-    ``neural_mean_se`` and ``delta_se`` use the sample standard deviation of the
-    per-seed means divided by ``sqrt(seed count)`` and are null with fewer than
-    two seed blocks. They describe variation among the fixed planned seed
-    blocks, not population-level precision.
-    """
-
-    if not isinstance(plan, EvaluationPlan):
-        raise RecordError("plan must be an EvaluationPlan")
-    records = list(records)
-    by_seed = _index_records(plan, records, require_complete=True)
-
-    neural_scores: list[int] = []
-    heuristic_scores: list[int] = []
-    game_neural_means: list[float] = []
-    game_deltas: list[float] = []
-    seed_neural_means: list[float] = []
-    seed_deltas: list[float] = []
-    seed_blocks: list[dict[str, Any]] = []
-
-    for seed in plan.seeds:
-        block = by_seed[seed]
-        block_scores = _score_block(block)
-        neural_scores.extend(block_scores.neural_scores)
-        heuristic_scores.extend(block_scores.heuristic_scores)
-        game_neural_means.extend(block_scores.neural_game_means)
-        game_deltas.extend(block_scores.game_deltas)
-        seed_neural_means.append(statistics.fmean(block_scores.neural_scores))
-        seed_deltas.append(statistics.fmean(block_scores.game_deltas))
-        seed_blocks.append(_seed_block_summary(seed, block, block_scores))
-
-    neural_mean = statistics.fmean(neural_scores)
-    heuristic_mean = statistics.fmean(heuristic_scores)
-    delta = neural_mean - heuristic_mean
-    seed_count = len(plan.seeds)
-    neural_sd = _sample_sd(seed_neural_means)
-    delta_sd = _sample_sd(seed_deltas)
-
-    return {
-        "format": SUMMARY_FORMAT,
-        "format_version": SUMMARY_FORMAT_VERSION,
-        "primary_metric": "neural_mean",
-        "seeds": seed_count,
-        "games": len(records),
-        "placements_per_seed": len(plan.placements),
-        "neural_seats_per_game": NEURAL_SEATS_PER_GAME,
-        "neural_mean": neural_mean,
-        "heuristic_mean": heuristic_mean,
-        "delta": delta,
-        "neural_mean_se": (
-            None if neural_sd is None else neural_sd / seed_count**0.5
-        ),
-        "delta_se": None if delta_sd is None else delta_sd / seed_count**0.5,
-        "se_method": (
-            "sample standard deviation of per-seed means divided by "
-            "sqrt(seed blocks); null with fewer than two seed blocks"
-        ),
-        "spread": {
-            "neural_seat_score_sd": _sample_sd(neural_scores),
-            "neural_game_mean_sd": _sample_sd(game_neural_means),
-        },
-        "finish_reasons": _finish_counts(
-            [record for seed in plan.seeds for record in by_seed[seed]]
-        ),
-        "decision_counts": _decision_counts(
-            [record for seed in plan.seeds for record in by_seed[seed]]
-        ),
-        "seed_blocks": seed_blocks,
-    }
-
-
 def _read_plan_json(path: Path | str) -> Any:
     source = Path(path)
     try:
@@ -1487,22 +781,17 @@ def _read_plan_json(path: Path | str) -> Any:
 
 
 def summarize_run(directory: Path | str) -> dict[str, Any]:
-    """Read the persisted plan and records and recompute the summary.
-
-    Supports both v1 2N2T ``compare`` plans and general Arena plans. This is an
-    independent, read-only recomputation; :func:`finalize_run` is the publishing
-    gate that also requires a cleanly closed record stream.
-    """
+    """Read the persisted Arena plan and records and recompute the summary."""
 
     paths = run_paths(directory)
     raw = _read_plan_json(paths.plan)
-    if isinstance(raw, Mapping) and raw.get("format") == "mahjong-arena-plan":
-        from . import arena
+    if not isinstance(raw, Mapping) or raw.get("format") != "mahjong-arena-plan":
+        raise RecordError(
+            f"unsupported plan format {raw.get('format') if isinstance(raw, Mapping) else type(raw).__name__!r}"
+        )
+    from . import arena
 
-        return arena._summarize_arena_records(arena.ArenaPlan.from_dict(raw), paths.records)
-    plan = EvaluationPlan.from_dict(raw)
-    records = read_records(paths.records, plan, require_complete=True)
-    return compute_summary(plan, records)
+    return arena._summarize_arena_records(arena.ArenaPlan.from_dict(raw), paths.records)
 
 
 def write_summary(summary: Mapping[str, Any], path: Path | str) -> None:
@@ -1516,14 +805,7 @@ def write_summary(summary: Mapping[str, Any], path: Path | str) -> None:
 
 
 def finalize_run(directory: Path | str) -> dict[str, Any]:
-    """Validate the run state and records, then publish ``summary.json``.
-
-    A missing, malformed, or incomplete run state means an append or close
-    failed (or the writer never closed cleanly), so the public finalizer refuses
-    even when every raw record is already on disk. Missing, duplicate,
-    malformed, or inconsistent records also raise before the summary path is
-    touched. Completed records remain available for diagnosis.
-    """
+    """Validate the run state and records, then publish ``summary.json``."""
 
     paths = run_paths(directory)
     _require_complete_run_state(paths.state)
