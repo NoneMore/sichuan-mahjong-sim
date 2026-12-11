@@ -14,7 +14,6 @@ from pathlib import Path
 import mahjong_bc
 import mahjong_eval
 import torch
-from mahjong_bc._source import hash_source_directory
 from mahjong_bc.checkpoint import atomic_torch_save, atomic_write_bytes, build_payload
 from mahjong_bc.config import ModelConfig, collect_dependency_versions
 from mahjong_bc.constants import (
@@ -26,7 +25,7 @@ from mahjong_bc.constants import (
     STATE_WIDTH,
 )
 from mahjong_bc.policy import CandidatePolicy
-from mahjong_eval.records import load_checkpoint_with_identity
+from mahjong_eval.records import hash_source_directory, load_checkpoint_with_identity
 from torch import nn
 
 from .config import U64_MAX, TrainConfig, allocate_games, integer

@@ -1,9 +1,8 @@
-"""Architecture-agnostic rollout inference and historical opponent pool."""
+"""Historical opponent pool for RL rollouts."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -11,11 +10,10 @@ from mahjong_bc.data import pad_decision_inputs
 from mahjong_bc.policy import CandidatePolicy
 from mahjong_eval.execution import DecisionRequest
 
-from .model import Critic, frozen, legal_log_probs
+from .model import frozen, legal_log_probs
 
 if TYPE_CHECKING:
     from .planning import PlannedGame, Snapshot
-    from .profiling import IterationProfile
 
 
 class _HistorySelector:
@@ -40,18 +38,16 @@ class _HistorySelector:
 
 
 class RolloutRuntime:
-    """Own live learner/critic references and validated historical opponents."""
+    """Own validated historical opponents for RL rollouts."""
 
     def __init__(
         self,
         actor: CandidatePolicy,
-        critic: Critic,
         device: torch.device,
         generator: torch.Generator,
         history_capacity: int,
     ) -> None:
         self.actor = actor
-        self.critic = critic
         self.device = device
         self.generator = generator
         self._capacity = history_capacity
@@ -80,27 +76,3 @@ class RolloutRuntime:
             for snapshot, slot in self.history.items()
             if snapshot in needed
         }
-
-    @torch.no_grad()
-    def sample_learner(
-        self, requests: Sequence[DecisionRequest], profiler: IterationProfile | None
-    ) -> tuple[list[int], list[float], list[float]]:
-        section = profiler.rollout_section if profiler is not None else nullcontext
-        with section("learner_pad"):
-            inputs = pad_decision_inputs([request.decision for request in requests])
-        if profiler is not None:
-            profiler.rollout_valid_candidates += sum(
-                request.decision.candidate_count for request in requests
-            )
-            profiler.rollout_padded_candidates += inputs.mask.numel()
-        with section("learner_transfer"):
-            inputs = inputs.to(self.device)
-        with section("learner_actor"):
-            logs = legal_log_probs(self.actor, inputs)
-        with section("learner_sample"):
-            indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
-            selected = logs.gather(1, indices).squeeze(1)
-        with section("learner_critic"):
-            values = self.critic(inputs.states)
-        with section("learner_readback"):
-            return indices.squeeze(1).tolist(), selected.tolist(), values.tolist()

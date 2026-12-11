@@ -37,7 +37,6 @@ from .model import Critic, legal_log_probs
 from .planning import LEARNER, SEATS, TEACHER, PlannedGame
 
 if TYPE_CHECKING:
-    from ._rollout_runtime import RolloutRuntime
     from .profiling import IterationProfile
 
 HU = ACTION_KIND_NAMES.index("hu")
@@ -67,7 +66,6 @@ class LearnerSelector:
         version: int,
         *,
         profiler: IterationProfile | None = None,
-        runtime: RolloutRuntime | None = None,
     ) -> None:
         self.actor = actor
         self.critic = critic
@@ -75,29 +73,9 @@ class LearnerSelector:
         self.generator = generator
         self.version = version
         self.profiler = profiler
-        self._runtime = runtime
 
     @torch.no_grad()
     def select(self, requests: Sequence[DecisionRequest]) -> list[Choice]:
-        if self._runtime is None:
-            indices, logs, values = self._select_standalone(requests)
-        else:
-            indices, logs, values = self._runtime.sample_learner(
-                requests, self.profiler
-            )
-        return [
-            Choice(
-                index, Behavior(decision_key(request), self.version, index, log_prob, value)
-            )
-            for request, index, log_prob, value in zip(
-                requests, indices, logs, values, strict=True
-            )
-        ]
-
-    def _select_standalone(
-        self, requests: Sequence[DecisionRequest]
-    ) -> tuple[list[int], list[float], list[float]]:
-        # Direct callers retain validation of array-like inputs and model outputs.
         profiler = self.profiler
         section = profiler.rollout_section if profiler is not None else nullcontext
         with section("learner_pad"):
@@ -117,7 +95,19 @@ class LearnerSelector:
         with section("learner_critic"):
             values = self.critic(inputs.states)
         with section("learner_readback"):
-            return indices.squeeze(1).tolist(), selected.tolist(), values.tolist()
+            chosen, log_probs, estimates = (
+                indices.squeeze(1).tolist(),
+                selected.tolist(),
+                values.tolist(),
+            )
+        return [
+            Choice(
+                index, Behavior(decision_key(request), self.version, index, log_prob, value)
+            )
+            for request, index, log_prob, value in zip(
+                requests, chosen, log_probs, estimates, strict=True
+            )
+        ]
 
 
 @dataclass(frozen=True, slots=True)

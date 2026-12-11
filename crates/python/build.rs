@@ -1,8 +1,7 @@
 //! Captures extension-scoped source identity at compile time.
 //!
 //! The online extension combines its own binding crate, the simulator core, and
-//! the neural encoder. The neural crate's collection provenance covers only the
-//! build of that crate, so this build script records a second, extension-scoped
+//! the neural encoder. This build script records the extension-scoped source
 //! identity: the full Git commit and dirty flag when Git is available, plus a
 //! SHA-256 content hash over the sorted relative paths and bytes of every
 //! source, manifest, and lockfile that contributes to the extension.
@@ -137,7 +136,6 @@ fn watch_build_inputs() {
         "../../Cargo.lock",
         "../neural/src",
         "../neural/Cargo.toml",
-        "../neural/build.rs",
     ] {
         println!("cargo:rerun-if-changed={relative}");
     }
@@ -163,9 +161,7 @@ fn collect_core_files(root: &Path, out: &mut Vec<String>, complete: &mut bool) {
 }
 
 fn collect_neural_files(root: &Path, out: &mut Vec<String>, complete: &mut bool) {
-    for relative in ["crates/neural/Cargo.toml", "crates/neural/build.rs"] {
-        push_required(root, relative, out, complete);
-    }
+    push_required(root, "crates/neural/Cargo.toml", out, complete);
     collect_tree(root, "crates/neural/src", out, complete);
 }
 

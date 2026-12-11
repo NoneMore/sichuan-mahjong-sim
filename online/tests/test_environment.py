@@ -522,7 +522,6 @@ def test_compiled_source_identity_is_cwd_independent() -> None:
     assert len(extension["source_sha256"]) == 64
     assert extension["source_identity"].startswith("sha256-paths-bytes-v1:")
     assert extension["package_version"] == "0.1.0"
-    assert metadata["neural"]["package_version"] == "0.1.0"
     assert metadata["environment"]["pointer_width"] in {32, 64}
 
     files = extension["source_files"]

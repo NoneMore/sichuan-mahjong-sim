@@ -38,7 +38,7 @@ def runtime(actor, device="cpu", *, capacity=1):
     actor.to(device)
     critic = Critic(actor).to(device)
     generator = torch.Generator(device).manual_seed(21)
-    return RolloutRuntime(actor, critic, device, generator, capacity)
+    return RolloutRuntime(actor, device, generator, capacity), critic
 
 
 def snapshot(index):
@@ -46,38 +46,40 @@ def snapshot(index):
 
 
 @torch.no_grad()
-def test_runtime_matches_standalone_on_same_inputs_rng(small_model):
-    rt = runtime(small_model, "cpu")
+def test_learner_and_history_match_reference_sampling_and_rng(small_model):
+    rt, critic = runtime(small_model, "cpu")
     rt.adopt(snapshot(0), small_model)
     historical = rt.history[snapshot(0)]
     ref_rng = torch.Generator("cpu").set_state(rt.generator.get_state())
-    args = (small_model, rt.critic, torch.device("cpu"), ref_rng, 1)
-    direct = LearnerSelector(*args)
-    optimized = LearnerSelector(*args, runtime=rt)
+    learner = LearnerSelector(small_model, critic, torch.device("cpu"), rt.generator, 1)
     for batch in (requests([5, 2, 3]), requests([2]), requests([17, 3, 4] * 3)):
-        assert direct.select(batch) == optimized.select(batch)
+        choices = learner.select(batch)
         inputs = pad_decision_inputs([req.decision for req in batch])
         logits = small_model(inputs.states, inputs.candidates, inputs.mask)
         reference = sample_indices(logits, inputs.mask, generator=ref_rng).tolist()
-        assert historical.select(batch) == reference
+        assert [choice.index for choice in choices] == reference
+        assert torch.equal(ref_rng.get_state(), rt.generator.get_state())
+        hist_reference = sample_indices(logits, inputs.mask, generator=ref_rng).tolist()
+        assert historical.select(batch) == hist_reference
         assert torch.equal(ref_rng.get_state(), rt.generator.get_state())
 
 
 @torch.no_grad()
 def test_nonfinite_actor_precedes_critic_and_historical_rejects(small_model):
-    rt = runtime(small_model, "cpu")
+    rt, critic = runtime(small_model, "cpu")
     rt.adopt(snapshot(0), small_model)
+    learner = LearnerSelector(small_model, critic, torch.device("cpu"), rt.generator, 1)
     sample = requests([3, 11])
-    rt.sample_learner(sample, None)
+    learner.select(sample)
     historical = rt.history[snapshot(0)]
     historical.select(sample)
 
-    rt.critic.head.bias.fill_(float("nan"))
+    critic.head.bias.fill_(float("nan"))
     with pytest.raises(ValueError, match="Critic values must be finite"):
-        rt.sample_learner(sample, None)
+        learner.select(sample)
     small_model.candidate_scorer[-1].bias.fill_(float("inf"))
     with pytest.raises(ValueError, match="valid candidate logits must be finite"):
-        rt.sample_learner(sample, None)
+        learner.select(sample)
     historical.select(sample)
     rt.adopt(snapshot(1), small_model)
     assert snapshot(0) not in rt.history

@@ -70,6 +70,7 @@ __all__ = [
     "STATE_INCOMPLETE",
     "SUMMARY_FILENAME",
     "collect_python_source",
+    "hash_source_directory",
     "load_checkpoint_with_identity",
     "run_paths",
 ]
@@ -299,8 +300,10 @@ def _git_source_identity(
     return revision, dirty
 
 
-def _hash_source_directory(directory: Path) -> str:
-    resolved = directory.resolve()
+def hash_source_directory(directory: Path | str) -> str:
+    """Return the stable SHA-256 of one package's sorted Python sources."""
+
+    resolved = Path(directory).resolve()
     files = sorted(
         (
             path
@@ -334,7 +337,7 @@ def _package_source_record(
     if not resolved.is_dir():
         raise RecordError(f"Python package directory does not exist: {resolved}")
     try:
-        digest = _hash_source_directory(resolved)
+        digest = hash_source_directory(resolved)
     except OSError as exc:
         raise RecordError(f"cannot hash Python package {resolved}: {exc}") from exc
     revision, dirty = _git_source_identity(

@@ -8,7 +8,7 @@
 //!
 //! The crate is built as the `mahjong_eval._native` extension by the online
 //! package and is deliberately outside the root Cargo workspace, so ordinary
-//! core, collector, and neural builds do not resolve or link Python.
+//! core and neural builds do not resolve or link Python.
 
 #![forbid(unsafe_code)]
 
@@ -17,8 +17,7 @@ use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList};
 use sichuan_mahjong_neural::collection::{
-    build_info, environment_info, seed_split as rust_seed_split, split_bucket as rust_split_bucket,
-    stage_id,
+    seed_split as rust_seed_split, split_bucket as rust_split_bucket, stage_id,
 };
 use sichuan_mahjong_neural::encoding::{
     canonicalize, encode, ACTION_WIDTH, ENCODING_VERSION, STATE_WIDTH,
@@ -205,16 +204,13 @@ fn seed_split(seed: u64) -> &'static str {
 /// Compile-time source identity for the executing extension.
 ///
 /// `extension` covers this binding crate plus the simulator core and neural
-/// encoder source trees. `neural` is that crate's own collection build
-/// provenance, retained separately so it cannot be mistaken for the complete
-/// extension-scoped identity. The content hash is computed from build-time
-/// files, not from the caller's current directory.
+/// encoder source trees. The content hash is computed from build-time files,
+/// not from the caller's current directory.
 #[pyfunction]
 fn compiled_source(py: Python<'_>) -> PyResult<Py<PyAny>> {
     let root = PyDict::new(py);
     root.set_item("format", "mahjong-eval-compiled-source-v1")?;
     root.set_item("extension", extension_build_dict(py)?)?;
-    root.set_item("neural", neural_build_dict(py)?)?;
     root.set_item("environment", environment_dict(py)?)?;
     root.set_item("encoding_version", ENCODING_VERSION)?;
     Ok(root.into_any().unbind())
@@ -277,29 +273,18 @@ fn extension_build_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
     Ok(dict.unbind())
 }
 
-fn neural_build_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    let info = build_info();
-    let dict = PyDict::new(py);
-    dict.set_item("package_version", info.package_version)?;
-    dict.set_item("git_commit", info.git_commit)?;
-    dict.set_item("git_available", info.git_available)?;
-    dict.set_item("git_dirty", info.git_dirty)?;
-    dict.set_item("rustc_version", info.rustc_version)?;
-    dict.set_item("profile", info.profile)?;
-    dict.set_item("opt_level", info.opt_level)?;
-    dict.set_item("target", info.target)?;
-    dict.set_item("debug_assertions", info.debug_assertions)?;
-    Ok(dict.unbind())
-}
-
 fn environment_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    let info = environment_info();
     let dict = PyDict::new(py);
-    dict.set_item("os", info.os)?;
-    dict.set_item("arch", info.arch)?;
-    dict.set_item("family", info.family)?;
-    dict.set_item("available_parallelism", info.available_parallelism)?;
-    dict.set_item("pointer_width", info.pointer_width)?;
+    dict.set_item("os", std::env::consts::OS)?;
+    dict.set_item("arch", std::env::consts::ARCH)?;
+    dict.set_item("family", std::env::consts::FAMILY)?;
+    dict.set_item(
+        "available_parallelism",
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1),
+    )?;
+    dict.set_item("pointer_width", (std::mem::size_of::<usize>() * 8) as u32)?;
     Ok(dict.unbind())
 }
 

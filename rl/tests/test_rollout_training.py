@@ -461,7 +461,6 @@ def test_rl_collect_selector_only_matches_observing_all_decisions(small_model):
         gen = torch.Generator().manual_seed(99)
         runtime = RolloutRuntime(
             models.actor,
-            models.critic,
             torch.device("cpu"),
             gen,
             config.history_capacity,
@@ -474,7 +473,6 @@ def test_rl_collect_selector_only_matches_observing_all_decisions(small_model):
             torch.device("cpu"),
             gen,
             1,
-            runtime=runtime,
         )
         cache = mahjong_eval.TeacherCache(config.teacher_cache_bytes)
         if not use_slow_on_decision:

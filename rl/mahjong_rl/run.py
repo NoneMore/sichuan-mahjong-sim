@@ -95,7 +95,6 @@ def _run_iterations(
     ):
         runtime = RolloutRuntime(
             models.actor,
-            models.critic,
             device,
             streams.sample,
             config.history_capacity,
@@ -130,7 +129,6 @@ def _run_iterations(
                         streams.sample,
                         ordinal,
                         profiler=measured,
-                        runtime=runtime,
                     )
                     rollout, execution = collect(
                         plan,
