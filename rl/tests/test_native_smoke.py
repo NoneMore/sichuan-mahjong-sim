@@ -8,7 +8,8 @@ import torch
 from mahjong_bc.checkpoint import load_policy_checkpoint
 from mahjong_bc.data import pad_decision_inputs
 from mahjong_bc.policy import CandidatePolicy, greedy_indices
-from mahjong_eval import cli as compare_cli
+from mahjong_eval import arena
+from mahjong_eval import cli as eval_cli
 from mahjong_eval import records
 from mahjong_eval.inference import FrozenPolicy
 from mahjong_rl import cli, run
@@ -150,19 +151,23 @@ def test_native_smoke_train_extend_export_and_compare(
         )
     assert policy.select_indices(decisions) == expected.tolist()
 
-    compare = tmp_path / "compare"
+    arena_dir = tmp_path / "arena"
     assert (
-        compare_cli.main(
+        eval_cli.main(
             [
-                "compare",
-                "--checkpoint",
-                str(export),
+                "arena",
+                "--policy",
+                f"rl=checkpoint:{export}",
+                "--policy",
+                "teacher=native_teacher",
+                "--matchup",
+                "2v2",
                 "--split",
                 "validation",
                 "--seeds",
                 str(validation_seed),
                 "--out",
-                str(compare),
+                str(arena_dir),
                 "--teacher-cache-bytes",
                 "0",
                 "--concurrent-games",
@@ -171,16 +176,19 @@ def test_native_smoke_train_extend_export_and_compare(
         )
         == 0
     )
-    paths = records.run_paths(compare)
-    plan = records.read_plan(paths.plan)
-    games = records.read_records(paths.records, plan, require_complete=True)
-    assert plan.metadata["checkpoint"]["role"] == "policy"
+    paths = records.run_paths(arena_dir)
+    plan = arena.read_arena_plan(paths.plan)
+    games = arena.read_arena_records(paths.records, plan, require_complete=True)
+    assert plan.policies["rl"]["checkpoint"]["role"] == "policy"
     assert (
-        plan.metadata["checkpoint"]["sha256"]
+        plan.policies["rl"]["checkpoint"]["sha256"]
         == hashlib.sha256(export.read_bytes()).hexdigest()
     )
     assert len(games) == 6
-    assert {game.neural_seats for game in games} == {
+    assert {
+        tuple(i for i, p in enumerate(game.seat_policies) if p == "rl")
+        for game in games
+    } == {
         (0, 1),
         (0, 2),
         (0, 3),

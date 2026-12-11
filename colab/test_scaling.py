@@ -211,12 +211,7 @@ class ScalingPublicationTest(unittest.TestCase):
         compared = []
 
         def run_cli(module, command, *options, output=None):
-            if command == "compare":
-                compared.append(options[options.index("--seeds") + 1])
-                out = options[options.index("--out") + 1]
-                out.mkdir()
-                (out / "summary.json").write_text(json.dumps({"neural_mean": 0.1, "neural_mean_se": 0.2}))
-            elif command == "analyze":
+            if command == "analyze":
                 out = options[options.index("--out") + 1]
                 out.write_text(
                     json.dumps(
@@ -229,15 +224,26 @@ class ScalingPublicationTest(unittest.TestCase):
             elif command == "arena":
                 out = options[options.index("--out") + 1]
                 out.mkdir()
-                (out / "summary.json").write_text(
-                    json.dumps(
-                        {
-                            "pairwise": [
-                                {"policy_a": "p1", "policy_b": "p0", "head_to_head": {"mean": 0.04}}
-                            ]
-                        }
+                if "teacher=native_teacher" in options:
+                    compared.append(options[options.index("--seeds") + 1])
+                    policy = next(
+                        arg.split("=", 1)[0]
+                        for arg in options
+                        if isinstance(arg, str) and "=checkpoint:" in arg
                     )
-                )
+                    (out / "summary.json").write_text(
+                        json.dumps({"policies": {policy: {"deal_mean": 0.1, "deal_se": 0.2}}})
+                    )
+                else:
+                    (out / "summary.json").write_text(
+                        json.dumps(
+                            {
+                                "pairwise": [
+                                    {"policy_a": "p1", "policy_b": "p0", "head_to_head": {"mean": 0.04}}
+                                ]
+                            }
+                        )
+                    )
 
         def evaluate(seeds):
             with patch.object(scaling, "eval_seeds", return_value=seeds):

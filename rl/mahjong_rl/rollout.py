@@ -385,7 +385,6 @@ def collect(
         batch_size=config.batch_size,
         concurrent_games=config.concurrent_games,
         decision_limit=config.decision_limit,
-        schedule=config.rollout_schedule,
         on_selector_decision=on_selector_decision,
         diagnostics=profiler is not None,
     )

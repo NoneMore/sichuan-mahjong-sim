@@ -73,8 +73,6 @@ def _run_iterations(
     profiler: InvocationProfile | None,
     initial_history: dict[Snapshot, CandidatePolicy],
     history_writer: HistoryWriter,
-    *,
-    cuda_graphs: bool = True,
 ) -> dict:
     if profiler is not None:
         profiler.write_plan(commit, iteration_limit)
@@ -101,9 +99,8 @@ def _run_iterations(
             device,
             streams.sample,
             config.history_capacity,
-            cuda_graphs=cuda_graphs and config.rollout_cuda_graphs,
         )
-        optimizer = OptimizeRuntime(models, config, cuda_graphs=cuda_graphs)
+        optimizer = OptimizeRuntime(models, config)
         for snapshot in tuple(initial_history):
             runtime.adopt(snapshot, initial_history.pop(snapshot))
         while phase is not None and (
@@ -175,8 +172,6 @@ def _run_iterations(
                         commit["pool"] = [asdict(entry) for entry in runtime.history]
                 with stage("commit"):
                     diagnostics = {**rollout.diagnostics, **metrics}
-                    if device.type == "cuda" and not cuda_graphs:
-                        diagnostics["cuda_graphs_disabled"] = True
                     commit["last_diagnostics"] = diagnostics
                     commit["history"] = history_writer.append(ordinal, diagnostics, rollout.games)
                     del rollout
@@ -265,9 +260,8 @@ def resume(
     ppo_iterations: int | None = None,
     iteration_limit: int | None = None,
     profiling: ProfileOptions | None = None,
-    cuda_graphs: bool = True,
 ) -> dict:
-    """Restore a run, optionally extending its budget or skipping CUDA Graphs."""
+    """Restore a run, optionally extending its PPO budget."""
     _iteration_limit(iteration_limit)
     directory = Path(directory).resolve()
     commit = read_commit(directory)
@@ -315,7 +309,6 @@ def resume(
         profiler,
         initial_history,
         history_writer,
-        cuda_graphs=cuda_graphs,
     )
 
 
@@ -329,7 +322,7 @@ def status(
     to_iteration: int | None = None,
 ) -> dict:
     run_dir = Path(directory)
-    commit = read_commit(run_dir, allow_legacy=True)
+    commit = read_commit(run_dir)
     return build_status(
         run_dir,
         commit,
@@ -342,17 +335,15 @@ def status(
 
 
 def verify_history(directory: Path | str) -> dict:
-    """Read and authenticate the full committed v2 history without modifying the run."""
+    """Read and authenticate the full committed history without modifying the run."""
     directory = Path(directory)
-    commit = read_commit(directory, allow_legacy=True)
-    if commit["schema_version"] != SCHEMA_VERSION:
-        raise ValueError("Schema v1 checkpoints do not have external history")
+    commit = read_commit(directory)
     verify_committed_history(directory, commit)
     return {"run_id": commit["run_id"], "verified_iterations": commit["progress"]["version"]}
 
 
 def export_policy(directory: Path | str, destination: Path | str) -> dict:
-    """Write the committed Actor as a standalone BC v3 policy."""
+    """Write the committed Actor as a standalone v3 policy."""
     directory = Path(directory).resolve()
     destination = Path(destination).resolve()
     if any(
@@ -362,7 +353,7 @@ def export_policy(directory: Path | str, destination: Path | str) -> dict:
         raise ValueError(
             "export destination overlaps RL recovery, snapshot, or history paths"
         )
-    commit = read_commit(directory, allow_legacy=True)
+    commit = read_commit(directory)
     metrics = policy_metrics(commit)
     save_checkpoint(destination, build_actor(commit), role=ROLE_POLICY, metrics=metrics)
     return {"checkpoint": str(destination), "role": ROLE_POLICY, **metrics}

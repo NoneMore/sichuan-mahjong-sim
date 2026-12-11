@@ -70,23 +70,14 @@ def test_resolved_config_round_trips():
             "critic_lr_schedule": {"kind": "linear", "end_factor": 0.25, "horizon": 50},
             "entropy_schedule": {"kind": "linear", "end_factor": 0.0, "horizon": 80},
             "device": "cpu:0",
-            "rollout_cuda_graphs": False,
         }
     )
     assert config.device == "cpu"
     assert config.concurrent_games == 64
-    assert config.rollout_schedule == "fast_forward"
-    assert config.rollout_cuda_graphs is False
     assert config.actor_lr_schedule == ScheduleConfig("cosine", 0.1, 100)
     assert config.critic_lr_schedule == ScheduleConfig("linear", 0.25, 50)
     assert config.entropy_schedule == ScheduleConfig("linear", 0.0, 80)
     assert TrainConfig.from_dict(config.to_dict()).to_dict() == config.to_dict()
-
-
-@pytest.mark.parametrize("schedule", ["async", None, False, ["lockstep"]])
-def test_invalid_rollout_schedule(schedule):
-    with pytest.raises(ValueError, match="rollout_schedule"):
-        TrainConfig(rollout_schedule=schedule)
 
 
 def test_largest_remainder_uses_exact_weights_and_stable_ties():

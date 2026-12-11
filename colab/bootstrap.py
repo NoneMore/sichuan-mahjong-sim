@@ -29,7 +29,7 @@ BIN = CONTENT / "bin"
 SYSTEM_BIN = Path("/usr/local/bin")
 TAG = os.environ.get("MAHJONG_PREBUILT_TAG", "").strip() or "auto"
 RELEASE_TAG = re.compile(r"prebuilt-[0-9a-f]{12}|v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
-BINARIES = {"bin/bc-collect", "bin/bc-prepare"}
+BINARIES: set[str] = set()
 PACKAGES = {"mahjong_bc", "mahjong_eval", "mahjong_rl"}
 NETWORK_ERRORS = (OSError, ValueError, http.client.HTTPException)
 
@@ -188,14 +188,6 @@ if not mahjong_eval.Env().reset(0).candidate_count:
     raise RuntimeError('Native Env.reset returned no candidates')
 print(f'BC, Arena and RL available; PyTorch {torch.__version__}; CUDA: {torch.cuda.is_available()}')
 """, manifest["commit"]])
-        BIN.mkdir(exist_ok=True)
-        for rel in sorted(BINARIES):
-            binary = BIN / Path(rel).name
-            shutil.copyfile(stage / rel, binary)
-            binary.chmod(0o755)
-            link = SYSTEM_BIN / binary.name
-            link.unlink(missing_ok=True)
-            link.symlink_to(binary)
         atomic_copy(archive, RUNTIME)
 
 
@@ -247,12 +239,7 @@ def build_runtime(work: Path, archive: Path) -> str:
     pip = [sys.executable, "-m", "pip"]
     run([*pip, "install", "maturin>=1.16,<2", "wheel", "setuptools>=68"])
     stage = work / "stage"
-    (stage / "bin").mkdir(parents=True)
-    (stage / "wheels").mkdir()
-    run(["cargo", "build", "--release", "--locked", "-p", "sichuan-mahjong-neural",
-         "--bin", "bc-collect", "--bin", "bc-prepare"], cwd=REPO_DIR, env=env)
-    for rel in sorted(BINARIES):
-        shutil.copyfile(Path(env["CARGO_TARGET_DIR"]) / "release" / Path(rel).name, stage / rel)
+    (stage / "wheels").mkdir(parents=True)
     run([sys.executable, "-m", "maturin", "build", "--release", "--locked", "--out", stage / "wheels"],
         cwd=REPO_DIR / "online", env=env)
     # setuptools leaves build metadata in the wheel input directories.
@@ -265,7 +252,7 @@ def build_runtime(work: Path, archive: Path) -> str:
     manifest = {"schema_version": 1, "platform": "linux-x86_64", "commit": commit, "files": files}
     (stage / "manifest.json").write_text(json.dumps(manifest) + "\n", encoding="utf-8")
     with tarfile.open(archive, "w:gz") as tar:
-        for name in ("bin", "wheels", "manifest.json"):
+        for name in ("wheels", "manifest.json"):
             tar.add(stage / name, arcname=name)
     return f"source-{commit[:12]}"
 

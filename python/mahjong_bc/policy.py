@@ -131,16 +131,8 @@ class _SuitRankEncoder(nn.Module):
         )
 
     def forward(self, states: Tensor) -> Tensor:
-        return self._encode_features(*_suit_rank_features(states))
-
-    def _encode_features(
-        self,
-        planes: Tensor,
-        global_features: Tensor,
-        *,
-        memory_format: torch.memory_format = torch.contiguous_format,
-    ) -> Tensor:
-        local = self.ranks(planes.contiguous(memory_format=memory_format))
+        planes, global_features = _suit_rank_features(states)
+        local = self.ranks(planes)
         local = local.permute(0, 2, 3, 1).flatten(1)
         return self.fuse(torch.cat((local, global_features), dim=1))
 

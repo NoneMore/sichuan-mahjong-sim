@@ -320,7 +320,7 @@ def device(default_env: str | None = None) -> str:
     return "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
-def initial_config(ppo_budget: int | None, no_graphs: bool) -> dict:
+def initial_config(ppo_budget: int | None) -> dict:
     if custom := os.environ.get("MAHJONG_RL_CONFIG_JSON"):
         config = json.loads(Path(custom).read_text(encoding="utf-8"))
         if not isinstance(config, dict):
@@ -351,8 +351,6 @@ def initial_config(ppo_budget: int | None, no_graphs: bool) -> dict:
                 config[field] = schedule
     if ppo_budget is not None:
         config["ppo_iterations"] = ppo_budget
-    if no_graphs and config.get("device", "cpu").startswith("cuda"):
-        config.update(rollout_cuda_graphs=False, optimize_cuda="eager")
     return config
 
 
@@ -361,7 +359,6 @@ def train(run: Path, drive: Path | None) -> None:
     max_chunks = number("MAHJONG_RL_MAX_CHUNKS", 0)
     max_minutes = number("MAHJONG_RL_MAX_MINUTES", 0, parse=float)
     budget = number("MAHJONG_RL_PPO_ITERS", None, 1)
-    no_graphs = os.environ.get("MAHJONG_RL_NO_CUDA_GRAPHS") == "1"
     profile = os.environ.get("MAHJONG_RL_PROFILE") == "1"
     state, previous = coordinate_run(run, drive)
     timing = read_timing(run)
@@ -384,7 +381,7 @@ def train(run: Path, drive: Path | None) -> None:
                 if run.exists() and any(run.iterdir()):
                     raise ValueError(f"move {run} aside before starting; it has files but no {COMMIT}")
                 config = Path(temp) / "config.json"
-                config.write_text(document(initial_config(budget, no_graphs)), encoding="utf-8")
+                config.write_text(document(initial_config(budget)), encoding="utf-8")
                 bc = Path(os.environ.get("MAHJONG_BC_CHECKPOINT", CONTENT / "checkpoints/bc.pt"))
                 args = ["train", "--checkpoint", bc, "--config", config]
                 before = 0
@@ -398,8 +395,6 @@ def train(run: Path, drive: Path | None) -> None:
                 args = ["resume"]
                 if budget is not None and budget > ppo:
                     args.extend(["--ppo-iterations", budget])
-                if no_graphs:
-                    args.append("--no-cuda-graphs")
             args.extend(["--run-dir", run, "--iteration-limit", chunk_size])
             profile_out = None
             if profile and chunk == 1:
@@ -538,17 +533,16 @@ def eval_job(kind, models, options, local, remote, staging) -> Path:
                         raise ValueError(f"snapshot checksum mismatch: {path}")
                     staged.write_bytes(data)
                 checkpoints[label] = staged
-            if kind == "compare":
-                args = ["--checkpoint", next(iter(checkpoints.values()))]
-            else:
-                args = ["--matchup", "2v2"]
-                for label, path in checkpoints.items():
-                    args.extend(["--policy", f"{label}=checkpoint:{path}"])
+            args = ["--matchup", "2v2"]
+            for label, path in checkpoints.items():
+                args.extend(["--policy", f"{label}=checkpoint:{path}"])
+            if kind == "vs-teacher":
+                args.extend(["--policy", "teacher=native_teacher"])
             out.parent.mkdir(parents=True, exist_ok=True)
             # Evaluator output is reusable only once its whole directory has been published.
             with tempfile.TemporaryDirectory(dir=out.parent) as temp:
                 work = Path(temp) / "run"
-                cli("mahjong_eval", kind, *args, *options, "--out", work)
+                cli("mahjong_eval", "arena", *args, *options, "--out", work)
                 work.replace(out)
     if saved is not None and not saved.is_dir():
         publish_directory(out, saved)
@@ -596,7 +590,7 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
     with tempfile.TemporaryDirectory(dir=local) as temp:
         staging = Path(temp)
         comparisons = {
-            ppo: eval_job("compare", {f"p{ppo}": snapshots[ppo]}, compare_options, local, remote, staging)
+            ppo: eval_job("vs-teacher", {f"p{ppo}": snapshots[ppo]}, compare_options, local, remote, staging)
             for ppo in milestones
         }
         gains = {}
@@ -623,12 +617,13 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
         rows = []
         for ppo, path in comparisons.items():
             summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
+            policy_summary = summary["policies"][f"p{ppo}"]
             gain = gains[f"p{ppo}"]["gain_vs_baseline"] if ppo else {"mean": 0.0}
             hours = gpu_hours(ppo, warmup, timing) if cuda_training else None
             diag = iterations[warmup + ppo - 1]["diagnostics"] if ppo else {}
             rows.append({
                 "ppo_iteration": ppo, "checkpoint": snapshots[ppo].name, "gpu_hours": hours,
-                "vs_teacher_mean": summary["neural_mean"], "vs_teacher_se": summary["neural_mean_se"],
+                "vs_teacher_mean": policy_summary["deal_mean"], "vs_teacher_se": policy_summary["deal_se"],
                 "gain_vs_p0": gain["mean"], "gain_vs_p0_se": gain.get("deal_se"),
                 "gain_vs_p0_ci95_low": gain.get("deal_ci95_low"), "gain_vs_p0_ci95_high": gain.get("deal_ci95_high"),
                 "gain_per_gpu_hour": gain["mean"] / hours if hours else None,

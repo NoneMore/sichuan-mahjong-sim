@@ -39,7 +39,6 @@ from .training import finite_state
 COMMIT_NAME = "rl_last.pt"
 SNAPSHOT_DIR = "snapshots"
 KIND = "mahjong-rl-recovery"
-LEGACY_SCHEMA_VERSION = 1
 SCHEMA_VERSION = 2
 
 COMMIT_FIELDS = {
@@ -59,7 +58,6 @@ COMMIT_FIELDS = {
     "models",
     "optimizers",
 }
-COMMIT_FIELDS_V1 = COMMIT_FIELDS - {"last_diagnostics", "history"} | {"iterations"}
 INITIAL_FIELDS = {
     "path",
     "sha256",
@@ -117,42 +115,12 @@ def compatibility(config: TrainConfig) -> dict:
     device = torch.device(config.device)
     runtime = {
         "device": str(device),
-        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
-        "deterministic_warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
-        "deterministic_fill": torch.utils.deterministic.fill_uninitialized_memory,
-        "threads": torch.get_num_threads(),
-        "interop_threads": torch.get_num_interop_threads(),
         "default_dtype": str(torch.get_default_dtype()),
-        "float32_matmul_precision": torch.get_float32_matmul_precision(),
-        "mkldnn": torch.backends.mkldnn.enabled,
-        "mkldnn_deterministic": torch.backends.mkldnn.deterministic,
-        "native_build": {
-            name: extension[name]
-            for name in (
-                "package_version",
-                "rustc_version",
-                "profile",
-                "opt_level",
-                "target",
-                "debug_assertions",
-            )
-        },
     }
     if device.type == "cuda":
         runtime["cuda"] = {
             "device_name": torch.cuda.get_device_name(device),
             "capability": list(torch.cuda.get_device_capability(device)),
-            "cudnn": torch.backends.cudnn.version(),
-            "cudnn_enabled": torch.backends.cudnn.enabled,
-            "cudnn_benchmark": torch.backends.cudnn.benchmark,
-            "cudnn_benchmark_limit": torch.backends.cudnn.benchmark_limit,
-            "cudnn_deterministic": torch.backends.cudnn.deterministic,
-            "cudnn_tf32": torch.backends.cudnn.allow_tf32,
-            "matmul_tf32": torch.backends.cuda.matmul.allow_tf32,
-            "matmul_fp16_reduced_precision": torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
-            "matmul_bf16_reduced_precision": torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
-            "cublas_workspace": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
-            "tf32_override": os.environ.get("NVIDIA_TF32_OVERRIDE"),
         }
     dependencies = {
         **collect_dependency_versions().to_dict(),
@@ -208,9 +176,6 @@ class Models:
             critic = Critic(actor).to(config.device)
         actor.to(config.device).eval().requires_grad_(True)
         reference = frozen(actor)
-        if config.fast_optimize:
-            for model in (actor, critic, reference):
-                model.state_encoder.ranks.to(memory_format=torch.contiguous_format)
         return cls(
             actor,
             critic.eval(),
@@ -313,11 +278,8 @@ def load_model_state(model: nn.Module, state: dict, label: str) -> None:
 def read_bc(path: Path):
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
         loaded, identity = load_checkpoint_with_identity(path)
-    if (
-        loaded.role not in (ROLE_BEST, ROLE_POLICY)
-        or loaded.model_config.architecture != "suit-rank-resnet"
-    ):
-        raise ValueError("RL requires a suit-rank-resnet BC best or policy checkpoint")
+    if loaded.role not in (ROLE_BEST, ROLE_POLICY):
+        raise ValueError("RL requires a best or policy checkpoint")
     finite_state(loaded.model.state_dict(), "BC weights")
     return loaded, identity
 
@@ -332,12 +294,11 @@ def build_actor(commit: dict) -> CandidatePolicy:
     integer(initial["size_bytes"], "initial checkpoint size")
     config = ModelConfig.from_dict(initial["model_config"])
     if (
-        config.architecture != "suit-rank-resnet"
-        or not is_sha256(initial["sha256"])
+        not is_sha256(initial["sha256"])
         or initial["role"] not in (ROLE_BEST, ROLE_POLICY)
         or initial["encoding_version"] != config.encoding_version
         or initial["model_format_version"] != config.model_format_version
-        or initial["checkpoint_format_version"] not in (2, 3)
+        or initial["checkpoint_format_version"] != CHECKPOINT_FORMAT_VERSION
         or not isinstance(initial["package_version"], str)
         or not initial["package_version"]
         or not isinstance(initial["path"], str)
@@ -419,7 +380,7 @@ def write_commit(directory: Path, commit: dict) -> None:
     atomic_torch_save(commit, directory / COMMIT_NAME)
 
 
-def read_commit(directory: Path, *, allow_legacy: bool = False) -> dict:
+def read_commit(directory: Path) -> dict:
     path = directory / COMMIT_NAME
     try:
         commit = torch.load(path, map_location="cpu", weights_only=True)
@@ -428,23 +389,10 @@ def read_commit(directory: Path, *, allow_legacy: bool = False) -> dict:
     if (
         not isinstance(commit, dict)
         or commit.get("kind") != KIND
-        or type(commit.get("schema_version")) is not int
+        or commit.get("schema_version") != SCHEMA_VERSION
     ):
         raise ValueError(f"{path} is not a supported RL recovery checkpoint")
-    schema_version = commit["schema_version"]
-    if schema_version == SCHEMA_VERSION:
-        require_keys(commit, COMMIT_FIELDS, "commit")
-    elif schema_version == LEGACY_SCHEMA_VERSION:
-        if not allow_legacy:
-            raise ValueError(
-                f"RL recovery schema version {LEGACY_SCHEMA_VERSION} is read-only "
-                f"(status/export only); resume requires schema version {SCHEMA_VERSION}"
-            )
-        require_keys(commit, COMMIT_FIELDS_V1, "legacy commit")
-        if not isinstance(commit["iterations"], list):
-            raise ValueError("invalid legacy RL iteration history")
-    else:
-        raise ValueError(f"{path} is not a supported RL recovery checkpoint")
+    require_keys(commit, COMMIT_FIELDS, "commit")
     if not isinstance(commit["budget_extensions"], list):
         raise TypeError("invalid PPO budget extension history")
     return commit
@@ -455,11 +403,10 @@ def validate_commit(commit: dict, config: TrainConfig) -> tuple[Snapshot, ...]:
         raise ValueError(
             "RL recovery requires the resolved configuration and native seed split"
         )
-    current = compatibility(config)
-    require_keys(commit["compatibility"], set(current), "compatibility")
-    for name, value in current.items():
-        if commit["compatibility"].get(name) != value:
-            raise ValueError(f"incompatible RL recovery {name}")
+    saved_compat = commit["compatibility"]
+    require_keys(saved_compat, {"source", "dependencies", "runtime"}, "compatibility")
+    if saved_compat["runtime"].get("device") != config.device:
+        raise ValueError("incompatible RL recovery device")
     run_id = commit["run_id"]
     if not isinstance(run_id, str) or re.fullmatch("[0-9a-f]{32}", run_id) is None:
         raise ValueError("invalid RL run identity")
@@ -526,16 +473,8 @@ def validate_cursors(commit: dict, config: TrainConfig, boundary_seed: str | Non
 
 def report(commit: dict) -> dict:
     """Build the public summary without opening external history."""
-    schema_version = commit["schema_version"]
-    if schema_version == LEGACY_SCHEMA_VERSION:
-        iterations = commit["iterations"]
-        last_diagnostics = iterations[-1]["diagnostics"] if iterations else None
-        history = None
-    else:
-        last_diagnostics = commit["last_diagnostics"]
-        history = commit["history"]
     return {
-        "schema_version": schema_version,
+        "schema_version": commit["schema_version"],
         "run_id": commit["run_id"],
         "config": commit["config"],
         "initial_checkpoint": commit["initial_checkpoint"],
@@ -543,8 +482,8 @@ def report(commit: dict) -> dict:
         "seed_split": commit["seed_split"],
         "progress": commit["progress"],
         "pool": commit["pool"],
-        "last_diagnostics": last_diagnostics,
-        "history": history,
+        "last_diagnostics": commit["last_diagnostics"],
+        "history": commit["history"],
         "budget_extensions": commit["budget_extensions"],
     }
 
@@ -595,19 +534,13 @@ def build_status(
         from_iteration=from_iteration,
         to_iteration=to_iteration,
     )
-    legacy = commit["schema_version"] == LEGACY_SCHEMA_VERSION
-    if legacy:
-        entries = commit["iterations"]
-    else:
-        entries = read_committed_entries(directory, commit)
+    entries = read_committed_entries(directory, commit)
     iterations = []
     for entry in entries[selection]:
         item = {"diagnostics": entry["diagnostics"]}
         if include_games:
-            item["games"] = (
-                entry["games"] if legacy else read_iteration_games(
-                    directory, entry, commit["config"]["games_per_iteration"]
-                )
+            item["games"] = read_iteration_games(
+                directory, entry, commit["config"]["games_per_iteration"]
             )
         iterations.append(item)
     result["iterations"] = iterations

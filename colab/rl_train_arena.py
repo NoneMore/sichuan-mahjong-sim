@@ -30,7 +30,6 @@ def run(cmd, env: dict[str, str]) -> None:
 def main() -> None:
     resume = os.environ.get("MAHJONG_RL_RESUME") == "1"
     ppo_iterations = os.environ.get("MAHJONG_RL_PPO_ITERS") or None
-    no_graphs = os.environ.get("MAHJONG_RL_NO_CUDA_GRAPHS") == "1"
     seed_count = int(os.environ.get("MAHJONG_ARENA_SEEDS", "2"))
     if resume and not (RL_RUN / "rl_last.pt").is_file():
         raise SystemExit(f"no RL recovery commit in {RL_RUN}")
@@ -56,8 +55,6 @@ def main() -> None:
         cmd = [*rl, "resume", "--run-dir", RL_RUN]
         if ppo_iterations is not None:
             cmd.extend(["--ppo-iterations", ppo_iterations])
-        if no_graphs:
-            cmd.append("--no-cuda-graphs")
         run(cmd, env)
     else:
         config = {
@@ -70,8 +67,6 @@ def main() -> None:
             config["ppo_iterations"] = int(ppo_iterations)
         if warmup := os.environ.get("MAHJONG_RL_WARMUP"):
             config["warmup_iterations"] = int(warmup)
-        if no_graphs and device == "cuda":
-            config.update(rollout_cuda_graphs=False, optimize_cuda="eager")
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "rl-config.json"
             path.write_text(json.dumps(config), encoding="utf-8")

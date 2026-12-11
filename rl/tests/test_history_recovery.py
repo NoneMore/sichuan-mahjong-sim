@@ -110,29 +110,6 @@ def test_verify_history_detects_damage_outside_resume_boundary(
     assert log.read_bytes() == before
 
 
-def test_schema_v1_readonly_status_and_export(tmp_path, bc_checkpoint, small_run):
-    directory = tmp_path / "v2"
-    run.train(bc_checkpoint, directory, config=small_run, iteration_limit=2)
-    legacy = read_commit(directory)
-    legacy["schema_version"] = 1
-    del legacy["history"], legacy["last_diagnostics"]
-    legacy["iterations"] = run.status(directory, include_games=True)["iterations"]
-    v1 = tmp_path / "v1"
-    atomic_torch_save(legacy, v1 / COMMIT_NAME)
-    before = (v1 / COMMIT_NAME).read_bytes()
-
-    with pytest.raises(ValueError, match="schema version 1 is read-only"):
-        run.resume(v1)
-    assert run.status(v1)["last_diagnostics"] == legacy["iterations"][-1]["diagnostics"]
-    assert run.status(v1, include_games=True, iteration=2)["iterations"] == legacy["iterations"][1:]
-    exported_path = tmp_path / "policy.pt"
-    run.export_policy(v1, exported_path)
-    loaded = load_policy_checkpoint(exported_path)
-    torch.testing.assert_close(loaded.model.state_dict(), legacy["models"]["actor"], rtol=0, atol=0)
-    assert list(v1.iterdir()) == [v1 / COMMIT_NAME]
-    assert (v1 / COMMIT_NAME).read_bytes() == before
-
-
 def test_status_reads_only_requested_history(tmp_path, bc_checkpoint, small_run, capsys):
     directory = tmp_path / "run"
     run.train(bc_checkpoint, directory, config=small_run)
