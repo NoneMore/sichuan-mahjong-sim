@@ -1,24 +1,19 @@
 //! Episode seeds, their fixed storage form, and the frozen train/validation/test
 //! split.
 //!
-//! Seeds are unsigned 64-bit game seeds. In every persisted form they use
-//! exactly sixteen lowercase hexadecimal digits. The split algorithm hashes
-//! only the seed, so the same physical deal stays in the same split across
-//! teacher revisions and corpus growth.
+//! Seeds are unsigned 64-bit game seeds. The split algorithm hashes only the
+//! seed, so the same physical deal stays in the same split across revisions.
 
 use std::fmt;
 use std::str::FromStr;
 
-use serde::de::{self, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
-/// Fixed split algorithm identifier stored in the manifest.
+/// Fixed split algorithm identifier.
 pub const SPLIT_ALGORITHM: &str = "seed-sha256-80-10-10-v1";
 
 /// Dataset split assigned to one seed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Split {
     /// Training bucket, 0 through 79.
     Train,
@@ -57,11 +52,7 @@ impl fmt::Display for Split {
     }
 }
 
-/// A persisted episode seed.
-///
-/// Construction never normalizes the value. Serialization always emits the
-/// fixed sixteen-digit lowercase hexadecimal form, and deserialization accepts
-/// only that exact form.
+/// A game seed with fixed 16-digit lowercase hex formatting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Seed(u64);
 
@@ -120,41 +111,6 @@ impl FromStr for Seed {
     }
 }
 
-impl Serialize for Seed {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for Seed {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct SeedVisitor;
-
-        impl Visitor<'_> for SeedVisitor {
-            type Value = Seed;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("sixteen lowercase hexadecimal seed digits")
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Seed::parse_hex(value).map_err(E::custom)
-            }
-        }
-
-        deserializer.deserialize_str(SeedVisitor)
-    }
-}
-
 /// A rejected [`Seed`] text form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeedError {
@@ -205,7 +161,7 @@ pub fn split_bucket(seed: Seed) -> u8 {
     (u64::from_be_bytes(head) % 100) as u8
 }
 
-/// Assigns the frozen split: `0..=79` train, `80..=89` validation, 90..=99
+/// Assigns the frozen split: `0..=79` train, `80..=89` validation, `90..=99`
 /// test.
 pub fn seed_split(seed: Seed) -> Split {
     match split_bucket(seed) {

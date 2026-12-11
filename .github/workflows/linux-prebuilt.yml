@@ -45,17 +45,8 @@ jobs:
           /tmp/build-venv/bin/python -m pip install --upgrade pip
           /tmp/build-venv/bin/python -m pip install "setuptools>=68" wheel "maturin>=1.16,<2"
 
-      - name: Build Rust collector and preparer binaries
-        env:
-          CARGO_TARGET_DIR: /tmp/cargo-target
-        run: |
-          mkdir -p /tmp/stage/bin /tmp/stage/wheels /tmp/dist
-          cargo +stable build --release --locked \
-            -p sichuan-mahjong-neural \
-            --bin bc-collect \
-            --bin bc-prepare
-          install -m 0755 /tmp/cargo-target/release/bc-collect /tmp/stage/bin/bc-collect
-          install -m 0755 /tmp/cargo-target/release/bc-prepare /tmp/stage/bin/bc-prepare
+      - name: Prepare staging directories
+        run: mkdir -p /tmp/stage/wheels /tmp/dist
 
       - name: Build online PyO3 abi3 wheel
         working-directory: online
@@ -73,27 +64,16 @@ jobs:
             --wheel-dir /tmp/stage/wheels \
             ./python ./rl
 
-      - name: Smoke-test prebuilt binaries and wheels outside checkout
+      - name: Smoke-test prebuilt wheels outside checkout
         env:
           EXPECTED_COMMIT: ${{ github.sha }}
         run: |
-          /tmp/stage/bin/bc-collect collect \
-            --root /tmp/smoke-corpus \
-            --games 1 \
-            --seed-start 0 \
-            --shard-games 1 \
-            --cache-bytes 0
-          /tmp/stage/bin/bc-collect verify --root /tmp/smoke-corpus
-          /tmp/stage/bin/bc-prepare prepare --corpus /tmp/smoke-corpus --out /tmp/smoke-cache
-          /tmp/stage/bin/bc-prepare verify --cache /tmp/smoke-cache
-
           python3 -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/python -m pip install -q "numpy>=2"
           /tmp/smoke-venv/bin/python -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu
           /tmp/smoke-venv/bin/python -m pip install -q --no-deps /tmp/stage/wheels/*.whl
 
           cd /tmp
-          /tmp/smoke-venv/bin/python -m mahjong_bc version
           /tmp/smoke-venv/bin/python -m mahjong_eval arena --help >/dev/null
           /tmp/smoke-venv/bin/python -m mahjong_rl --help >/dev/null
           /tmp/smoke-venv/bin/python - <<'PY'
@@ -149,7 +129,7 @@ jobs:
           Path("/tmp/dist/manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
 
-          tar -C /tmp/stage -czf /tmp/dist/mahjong-prebuilt-linux-x86_64.tar.gz bin wheels manifest.json
+          tar -C /tmp/stage -czf /tmp/dist/mahjong-prebuilt-linux-x86_64.tar.gz wheels manifest.json
           (cd /tmp/dist && sha256sum mahjong-prebuilt-linux-x86_64.tar.gz > mahjong-prebuilt-linux-x86_64.tar.gz.sha256)
           ls -lh /tmp/dist
           cat /tmp/dist/manifest.json
@@ -200,7 +180,7 @@ jobs:
           fi
           title="Linux x86_64 Prebuilt (${RELEASE_TAG} @ ${short_sha})"
           cat > /tmp/dist/release-notes.md <<EOF
-          Prebuilt Linux x86_64 binaries (bc-collect, bc-prepare) and Python wheels (mahjong_bc, mahjong_eval cp312-abi3, mahjong_rl) for commit ${BUILD_COMMIT}.
+          Prebuilt Linux x86_64 Python wheels (mahjong_bc, mahjong_eval cp312-abi3, mahjong_rl) for commit ${BUILD_COMMIT}.
 
           Built on ubuntu-22.04 from a clean checkout with verified compile-time provenance.
 
