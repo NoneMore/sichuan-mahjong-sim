@@ -10,7 +10,7 @@ from typing import Literal
 
 import mahjong_eval
 import torch
-from mahjong_bc.train import resolve_device
+from mahjong_bc import resolve_device
 
 U64_MAX = 2**64 - 1
 MODES = ("4N", "2N2P", "2N2T")
@@ -45,7 +45,6 @@ class AdamWConfig:
     amsgrad: bool = False
     foreach: bool = False
     fused: bool | None = None
-    capturable: bool | None = None
     differentiable: bool = False
     maximize: bool = False
 
@@ -66,10 +65,8 @@ class AdamWConfig:
             raise ValueError("AdamW amsgrad must be a boolean")
         if type(self.foreach) is not bool:
             raise ValueError("AdamW foreach must be a boolean")
-        for name in ("fused", "capturable"):
-            value = getattr(self, name)
-            if value is not None and type(value) is not bool:
-                raise ValueError(f"AdamW {name} must be a boolean")
+        if self.fused is not None and type(self.fused) is not bool:
+            raise ValueError("AdamW fused must be a boolean")
         for name in ("differentiable", "maximize"):
             if getattr(self, name) is not False:
                 raise ValueError(f"AdamW {name} must be false")
@@ -103,7 +100,6 @@ class ScheduleConfig:
             return base * self.end_factor
         progress = ppo_step / self.horizon
         if self.kind == "cosine":
-            # Half-cosine easing without cancellation near the start.
             progress = math.sin(math.pi * progress / 2) ** 2
         return base * ((1.0 - progress) + self.end_factor * progress)
 
@@ -139,26 +135,13 @@ class TrainConfig:
     huber_delta: float = 1.0
     history_capacity: int = 4
     publication_interval: int = 1
-    rollout_schedule: Literal["lockstep", "fast_forward"] = "fast_forward"
-    rollout_cuda_graphs: bool = True
-    optimize_cuda: Literal["exact", "eager", "graphs"] = "graphs"
 
     def __post_init__(self) -> None:
-        if self.optimize_cuda not in ("exact", "eager", "graphs"):
-            raise ValueError("optimize_cuda must be exact, eager or graphs")
-        if type(self.rollout_cuda_graphs) is not bool:
-            raise ValueError("rollout_cuda_graphs must be a boolean")
-        if not isinstance(self.rollout_schedule, str) or self.rollout_schedule not in (
-            "lockstep",
-            "fast_forward",
-        ):
-            raise ValueError("rollout_schedule must be lockstep or fast_forward")
         for name in ("run_seed", "train_seed_start"):
             integer(getattr(self, name), name, 0, U64_MAX)
         integer(self.decision_limit, "decision_limit", 1, U64_MAX)
         integer(self.teacher_cache_bytes, "teacher_cache_bytes", 0)
         if self.teacher_cache_bytes:
-            # The native constructor validates the allocation range without allocating the table.
             mahjong_eval.TeacherCache(self.teacher_cache_bytes)
         for name in (
             "games_per_iteration",
@@ -228,27 +211,17 @@ class TrainConfig:
         for name in ("actor_optimizer", "critic_optimizer"):
             self.resolved_optimizer(name)
 
-    @property
-    def fast_optimize(self) -> bool:
-        return self.device.startswith("cuda:") and self.optimize_cuda != "exact"
-
     def resolved_optimizer(self, name: str) -> AdamWConfig:
         options = getattr(self, name)
-        graphs = self.fast_optimize and self.optimize_cuda == "graphs"
+        is_cuda = self.device.startswith("cuda:")
         fused = options.fused
         if fused is None:
-            fused = self.fast_optimize and not options.foreach
-        if (fused or options.foreach) and not self.fast_optimize:
-            raise ValueError("AdamW fused and foreach require fast CUDA Optimize")
+            fused = is_cuda and not options.foreach
+        if (fused or options.foreach) and not is_cuda:
+            raise ValueError("AdamW fused and foreach require CUDA")
         if fused and options.foreach:
             raise ValueError("AdamW fused and foreach are mutually exclusive")
-        if graphs and not fused:
-            raise ValueError(
-                "CUDA Optimize graphs require fused AdamW; select eager instead"
-            )
-        if options.capturable is not None and options.capturable != graphs:
-            raise ValueError("AdamW capturable must match CUDA Optimize graph use")
-        return replace(options, fused=fused, capturable=graphs)
+        return replace(options, fused=fused)
 
     @classmethod
     def from_dict(cls, values: dict) -> TrainConfig:

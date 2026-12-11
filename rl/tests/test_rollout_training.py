@@ -236,120 +236,6 @@ def test_gae_and_normalization():
         assert torch.equal(training.normalize(advantages), torch.zeros_like(advantages))
 
 
-@CUDA
-@pytest.mark.parametrize("ppo", [False, True])
-def test_cuda_batches_match_host_layout(ppo, monkeypatch):
-    collector, plan, games = complete_example()
-    rollout = collector.complete(plan, games)
-    targets = training.prepare_targets(rollout, 1, TrainConfig())
-    device = torch.device("cuda")
-    staging = _optimize_batches.StagingBuffer(device)
-    staged = _optimize_batches.OptimizeBatches(
-        targets, "cuda", ppo=ppo, staging=staging
-    )
-    assert staged.staged_bytes > 0
-    monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
-    fallback = _optimize_batches.OptimizeBatches(
-        targets, "cuda", ppo=ppo, staging=staging
-    )
-    assert fallback.staged_bytes == 0
-
-    def assert_same(actual, expected):
-        torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
-
-    # The shorter batch also has a smaller local max candidate count.
-    for indices in (torch.tensor([2, 0]), torch.tensor([1])):
-        host = pad_decision_inputs([targets.rows[i] for i in indices.tolist()])
-        for batches in (staged, fallback):
-            batch = batches.batch(indices, training=True)
-            assert_same(batch.states, host.states)
-            assert_same(
-                batch.critic_targets, (targets.returns if ppo else targets.mc)[indices]
-            )
-            metrics = batches.batch(indices, training=False)
-            assert_same(metrics.states, host.states)
-            assert metrics.critic_targets is None
-            if ppo:
-                for policy in (batch.policy, metrics.policy):
-                    assert_same(policy.inputs.candidates, host.candidates)
-                    assert_same(policy.inputs.mask, host.mask)
-                    assert_same(policy.selected, targets.indices[indices])
-                    assert_same(policy.old_logs, targets.old_logs[indices])
-                assert_same(batch.policy.advantages, targets.advantages[indices])
-                assert metrics.policy.advantages is None
-            else:
-                assert batch.policy is metrics.policy is None
-
-
-@CUDA
-@pytest.mark.parametrize("case", ["short", "wide", "budget"])
-def test_optimize_graph_fallbacks(case, small_model, monkeypatch):
-    collector, plan, games = complete_example()
-    rollout = collector.complete(plan, games)
-    config = TrainConfig(device="cuda", minibatch_size=2, epochs=1)
-    if case == "budget":
-        monkeypatch.setattr(_optimize_batches, "MAX_STAGED_BYTES", 0)
-    if case == "wide":
-        rollout = replace(
-            rollout,
-            trajectories=tuple(
-                replace(
-                    trajectory,
-                    steps=tuple(
-                        replace(
-                            step,
-                            candidate_features=np.repeat(
-                                step.candidate_features[:1], 129, axis=0
-                            ),
-                        )
-                        for step in trajectory.steps
-                    ),
-                )
-                for trajectory in rollout.trajectories
-            ),
-        )
-    models = Models.create(small_model, config)
-    runtime = OptimizeRuntime(models, config)
-    result = runtime.optimize(rollout, 1, torch.Generator().manual_seed(7), ppo_step=0)
-    assert len(result["actor_grad_norms"]) == len(result["critic_grad_norms"]) == 2
-    assert bool(runtime.graphs) == (case == "short")
-    for optimizer in (models.actor_optimizer, models.critic_optimizer):
-        assert all(slot["step"].item() == 2 for slot in optimizer.state.values())
-
-
-@CUDA
-def test_optimize_graph_replay_uses_updated_lr_and_entropy(small_model):
-    collector, plan, games = complete_example()
-    rollout = collector.complete(plan, games)
-    stop = ScheduleConfig("linear", end_factor=0.0, horizon=1)
-    config = TrainConfig(
-        device="cuda",
-        minibatch_size=3,
-        epochs=1,
-        actor_lr_schedule=stop,
-        critic_lr_schedule=stop,
-        entropy_coef=0.1,
-        entropy_schedule=replace(stop, horizon=2),
-    )
-    models = Models.create(small_model, config)
-    runtime = OptimizeRuntime(models, config)
-    params = [*models.actor.parameters(), *models.critic.parameters()]
-    shuffle = torch.Generator().manual_seed(7)
-    runtime.optimize(rollout, 1, shuffle, ppo_step=0)
-    captured = dict(runtime.graphs)
-    assert captured
-    trained = [param.detach().clone() for param in params]
-
-    # Reuse the same full batch at zero LR to isolate the entropy loss term.
-    half = runtime.optimize(rollout, 1, shuffle, ppo_step=1)
-    zero = runtime.optimize(rollout, 1, shuffle, ppo_step=2)
-    torch.testing.assert_close(params, trained, rtol=0, atol=0)
-    assert zero["actor_loss"] - half["actor_loss"] == pytest.approx(
-        0.05 * half["entropy"], abs=1e-7
-    )
-    assert runtime.graphs == captured
-
-
 class Logits(nn.Module):
     def __init__(self, values):
         super().__init__()
@@ -544,8 +430,7 @@ def test_collector_forced_from_terminal_validation():
         collector.complete([PlannedGame(spec, "2N2T", None)], [missing])
 
 
-@pytest.mark.parametrize("schedule", ["lockstep", "fast_forward"])
-def test_rl_collect_selector_only_matches_observing_all_decisions(small_model, schedule):
+def test_rl_collect_selector_only_matches_observing_all_decisions(small_model):
     import mahjong_eval
     from mahjong_eval.execution import NativeTeacher, execute_games
     from mahjong_rl import rollout as rollout_mod
@@ -558,7 +443,6 @@ def test_rl_collect_selector_only_matches_observing_all_decisions(small_model, s
         mode_weights=(2, 2, 2),
         concurrent_games=4,
         batch_size=8,
-        rollout_schedule=schedule,
         teacher_cache_bytes=27_787_264,
     )
     models = Models.create(small_model, config)
@@ -581,7 +465,6 @@ def test_rl_collect_selector_only_matches_observing_all_decisions(small_model, s
             torch.device("cpu"),
             gen,
             config.history_capacity,
-            cuda_graphs=False,
         )
         runtime.adopt(snapshot, models.actor)
         history = runtime.history_selectors(plan)
@@ -608,7 +491,6 @@ def test_rl_collect_selector_only_matches_observing_all_decisions(small_model, s
             batch_size=config.batch_size,
             concurrent_games=config.concurrent_games,
             decision_limit=config.decision_limit,
-            schedule=config.rollout_schedule,
             on_decision=collector.accept,
             diagnostics=True,
         )

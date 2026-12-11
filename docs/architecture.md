@@ -20,49 +20,39 @@ deficit analysis is separate from winning-shape evaluation. Derived cache
 state affects cost, not decisions; a logical checkpoint includes Game and
 any advanced policy RNG state, not heuristic cache contents.
 [Runner](../src/runner.rs) drives Game → Decision → Policy → Action → Game
-without interpreting rules. [Experiment tools](../examples/README.md) own
-seed plans, balanced seat placements, cache lifecycles and reporting.
+without interpreting rules.
 
-## Neural pipeline
+## Neural, evaluation and RL stack
 
 The [neural crate](../crates/neural/README.md) consumes the core to encode
-player-visible decisions, collect teacher episodes and prepare immutable
-NumPy snapshots. Collection commits complete episodes and includes forced
-choices and losing trajectories; preparation pins the committed corpus
-snapshot, so later appends cannot change the prepared dataset.
-
-[Offline BC](../python/README.md) consumes prepared caches without needing
-Rust bindings or the original corpus. The model embeds state and scores
-legal candidates; validation selects a frozen checkpoint, while recovery
-captures the last complete epoch.
+player-visible v1 decisions and provide seed-split and wire-action helpers.
+The [shared policy package](../python/README.md) defines candidate-scoring
+policies, masked selection primitives, and v3 checkpoint I/O.
 
 The [separate PyO3 workspace](../crates/python/) exposes owned encoded
 snapshots and semantic action submission, not Game internals.
-[Online execution](../online/README.md) coordinates synchronous policy
-requests by assigned seat; the kernel alone queries the native teacher on
-the originating handle. The comparison adapter owns paired terminal records
-and publication, not rules or policy selection.
+[Online execution](../online/README.md) coordinates fast-forward policy
+requests by assigned seat; forced and native Teacher turns execute in Rust
+when full per-decision observation is not requested. Arena evaluation owns
+balanced seating plans, crash-safe terminal records, summaries, and cross-run
+deal-paired analysis.
 
-[RL](../rl/README.md) uses BC models/checkpoints and online execution to
-collect player-scoped learner trajectories from complete games. Final
-settlement supplies returns, including changes after early Hu. An independent
-Critic warms up before PPO; a frozen BC policy regularizes the Actor. Each
-committed iteration is a recovery boundary; invocation-local execution buffers
-and profiling artifacts are not recovery state. Frozen exports use the same
-inference checkpoint contract as BC.
+[RL](../rl/README.md) uses policy checkpoints and online execution to collect
+player-scoped learner trajectories from complete games. Final settlement
+supplies returns, including changes after early Hu. An independent Critic warms
+up before PPO; a frozen reference policy regularizes the Actor. Each committed
+iteration is a recovery boundary, and exported policies use the same v3
+checkpoint contract consumed by Arena.
 
 ## Cross-language handoffs
 
 | Boundary | Owner / consumer | Compatibility constraint |
 | --- | --- | --- |
-| Decision encoding | [Rust schema](../crates/neural/src/encoding/schema.rs) → collector, Python model, native binding | Feature meanings, scales and canonical candidate order, not just dimensions |
-| Teacher corpus | [Collection](../crates/neural/src/collection/mod.rs) → preparation | Source and encoding identity, stable seed split, committed immutable shards |
-| Prepared cache | [Preparation](../crates/neural/src/prepare/mod.rs) → [BC loader](../python/mahjong_bc/cache.py) | Snapshot identity, split membership, array and checksum contracts |
-| Policy checkpoint | [BC checkpoint I/O](../python/mahjong_bc/checkpoint.py) → online and RL | Model/encoding compatibility; frozen inference roles distinct from training recovery |
+| Decision encoding | [Rust schema](../crates/neural/src/encoding/schema.rs) → Python model, native binding | Feature meanings, scales and canonical candidate order, not just dimensions |
+| Policy checkpoint | [Checkpoint I/O](../python/mahjong_bc/checkpoint.py) → online and RL | Model/encoding compatibility; v3 frozen policy payload |
 | Native snapshot | [PyO3](../crates/python/src/lib.rs) → online execution | Owned player-visible snapshot; decision IDs reject stale actions within a handle |
-| Comparison records | [Online records](../online/mahjong_eval/records.py) → review/summary | Loaded policy identity, plan, terminal records and completion state |
-| Iteration recovery | [RL recovery](../rl/mahjong_rl/recovery.py) → resume/export | Source, dependencies, device and deterministic settings; immutable opponent identity |
+| Arena records | [Arena](../online/mahjong_eval/arena.py) → finalize/analyze | Loaded policy identities, seating plan, terminal records and completion state |
+| Iteration recovery | [RL recovery](../rl/mahjong_rl/recovery.py) → resume/export | Resolved config, device, immutable opponent snapshot identities |
 
-Contract tests live with producers and consumers. See the
-[BC pipeline](bc-pipeline.md) for runnable handoffs and
+Contract tests live with producers and consumers. See
 [development checks](development.md) for verification.

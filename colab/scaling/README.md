@@ -5,8 +5,8 @@ PPO milestones of the [RL Baseline v1](../../rl/README.md#rl-baseline-v1) BC
 checkpoint. Use validation deals for exploration (including changes to `kl_coef`
 or the stopping point). Confirm a selected regime with three training seeds and
 disjoint train seed ranges on the held-out 4,096 test deals; use
-[`mahjong-eval analyze --panel`](../../online/README.md#general-arena-and-cross-run-analysis)
-with the completed compare directories and the frozen baseline panel.
+[`mahjong-eval analyze --panel`](../../online/README.md#arena-evaluation-and-cross-run-analysis)
+with the completed Arena directories and the frozen baseline panel.
 
 ## Start and extend a run
 
@@ -86,13 +86,13 @@ colab exec -s rl-scale --timeout 3600 -f colab/scaling.py \
 ```
 
 With Drive enabled this evaluates only published milestones. By default it
-compares P0, multiples of 32 and the latest snapshot against the native Teacher
-on the first 512 validation seeds. It estimates deal-paired gains over P0 and
-runs direct 2v2 Arena matches of the latest milestone against P0, its selected
-predecessor and P128 when selected. Arena and compare use the same seeds.
+evaluates P0, multiples of 32 and the latest snapshot in 2v2 Arena matchups
+against the native Teacher on the first 512 validation seeds, estimates
+deal-paired gains over P0, and runs direct 2v2 Arena matches of the latest
+milestone against P0, its selected predecessor and P128 when selected.
 
-The `eval/<split>-<count>-<key>/` directory contains completed compare and Arena
-runs and `scaling_summary.{json,csv}`. Only completed runs with the same cohort,
+The `eval/<split>-<count>-<key>/` directory contains completed Arena runs and
+`scaling_summary.{json,csv}`. Only completed runs with the same cohort,
 checkpoint identities and evaluation settings are reused on rerun. GPU hours
 are measured child-process wall time, with linear interpolation within a chunk,
 not kernel time. Stop the Colab runtime when done (`colab stop -s rl-scale`).
@@ -113,7 +113,6 @@ Pass these via `colab exec --env`. Experiment ID defaults to `rl-scaling-seed7`;
 | `MAHJONG_RL_ACTOR_LR_SCHEDULE`, `MAHJONG_RL_CRITIC_LR_SCHEDULE`, `MAHJONG_RL_ENTROPY_SCHEDULE` | Optional [RL schedule objects](../../rl/README.md#configuration) as JSON (without a config file) |
 | `MAHJONG_RL_PPO_ITERS` | `256` for new runs without a config file; an explicit value sets the initial budget or extends a saved budget |
 | `MAHJONG_RL_CHUNK_ITERS`, `MAHJONG_RL_MAX_CHUNKS`, `MAHJONG_RL_MAX_MINUTES` | `16`, `0`, `0` (zero means no cap for the last two) |
-| `MAHJONG_RL_NO_CUDA_GRAPHS` | `1` selects eager execution on a new CUDA run or retries in eager mode on resume |
 | `MAHJONG_RL_PROFILE` | `1` profiles the first chunk (`MAHJONG_RL_PROFILE_SKIP=1`, `MAHJONG_RL_PROFILE_ITERS=3`) |
 
 | Evaluation variable | Default or use |
@@ -123,4 +122,4 @@ Pass these via `colab exec --env`. Experiment ID defaults to `rl-scaling-seed7`;
 | `MAHJONG_EVAL_MILESTONES`, `MAHJONG_EVAL_STEP` | `auto`, `32`; an explicit list such as `32,128` still includes P0 |
 | `MAHJONG_EVAL_ARENA_PAIRS` | `auto`, `none`, or explicit pairs such as `256:128,128:0` |
 | `MAHJONG_EVAL_DEVICE`, `MAHJONG_EVAL_BATCH_SIZE`, `MAHJONG_EVAL_CONCURRENT_GAMES` | Auto device, `64`, `64` |
-| `MAHJONG_EVAL_TEACHER_CACHE_BYTES` | Native default; `0` disables the Teacher cache for compare |
+| `MAHJONG_EVAL_TEACHER_CACHE_BYTES` | Native default; `0` disables the Teacher cache for vs-Teacher Arena |

@@ -1,9 +1,7 @@
 """Cross-run deal-paired comparison and multi-seed Panel aggregation.
 
-Loads completed legacy ``compare`` runs, general Arena runs, or block-level CSV
-tables into a uniform :class:`DealSeries` representation, enforces comparability
-contracts, and computes deal-paired estimates, Panel aggregations, and
-training-seed dispersion statistics matching RL Baseline v1.
+Loads completed Arena runs or block-level CSV tables, enforces comparability
+contracts, and computes deal-paired estimates and training-seed dispersion.
 """
 
 from __future__ import annotations
@@ -12,13 +10,13 @@ import csv
 import math
 import statistics
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import arena, records
-from ._terminal import SEAT_COUNT, U64_MAX, is_int
+from ._terminal import U64_MAX, is_int
 
 ANALYSIS_FORMAT = "mahjong-arena-analysis"
 ANALYSIS_FORMAT_VERSION = 1
@@ -30,6 +28,7 @@ _COMPARABILITY_FIELDS = (
     "encoding_version",
     "rust_source_sha256",
     "decision_limit",
+    "schedule",
 )
 
 __all__ = [
@@ -199,103 +198,6 @@ def student_t_critical_95(df: int) -> float:
 # Loading persisted runs and block CSVs
 
 
-def _run_series(
-    directory: Path,
-    plan: records.EvaluationPlan | arena.ArenaPlan,
-    *,
-    label: str,
-    policy_id: str,
-    policy_identities: Mapping[str, str],
-    games: Iterable[tuple[int, Sequence[str], Sequence[int]]],
-    matchup_mode: str,
-) -> DealSeries:
-    sums: dict[int, int] = defaultdict(int)
-    counts: dict[int, int] = defaultdict(int)
-    design: dict[int, list[tuple[str, ...]]] = defaultdict(list)
-    for seed, seats, scores in games:
-        if policy_id not in seats:
-            continue
-        # Normalize the policy being evaluated, not its opponents or seat roles.
-        design[seed].append(tuple(
-            "evaluated" if pid == policy_id else policy_identities[pid] for pid in seats
-        ))
-        for pid, score in zip(seats, scores):
-            if pid == policy_id:
-                sums[seed] += score
-                counts[seed] += 1
-
-    extension = plan.metadata["rust_runtime"].get("extension")
-    source_sha = None
-    if isinstance(extension, Mapping) and extension.get("source_complete") is not False:
-        digest = extension.get("source_sha256")
-        if isinstance(digest, str) and records._SHA256_RE.fullmatch(digest):
-            source_sha = digest
-    identity = policy_identities[policy_id]
-    is_arena = isinstance(plan, arena.ArenaPlan)
-    split = plan.metadata.get("split")
-    return DealSeries(
-        label=label,
-        seeds=tuple(counts),
-        block_means={seed: sums[seed] / count for seed, count in counts.items()},
-        block_sums=sums,
-        scores_per_block=counts,
-        seat_design={seed: tuple(sorted(tables)) for seed, tables in design.items()},
-        provenance={
-            "source_type": "arena_run" if is_arena else "compare_run",
-            "format": arena.ARENA_PLAN_FORMAT if is_arena else records.PLAN_FORMAT,
-            "directory": str(directory.resolve()),
-            "matchup_mode": matchup_mode,
-            "policy_id": policy_id,
-            "checkpoint_sha256": None if identity == arena.POLICY_KIND_TEACHER else identity,
-            "split": split if split in arena.VALID_SPLITS else None,
-            "split_algorithm": plan.metadata["split_algorithm"],
-            "encoding_version": plan.metadata["encoding_version"],
-            "rust_source_sha256": source_sha,
-            "decision_limit": plan.decision_limit,
-        },
-    )
-
-
-def _load_legacy_compare_series(
-    directory: Path,
-    raw_plan: Mapping[str, Any],
-    *,
-    label: str,
-    policy_id: str | None,
-) -> DealSeries:
-    plan = records.EvaluationPlan.from_dict(raw_plan)
-    if plan.neural_policy == plan.heuristic_policy:
-        raise AnalysisError(f"compare run {directory} uses the same ID for both policies")
-    identities = {
-        plan.neural_policy: plan.metadata["checkpoint"]["sha256"],
-        plan.heuristic_policy: arena.POLICY_KIND_TEACHER,
-    }
-    if policy_id is None:
-        policy_id = plan.neural_policy
-    elif policy_id not in identities:
-        aliases = {"neural": plan.neural_policy, "heuristic": plan.heuristic_policy}
-        policy_id = aliases.get(policy_id, policy_id)
-    if policy_id not in identities:
-        raise AnalysisError(
-            f"compare run {directory} does not contain policy {policy_id!r}; "
-            f"available: {sorted(identities)}"
-        )
-    game_records = records.read_records(
-        records.run_paths(directory).records, plan, require_complete=True
-    )
-    return _run_series(
-        directory, plan, label=label, policy_id=policy_id,
-        policy_identities=identities, matchup_mode="2v2",
-        games=(
-            (rec.seed, tuple(
-                plan.neural_policy if seat in rec.neural_seats else plan.heuristic_policy
-                for seat in range(SEAT_COUNT)
-            ), rec.scores)
-            for rec in game_records
-        ),
-    )
-
-
 def _resolve_arena_policy_id(
     plan: arena.ArenaPlan, directory: Path, policy_id: str | None
 ) -> str:
@@ -311,7 +213,7 @@ def _resolve_arena_policy_id(
     checkpoints = [
         pid
         for pid, entry in plan.policies.items()
-        if entry.get("kind") == arena.POLICY_KIND_CHECKPOINT
+        if entry["kind"] == arena.POLICY_KIND_CHECKPOINT
     ]
     if len(checkpoints) == 1:
         return checkpoints[0]
@@ -321,62 +223,73 @@ def _resolve_arena_policy_id(
     )
 
 
-def _load_arena_series(
-    directory: Path,
-    raw_plan: Mapping[str, Any],
-    *,
-    label: str,
-    policy_id: str | None,
-) -> DealSeries:
-    plan = arena.ArenaPlan.from_dict(raw_plan)
-    resolved_policy = _resolve_arena_policy_id(plan, directory, policy_id)
-    game_records = arena.read_arena_records(
-        records.run_paths(directory).records, plan, require_complete=True
-    )
-    return _run_series(
-        directory, plan, label=label, policy_id=resolved_policy,
-        policy_identities={
-            pid: entry["checkpoint"]["sha256"]
-            if entry["kind"] == arena.POLICY_KIND_CHECKPOINT else arena.POLICY_KIND_TEACHER
-            for pid, entry in plan.policies.items()
-        },
-        matchup_mode=plan.matchup["mode"],
-        games=((rec.seed, rec.seat_policies, rec.scores) for rec in game_records),
-    )
-
 def load_run_series(
     directory: Path | str,
     *,
     label: str | None = None,
     policy_id: str | None = None,
 ) -> DealSeries:
-    """Load one completed legacy ``compare`` or general Arena run as a DealSeries."""
+    """Load one completed Arena run as a DealSeries."""
 
     root = Path(directory)
     paths = records.run_paths(root)
     try:
         records._require_complete_run_state(paths.state)
-        raw_plan = records._read_plan_json(paths.plan)
+        plan = arena.read_arena_plan(paths.plan)
+        policy_id = _resolve_arena_policy_id(plan, root, policy_id)
+        games = arena.read_arena_records(paths.records, plan, require_complete=True)
     except records.RecordError as exc:
         raise AnalysisError(f"invalid run {root}: {exc}") from exc
-    if not isinstance(raw_plan, Mapping):
-        raise AnalysisError(f"plan {paths.plan} is not a JSON object")
 
-    series_label = root.name if label is None else label
-    fmt = raw_plan.get("format")
-    try:
-        if fmt == arena.ARENA_PLAN_FORMAT:
-            return _load_arena_series(
-                root, raw_plan, label=series_label, policy_id=policy_id
-            )
-        if fmt == records.PLAN_FORMAT:
-            return _load_legacy_compare_series(
-                root, raw_plan, label=series_label, policy_id=policy_id
-            )
-    except records.RecordError as exc:
-        raise AnalysisError(f"invalid run {root}: {exc}") from exc
-    raise AnalysisError(
-        f"unsupported plan format {fmt!r} in {paths.plan}"
+    identities = {
+        pid: entry["checkpoint"]["sha256"]
+        if entry["kind"] == arena.POLICY_KIND_CHECKPOINT else arena.POLICY_KIND_TEACHER
+        for pid, entry in plan.policies.items()
+    }
+    sums: dict[int, int] = defaultdict(int)
+    counts: dict[int, int] = defaultdict(int)
+    design: dict[int, list[tuple[str, ...]]] = defaultdict(list)
+    for game in games:
+        if policy_id not in game.seat_policies:
+            continue
+        # Normalize the policy being evaluated, not its opponents or seat roles.
+        design[game.seed].append(tuple(
+            "evaluated" if pid == policy_id else identities[pid]
+            for pid in game.seat_policies
+        ))
+        for pid, score in zip(game.seat_policies, game.scores):
+            if pid == policy_id:
+                sums[game.seed] += score
+                counts[game.seed] += 1
+
+    extension = plan.metadata["rust_runtime"].get("extension")
+    source_sha = None
+    if isinstance(extension, Mapping) and extension.get("source_complete") is not False:
+        digest = extension.get("source_sha256")
+        if isinstance(digest, str) and records._SHA256_RE.fullmatch(digest):
+            source_sha = digest
+    identity = identities[policy_id]
+    return DealSeries(
+        label=root.name if label is None else label,
+        seeds=tuple(counts),
+        block_means={seed: sums[seed] / count for seed, count in counts.items()},
+        block_sums=sums,
+        scores_per_block=counts,
+        seat_design={seed: tuple(sorted(tables)) for seed, tables in design.items()},
+        provenance={
+            "source_type": "arena_run",
+            "format": arena.ARENA_PLAN_FORMAT,
+            "directory": str(root.resolve()),
+            "matchup_mode": plan.matchup["mode"],
+            "policy_id": policy_id,
+            "checkpoint_sha256": None if identity == arena.POLICY_KIND_TEACHER else identity,
+            "split": plan.metadata["split"],
+            "split_algorithm": plan.metadata["split_algorithm"],
+            "encoding_version": plan.metadata["encoding_version"],
+            "rust_source_sha256": source_sha,
+            "decision_limit": plan.decision_limit,
+            "schedule": plan.metadata["schedule"],
+        },
     )
 
 

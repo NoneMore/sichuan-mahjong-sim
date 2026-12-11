@@ -34,11 +34,8 @@ class FiniteChecks:
             finite = finite | ~mask
         self._checks.append((finite.all(), message))
 
-    def flags(self) -> Tensor:
-        return torch.stack([flag for flag, _ in self._checks])
-
     def validate(self) -> None:
-        flags = self.flags()
+        flags = torch.stack([flag for flag, _ in self._checks])
         if not bool(flags.all()):
             for (_, message), ok in zip(self._checks, flags.tolist(), strict=True):
                 if not ok:
@@ -54,15 +51,12 @@ class Critic(nn.Module):
         )
 
     def forward(self, states: Tensor, *, checks: FiniteChecks | None = None) -> Tensor:
-        values = self._value_from_encoded(self.state_encoder(states))
+        values = self.head(self.state_encoder(states)).squeeze(-1)
         if checks is None:
             require_finite(values, "Critic values")
         else:
             checks.add(values, "Critic values must be finite")
         return values
-
-    def _value_from_encoded(self, encoded: Tensor) -> Tensor:
-        return self.head(encoded).squeeze(-1)
 
 
 def frozen(actor: CandidatePolicy) -> CandidatePolicy:

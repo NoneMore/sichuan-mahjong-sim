@@ -17,7 +17,7 @@ from inspect import (
 from itertools import islice
 from operator import index as integer_index
 from sys import modules
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ._terminal import SEAT_COUNT, U64_MAX, is_int, validate_settlement
 
@@ -401,7 +401,6 @@ def execute_games(
     batch_size: int = DEFAULT_BATCH_SIZE,
     concurrent_games: int = DEFAULT_CONCURRENT_GAMES,
     decision_limit: int | None = None,
-    schedule: Literal["lockstep", "fast_forward"] = "lockstep",
     on_decision: Callable[[AcceptedDecision], None] | None = None,
     on_selector_decision: Callable[[AcceptedDecision], None] | None = None,
     on_terminal: Callable[[GameResult], None] | None = None,
@@ -409,25 +408,15 @@ def execute_games(
     diagnostics: bool = False,
     env_factory: Callable[..., Any] | None = None,
 ) -> ExecutionResult:
-    """Execute one plan synchronously, returning only validated completed games.
+    """Execute one plan synchronously using fast-forward scheduling.
 
-    Callbacks run after acceptance and before refill. A failure raises
-    :class:`ExecutionError`. Steps and callback effects already accepted remain
-    in effect. Keep policies stable for the run and callbacks non-reentrant.
-    With ``fast_forward``, forced and native Teacher turns run between rounds
-    of ordinary selector decisions instead of occupying round slots. When
-    ``on_decision`` and ``trace`` are omitted on the native ``Env``, forced and
-    native Teacher progression runs inside Rust without feature encoding or
-    NumPy allocation; pass ``on_selector_decision`` to observe only accepted
-    non-forced selector decisions.
-    ``env_factory`` supplies a trusted Env-compatible test double when needed.
+    Forced and native Teacher turns run between rounds of ordinary selector
+    decisions. When ``on_decision`` and ``trace`` are omitted on the native
+    ``Env``, forced and native Teacher progression runs inside Rust without
+    feature encoding or NumPy allocation; pass ``on_selector_decision`` to
+    observe only accepted non-forced selector decisions.
     """
 
-    if not isinstance(schedule, str) or schedule not in ("lockstep", "fast_forward"):
-        raise ExecutionError(
-            f"invalid schedule {schedule!r}; expected lockstep or fast_forward"
-        )
-    fast_forward = schedule == "fast_forward"
     plan, registry = _validate_inputs(
         specs,
         policies,
@@ -456,7 +445,7 @@ def execute_games(
 
         if not isinstance(teacher_cache, TeacherCache):
             raise ExecutionError("teacher_cache must be a TeacherCache")
-    native_fast_forward = fast_forward and native_env and not trace and on_decision is None
+    native_fast_forward = native_env and not trace and on_decision is None
     if env_factory is None:
         from . import Env
 
@@ -564,10 +553,6 @@ def execute_games(
 
     advance = advance_native if native_fast_forward else advance_python
     while next_game < len(plan) or running:
-        if not fast_forward:
-            # Check survivors before creating any replacement handles.
-            for game in running:
-                check_limit(game)
         while next_game < len(plan) and len(running) < concurrent_games:
             spec = plan[next_game]
             teacher_mask = None
@@ -581,19 +566,15 @@ def execute_games(
                 spec, env_factory, decision_limit, trace, stats, teacher_mask=teacher_mask
             )
             next_game += 1
-            if not fast_forward or advance(game):
+            if advance(game):
                 running.append(game)
 
         if not running:
             break  # Refill exhausted an entirely forced/Teacher plan.
-        _select_round(
-            running, registry, teachers, teacher_cache, batch_size, stats,
-            selector_only=fast_forward,
-        )
+        _select_round(running, registry, batch_size, stats)
         # Commit the entire validated round and notify observers before advancing.
         running = [game for game in running if step(game)]
-        if fast_forward:
-            running = [game for game in running if advance(game)]
+        running = [game for game in running if advance(game)]
 
     total = time.perf_counter() - started if stats is not None else 0.0
     ordered = tuple(results[spec.game_id] for spec in plan)
@@ -739,36 +720,19 @@ def _start_game(
 def _select_round(
     running: list[_RunningGame],
     registry: Mapping[str, Selector | NativeTeacher],
-    teachers: set[str],
-    cache: TeacherCache | None,
     batch_size: int,
     stats: _RunStats | None,
-    *,
-    selector_only: bool,
 ) -> None:
-    teacher_groups: defaultdict[str, list[_RunningGame]] = defaultdict(list)
     selector_groups: defaultdict[str, list[_RunningGame]] = defaultdict(list)
     for game in running:
-        groups = (
-            teacher_groups
-            if not selector_only and game.policy_id in teachers
-            else selector_groups
-        )
-        groups[game.policy_id].append(game)
+        selector_groups[game.policy_id].append(game)
 
-    for policy, group in teacher_groups.items():
-        selection = stats.selections[policy] if stats is not None else None
-        for game in group:
-            if game.count > FORCED_CANDIDATE_COUNT:
-                _query_teacher(game, cache, selection)
     for policy, group in selector_groups.items():
         selection = stats.selections[policy] if stats is not None else None
         selector = registry[policy]
         assert not isinstance(selector, NativeTeacher)
         for offset in range(0, len(group), batch_size):
             batch = group[offset : offset + batch_size]
-            if not selector_only:
-                batch = [game for game in batch if game.count > FORCED_CANDIDATE_COUNT]
             if batch:
                 _select_batch(batch, selector, selection)
 

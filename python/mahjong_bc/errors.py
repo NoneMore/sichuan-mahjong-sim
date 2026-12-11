@@ -6,20 +6,12 @@ class MahjongBCError(Exception):
 
 
 class ConfigurationError(MahjongBCError, ValueError):
-    """A dataset identity or package configuration is invalid."""
+    """A model or device configuration is invalid."""
 
 
 class DataError(MahjongBCError, ValueError):
-    """A dataset batch or array layout violates the shared contract."""
-
-
-class CacheContractError(MahjongBCError):
-    """The prepared NumPy cache cannot be consumed under this contract."""
+    """A decision input or tensor layout violates the shared contract."""
 
 
 class CheckpointError(MahjongBCError):
     """A policy checkpoint is corrupt, incompatible, or not supported here."""
-
-
-class ResumeError(MahjongBCError, ValueError):
-    """A recovery checkpoint does not match the requested run identity."""

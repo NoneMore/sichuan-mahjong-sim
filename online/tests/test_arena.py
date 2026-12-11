@@ -133,32 +133,9 @@ def test_parse_seeds_file_supports_comments_and_rejects_duplicates(tmp_path):
         arena.parse_seeds_file(dup_path)
 
 
-# ---------------------------------------------------------------------------
-# Parity with legacy `mahjong-eval compare`
-
-
-def test_arena_2v2_matches_legacy_compare_exactly(checkpoints, val_seeds, tmp_path, capsys):
+def test_arena_2v2_runs_and_recomputes_summary(checkpoints, val_seeds, tmp_path, capsys):
     seed_arg = ",".join(str(s) for s in val_seeds)
-    compare_out = tmp_path / "compare-run"
     arena_out = tmp_path / "arena-run"
-
-    code_cmp = cli.main(
-        [
-            "compare",
-            "--checkpoint",
-            str(checkpoints["a"]),
-            "--split",
-            "validation",
-            "--seeds",
-            seed_arg,
-            "--teacher-cache-bytes",
-            "0",
-            "--out",
-            str(compare_out),
-        ]
-    )
-    assert code_cmp == 0, capsys.readouterr().err
-    cmp_payload = json.loads(capsys.readouterr().out)
 
     code_arena = cli.main(
         [
@@ -181,44 +158,12 @@ def test_arena_2v2_matches_legacy_compare_exactly(checkpoints, val_seeds, tmp_pa
     )
     assert code_arena == 0, capsys.readouterr().err
     arena_payload = json.loads(capsys.readouterr().out)
-
-    cmp_summary = cmp_payload["result"]
     arena_summary = arena_payload["result"]
-
+    assert arena_summary["games"] == len(val_seeds) * 6
     assert arena_summary["policies"]["neural"]["deal_mean"] == pytest.approx(
-        cmp_summary["neural_mean"], abs=1e-12
+        -arena_summary["policies"]["teacher"]["deal_mean"], abs=1e-12
     )
-    assert arena_summary["policies"]["neural"]["deal_se"] == pytest.approx(
-        cmp_summary["neural_mean_se"], abs=1e-12
-    )
-    assert arena_summary["policies"]["teacher"]["deal_mean"] == pytest.approx(
-        cmp_summary["heuristic_mean"], abs=1e-12
-    )
-    assert arena_summary["pairwise"][0]["mean_diff"] == pytest.approx(
-        cmp_summary["delta"], abs=1e-12
-    )
-    assert arena_summary["pairwise"][0]["deal_se"] == pytest.approx(
-        cmp_summary["delta_se"], abs=1e-12
-    )
-
-    # Every individual game terminal record matches score-for-score.
-    cmp_plan = records.read_plan(records.run_paths(compare_out).plan)
-    cmp_recs = records.read_records(
-        records.run_paths(compare_out).records, cmp_plan, require_complete=True
-    )
-    arena_plan = arena.read_arena_plan(records.run_paths(arena_out).plan)
-    arena_recs = arena.read_arena_records(
-        records.run_paths(arena_out).records, arena_plan, require_complete=True
-    )
-    assert len(cmp_recs) == len(arena_recs) == len(val_seeds) * 6
-    by_key_cmp = {(r.seed, r.neural_seats): r for r in cmp_recs}
-    for r in arena_recs:
-        neural_seats = tuple(i for i, p in enumerate(r.seat_policies) if p == "neural")
-        matched = by_key_cmp[(r.seed, neural_seats)]
-        assert r.scores == matched.scores
-        assert r.winners == matched.winners
-        assert r.end_reason == matched.end_reason
-        assert r.decisions == matched.decisions
+    assert arena.summarize_arena_run(arena_out) == arena_summary
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +322,11 @@ def test_arena_finalizes_from_records_and_cost_failure_stays_incomplete(
     good_out = tmp_path / "arena-ok"
     assert cli.main([*args, str(good_out)]) == 0, capsys.readouterr().err
     original = json.loads(capsys.readouterr().out)["result"]
-    records.run_paths(good_out).summary.unlink()
+    good_paths = records.run_paths(good_out)
+    good_paths.summary.unlink()
+    historical = json.loads(good_paths.plan.read_text(encoding="utf-8"))
+    historical["metadata"]["schedule"] = "lockstep"
+    good_paths.plan.write_text(json.dumps(historical), encoding="utf-8")
     assert cli.main(["finalize", str(good_out)]) == 0
     assert json.loads(capsys.readouterr().out)["result"] == original
 

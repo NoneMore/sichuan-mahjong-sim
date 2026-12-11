@@ -131,12 +131,10 @@ def test_rl_baseline_v1_statistical_regression():
 
 
 # ---------------------------------------------------------------------------
-# Cross-run CLI analysis across legacy compare + general Arena runs
+# Cross-run CLI analysis across Arena runs
 
 
-def test_analyze_cli_pairs_legacy_compare_and_arena_runs_into_panel(
-    tmp_path, capsys
-):
+def test_analyze_cli_pairs_arena_runs_into_panel(tmp_path, capsys):
     seeds = _first_seeds("validation", 2)
     seed_arg = ",".join(str(s) for s in seeds)
 
@@ -151,14 +149,18 @@ def test_analyze_cli_pairs_legacy_compare_and_arena_runs_into_panel(
         for name, model_seed in (("bc", 3), ("s7", 7), ("s17", 17))
     }
 
-    # Baseline produced by legacy `mahjong-eval compare`.
+    # Baseline produced by `mahjong-eval arena` (2v2 vs teacher).
     bc_dir = tmp_path / "run-bc"
     assert (
         cli.main(
             [
-                "compare",
-                "--checkpoint",
-                str(ckpts["bc"]),
+                "arena",
+                "--policy",
+                f"bc=checkpoint:{ckpts['bc']}",
+                "--policy",
+                "teacher=native_teacher",
+                "--matchup",
+                "2v2",
                 "--split",
                 "validation",
                 "--seeds",
