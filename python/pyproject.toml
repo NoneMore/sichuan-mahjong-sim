@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mahjong-bc"
 version = "0.1.0"
-description = "Offline behavior-cloning datasets, training, and policy checkpoints for Sichuan mahjong"
+description = "Shared candidate policy models, masked selection primitives, and v3 checkpoint I/O for Sichuan mahjong"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -16,16 +16,10 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
-[project.scripts]
-mahjong-bc = "mahjong_bc.cli:main"
-
 [tool.setuptools]
 packages = ["mahjong_bc"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra -m 'not cuda_diagnostic'"
-markers = [
-    "cuda_diagnostic: opt-in, hardware-dependent CUDA scheduling diagnostics",
-]
+addopts = "-ra"
 filterwarnings = ["error::DeprecationWarning:mahjong_bc.*"]

@@ -1,9 +1,4 @@
-"""Frozen encoding, cache, policy, and checkpoint constants.
-
-The encoding and split constants mirror the Rust neural crate. A change to any
-of them requires a matching version change on both sides; this package rejects
-caches or checkpoints that declare an unsupported version.
-"""
+"""Frozen encoding, policy, and checkpoint constants."""
 
 #: Decision encoding version implemented by ``sichuan-mahjong-neural``.
 ENCODING_VERSION = 1
@@ -48,20 +43,10 @@ ACTION_KIND_NAMES = (
 #: Candidate count of a forced decision.
 FORCED_CANDIDATE_COUNT = 1
 
-#: Prepared cache manifest format.
-DATASET_FORMAT = "mahjong-bc-dataset"
-
-#: Prepared cache preparation-format and preparation versions.
-PREPARATION_FORMAT_VERSION = 1
-PREPARATION_VERSION = 1
-
-#: Seed split algorithm recorded by the prepared cache.
+#: Seed split algorithm implemented by ``sichuan-mahjong-neural``.
 SPLIT_ALGORITHM = "seed-sha256-80-10-10-v1"
 
-#: Checkpoint container format. Format 3 adds a recoverable epoch-boundary
-#: ``training`` payload to the format 2 policy container. Format 2 checkpoints
-#: (reserved ``training: null``) remain readable for evaluation but cannot be
-#: resumed.
+#: Checkpoint container format version.
 CHECKPOINT_FORMAT_VERSION = 3
 
 #: Flat MLP candidate-scoring serialization format.
@@ -70,10 +55,10 @@ MODEL_FORMAT_VERSION = 1
 #: Suit/rank residual candidate-scoring serialization format.
 SUIT_RANK_RESNET_MODEL_FORMAT_VERSION = 2
 
-#: Dataset split names accepted by this package.
+#: Split names accepted by evaluation and training.
 SPLIT_NAMES = ("train", "validation", "test")
 
-#: Checkpoint role names written by this package.
+#: Checkpoint role names.
 ROLE_POLICY = "policy"
 ROLE_BEST = "best"
 ROLE_LAST = "last"

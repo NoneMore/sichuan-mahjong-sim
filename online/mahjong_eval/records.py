@@ -757,6 +757,8 @@ def training_provenance(loaded: Any) -> dict[str, Any] | None:
     state = loaded.training
     if state is None:
         return None
+    if isinstance(state, Mapping):
+        return dict(state)
     return {
         "training_config": state.training_config.to_dict(),
         "train_dataset_identity": state.train_dataset_identity.to_dict(),

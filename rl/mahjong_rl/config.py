@@ -10,7 +10,7 @@ from typing import Literal
 
 import mahjong_eval
 import torch
-from mahjong_bc.train import resolve_device
+from mahjong_bc import resolve_device
 
 U64_MAX = 2**64 - 1
 MODES = ("4N", "2N2P", "2N2T")

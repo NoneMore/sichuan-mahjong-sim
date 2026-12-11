@@ -25,7 +25,7 @@ from mahjong_bc.constants import (
 from mahjong_bc.data import DecisionInputs, pad_decision_inputs
 from mahjong_bc.errors import CheckpointError, ConfigurationError, DataError
 from mahjong_bc.policy import greedy_indices, sample_indices
-from mahjong_bc.train import resolve_device
+from mahjong_bc import resolve_device
 from torch import Tensor
 
 from .execution import DecisionRequest
