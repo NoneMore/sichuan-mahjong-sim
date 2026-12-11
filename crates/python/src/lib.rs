@@ -8,7 +8,7 @@
 //!
 //! The crate is built as the `mahjong_eval._native` extension by the online
 //! package and is deliberately outside the root Cargo workspace, so ordinary
-//! core, collector, and neural builds do not resolve or link Python.
+//! core and neural builds do not resolve or link Python.
 
 #![forbid(unsafe_code)]
 
@@ -17,8 +17,7 @@ use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList};
 use sichuan_mahjong_neural::collection::{
-    build_info, environment_info, seed_split as rust_seed_split, split_bucket as rust_split_bucket,
-    stage_id,
+    seed_split as rust_seed_split, split_bucket as rust_split_bucket, stage_id,
 };
 use sichuan_mahjong_neural::encoding::{
     canonicalize, encode, ACTION_WIDTH, ENCODING_VERSION, STATE_WIDTH,
@@ -205,101 +204,52 @@ fn seed_split(seed: u64) -> &'static str {
 /// Compile-time source identity for the executing extension.
 ///
 /// `extension` covers this binding crate plus the simulator core and neural
-/// encoder source trees. `neural` is that crate's own collection build
-/// provenance, retained separately so it cannot be mistaken for the complete
-/// extension-scoped identity. The content hash is computed from build-time
-/// files, not from the caller's current directory.
+/// encoder source trees. The content hash is computed from build-time files,
+/// not from the caller's current directory.
 #[pyfunction]
 fn compiled_source(py: Python<'_>) -> PyResult<Py<PyAny>> {
     let root = PyDict::new(py);
     root.set_item("format", "mahjong-eval-compiled-source-v1")?;
     root.set_item("extension", extension_build_dict(py)?)?;
-    root.set_item("neural", neural_build_dict(py)?)?;
     root.set_item("environment", environment_dict(py)?)?;
     root.set_item("encoding_version", ENCODING_VERSION)?;
     Ok(root.into_any().unbind())
 }
 
-fn optional_env(value: Option<&'static str>) -> Option<&'static str> {
-    value.filter(|value| !value.is_empty())
-}
-
 fn extension_build_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
+    let nonempty = |value: &'static str| (!value.is_empty()).then_some(value);
     let dict = PyDict::new(py);
     dict.set_item("package_version", env!("CARGO_PKG_VERSION"))?;
-    dict.set_item("git_commit", optional_env(option_env!("EXT_GIT_COMMIT")))?;
-    dict.set_item(
-        "git_available",
-        option_env!("EXT_GIT_AVAILABLE") == Some("1"),
-    )?;
-    dict.set_item("git_dirty", option_env!("EXT_GIT_DIRTY") != Some("0"))?;
-    dict.set_item(
-        "source_sha256",
-        option_env!("EXT_SOURCE_SHA256").unwrap_or(""),
-    )?;
-    dict.set_item(
-        "source_identity",
-        option_env!("EXT_SOURCE_IDENTITY").unwrap_or(""),
-    )?;
-    let scope: Vec<&str> = option_env!("EXT_SOURCE_SCOPE")
-        .unwrap_or("")
-        .split('+')
-        .filter(|value| !value.is_empty())
-        .collect();
+    dict.set_item("git_commit", nonempty(env!("EXT_GIT_COMMIT")))?;
+    dict.set_item("git_available", env!("EXT_GIT_AVAILABLE") == "1")?;
+    dict.set_item("git_dirty", env!("EXT_GIT_DIRTY") == "1")?;
+    dict.set_item("source_sha256", env!("EXT_SOURCE_SHA256"))?;
+    dict.set_item("source_identity", env!("EXT_SOURCE_IDENTITY"))?;
+    let scope: Vec<_> = env!("EXT_SOURCE_SCOPE").split('+').collect();
     dict.set_item("source_scope", scope)?;
-    let files: Vec<&str> = option_env!("EXT_SOURCE_FILES")
-        .unwrap_or("")
-        .split(';')
-        .filter(|value| !value.is_empty())
-        .collect();
+    let files: Vec<_> = env!("EXT_SOURCE_FILES").split_terminator(';').collect();
     dict.set_item("source_files", files)?;
-    dict.set_item(
-        "source_complete",
-        option_env!("EXT_SOURCE_COMPLETE") == Some("1"),
-    )?;
-    dict.set_item(
-        "rustc_version",
-        optional_env(option_env!("EXT_RUSTC_VERSION")),
-    )?;
-    dict.set_item(
-        "profile",
-        option_env!("EXT_BUILD_PROFILE").unwrap_or("unknown"),
-    )?;
-    dict.set_item(
-        "opt_level",
-        option_env!("EXT_BUILD_OPT_LEVEL").unwrap_or("unknown"),
-    )?;
-    dict.set_item(
-        "target",
-        option_env!("EXT_BUILD_TARGET").unwrap_or("unknown"),
-    )?;
+    dict.set_item("source_complete", env!("EXT_SOURCE_COMPLETE") == "1")?;
+    dict.set_item("rustc_version", nonempty(env!("EXT_RUSTC_VERSION")))?;
+    dict.set_item("profile", env!("EXT_BUILD_PROFILE"))?;
+    dict.set_item("opt_level", env!("EXT_BUILD_OPT_LEVEL"))?;
+    dict.set_item("target", env!("EXT_BUILD_TARGET"))?;
     dict.set_item("debug_assertions", cfg!(debug_assertions))?;
     Ok(dict.unbind())
 }
 
-fn neural_build_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    let info = build_info();
-    let dict = PyDict::new(py);
-    dict.set_item("package_version", info.package_version)?;
-    dict.set_item("git_commit", info.git_commit)?;
-    dict.set_item("git_available", info.git_available)?;
-    dict.set_item("git_dirty", info.git_dirty)?;
-    dict.set_item("rustc_version", info.rustc_version)?;
-    dict.set_item("profile", info.profile)?;
-    dict.set_item("opt_level", info.opt_level)?;
-    dict.set_item("target", info.target)?;
-    dict.set_item("debug_assertions", info.debug_assertions)?;
-    Ok(dict.unbind())
-}
-
 fn environment_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    let info = environment_info();
     let dict = PyDict::new(py);
-    dict.set_item("os", info.os)?;
-    dict.set_item("arch", info.arch)?;
-    dict.set_item("family", info.family)?;
-    dict.set_item("available_parallelism", info.available_parallelism)?;
-    dict.set_item("pointer_width", info.pointer_width)?;
+    dict.set_item("os", std::env::consts::OS)?;
+    dict.set_item("arch", std::env::consts::ARCH)?;
+    dict.set_item("family", std::env::consts::FAMILY)?;
+    dict.set_item(
+        "available_parallelism",
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1),
+    )?;
+    dict.set_item("pointer_width", usize::BITS)?;
     Ok(dict.unbind())
 }
 

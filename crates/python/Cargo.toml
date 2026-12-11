@@ -35,6 +35,6 @@ sha2 = "=0.10.9"
 serde_json = "=1.0.151"
 sha2 = "=0.10.9"
 
-# The extension is intentionally outside the root workspace: ordinary core,
-# collector, and neural builds never resolve or link Python.
+# The extension is intentionally outside the root workspace: ordinary core and
+# neural builds never resolve or link Python.
 [workspace]

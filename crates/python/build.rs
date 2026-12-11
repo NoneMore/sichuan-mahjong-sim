@@ -1,8 +1,7 @@
 //! Captures extension-scoped source identity at compile time.
 //!
 //! The online extension combines its own binding crate, the simulator core, and
-//! the neural encoder. The neural crate's collection provenance covers only the
-//! build of that crate, so this build script records a second, extension-scoped
+//! the neural encoder. This build script records the extension-scoped source
 //! identity: the full Git commit and dirty flag when Git is available, plus a
 //! SHA-256 content hash over the sorted relative paths and bytes of every
 //! source, manifest, and lockfile that contributes to the extension.
@@ -18,13 +17,18 @@ use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
-/// Relative source scopes included in the content identity.
 const SOURCE_SCOPE: [&str; 3] = ["crates/python", "src", "crates/neural"];
+const SOURCE_DIRS: [&str; 3] = ["crates/python/src", "src", "crates/neural/src"];
+const REQUIRED_FILES: [&str; 6] = [
+    "crates/python/Cargo.toml",
+    "crates/python/Cargo.lock",
+    "crates/python/build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/neural/Cargo.toml",
+];
 
 fn main() {
-    watch_build_inputs();
-    watch_git_metadata();
-
     let manifest = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"),
     );
@@ -34,11 +38,17 @@ fn main() {
         .expect("extension crate lives two levels below the repository root")
         .to_path_buf();
 
-    let mut files = Vec::new();
+    for relative in REQUIRED_FILES.into_iter().chain(SOURCE_DIRS) {
+        println!("cargo:rerun-if-changed={}", root.join(relative).display());
+    }
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    watch_git_metadata();
+
+    let mut files = REQUIRED_FILES.map(str::to_owned).to_vec();
     let mut complete = true;
-    collect_extension_files(&root, &mut files, &mut complete);
-    collect_core_files(&root, &mut files, &mut complete);
-    collect_neural_files(&root, &mut files, &mut complete);
+    for directory in SOURCE_DIRS {
+        collect_tree(&root, directory, &mut files, &mut complete);
+    }
     files.sort();
 
     let mut hasher = Sha256::new();
@@ -57,14 +67,15 @@ fn main() {
             Err(_) => complete = false,
         }
     }
-    emit("EXT_SOURCE_SHA256", &hex(&hasher.finalize()));
+    let scope = SOURCE_SCOPE.join("+");
+    emit("EXT_SOURCE_SHA256", &format!("{:x}", hasher.finalize()));
     emit("EXT_SOURCE_FILES", &listed);
     emit("EXT_SOURCE_COMPLETE", if complete { "1" } else { "0" });
     emit(
         "EXT_SOURCE_IDENTITY",
-        &format!("sha256-paths-bytes-v1:{}", SOURCE_SCOPE.join("+")),
+        &format!("sha256-paths-bytes-v1:{scope}"),
     );
-    emit("EXT_SOURCE_SCOPE", &SOURCE_SCOPE.join("+"));
+    emit("EXT_SOURCE_SCOPE", &scope);
 
     // A source distribution may be unpacked inside an unrelated checkout.
     // Its content hash is valid, but that outer repository is not its source.
@@ -120,64 +131,8 @@ fn main() {
         "EXT_BUILD_TARGET",
         &std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned()),
     );
-    emit(
-        "EXT_BUILD_DEBUG",
-        &std::env::var("DEBUG").unwrap_or_else(|_| "unknown".to_owned()),
-    );
 }
 
-fn watch_build_inputs() {
-    for relative in [
-        "src",
-        "Cargo.toml",
-        "Cargo.lock",
-        "build.rs",
-        "../../src",
-        "../../Cargo.toml",
-        "../../Cargo.lock",
-        "../neural/src",
-        "../neural/Cargo.toml",
-        "../neural/build.rs",
-    ] {
-        println!("cargo:rerun-if-changed={relative}");
-    }
-    println!("cargo:rerun-if-env-changed=RUSTC");
-}
-
-fn collect_extension_files(root: &Path, out: &mut Vec<String>, complete: &mut bool) {
-    for relative in [
-        "crates/python/Cargo.toml",
-        "crates/python/Cargo.lock",
-        "crates/python/build.rs",
-    ] {
-        push_required(root, relative, out, complete);
-    }
-    collect_tree(root, "crates/python/src", out, complete);
-}
-
-fn collect_core_files(root: &Path, out: &mut Vec<String>, complete: &mut bool) {
-    for relative in ["Cargo.toml", "Cargo.lock"] {
-        push_required(root, relative, out, complete);
-    }
-    collect_tree(root, "src", out, complete);
-}
-
-fn collect_neural_files(root: &Path, out: &mut Vec<String>, complete: &mut bool) {
-    for relative in ["crates/neural/Cargo.toml", "crates/neural/build.rs"] {
-        push_required(root, relative, out, complete);
-    }
-    collect_tree(root, "crates/neural/src", out, complete);
-}
-
-fn push_required(root: &Path, relative: &str, out: &mut Vec<String>, complete: &mut bool) {
-    if root.join(relative).is_file() {
-        out.push(relative.to_owned());
-    } else {
-        *complete = false;
-    }
-}
-
-/// Adds every Rust file below `relative_dir` in deterministic path order.
 fn collect_tree(root: &Path, relative_dir: &str, out: &mut Vec<String>, complete: &mut bool) {
     let directory = root.join(relative_dir);
     let entries = match fs::read_dir(&directory) {
@@ -198,29 +153,15 @@ fn collect_tree(root: &Path, relative_dir: &str, out: &mut Vec<String>, complete
             continue;
         };
         if path.is_dir() {
-            let child = format!("{relative_dir}/{name}");
-            collect_tree(root, &child, out, complete);
+            collect_tree(root, &format!("{relative_dir}/{name}"), out, complete);
         } else if path.extension().and_then(|value| value.to_str()) == Some("rs") {
-            let Ok(relative) = path.strip_prefix(root) else {
-                *complete = false;
-                continue;
-            };
-            let text = relative.to_string_lossy().replace('\\', "/");
-            out.push(text);
+            out.push(format!("{relative_dir}/{name}"));
         }
     }
 }
 
 fn emit(key: &str, value: &str) {
     println!("cargo:rustc-env={key}={value}");
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
 }
 
 fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {

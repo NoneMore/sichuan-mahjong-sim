@@ -116,7 +116,7 @@ class NativeTeacher:
 
 @dataclass(frozen=True, slots=True)
 class _SynchronizedSelector:
-    """Preserve the legacy CUDA timing boundary around a comparison batch."""
+    """Synchronize CUDA around a selector batch for accurate timing."""
 
     select: Callable[[Sequence[DecisionRequest]], Sequence[int]]
     synchronize: Callable[[], None]

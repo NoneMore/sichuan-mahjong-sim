@@ -103,10 +103,9 @@ immutable v3 opponents beginning at P0.
 
 `resume` checks the resolved configuration, device, source identity, active
 snapshots, history boundary, and cursors before discarding any uncommitted tail.
-Use the same runtime for reproducible replay: dependency and hardware details
-are recorded but not required to match. Runs made before the eager PPO
-refactor need their original runtime to resume. Run
-`mahjong-rl verify-history --run-dir runs/rl` to check the entire committed
+Keep the original runtime to resume after Python or native source changes.
+Dependency and hardware details are recorded but need not match.
+`mahjong-rl verify-history --run-dir runs/rl` checks the entire committed
 diagnostics chain and every game shard.
 
 For local verification, run `python -m pytest rl/tests`.
