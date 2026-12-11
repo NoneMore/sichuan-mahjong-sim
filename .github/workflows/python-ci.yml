@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   cpu:
-    name: Offline BC loader / training / CPU tests
+    name: Policy and checkpoint / CPU tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -29,13 +29,13 @@ jobs:
         run: |
           .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           .venv/bin/python -m pip install -e './python[dev]'
-      - name: Run dataset loader, policy, training and CLI tests
+      - name: Run policy and checkpoint tests
         run: .venv/bin/python -m pytest python/tests
       - name: Check Colab deployment and recovery contracts
         run: .venv/bin/python -m unittest discover -s colab
 
   online:
-    name: Native environment / online comparison / CPU tests
+    name: Native environment / Arena and PPO / CPU tests
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -53,7 +53,7 @@ jobs:
         run: |
           python3 --version
           python3 -m venv .venv
-      - name: Install CPU dependencies and offline policy package
+      - name: Install CPU dependencies and shared policy package
         run: |
           .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           .venv/bin/python -m pip install -e './python[dev]' 'numpy>=2' 'maturin>=1.16,<2'

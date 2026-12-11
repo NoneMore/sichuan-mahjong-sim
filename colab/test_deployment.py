@@ -21,21 +21,22 @@ class DeploymentTest(unittest.TestCase):
         self.content.mkdir()
         self.drive = self.root / "drive"
         self.drive.mkdir()
-        self.system_bin = self.root / "bin"
-        self.system_bin.mkdir()
         self.runtime = self.content / ".mahjong-runtime.tar.gz"
         self.state = self.content / "mahjong-state.tar.gz"
         self.enterContext(patch.multiple(
-            bootstrap, CONTENT=self.content, BIN=self.content / "bin", SYSTEM_BIN=self.system_bin,
+            bootstrap, CONTENT=self.content,
             REPO_DIR=self.content / "sichuan-mahjong-sim", DRIVE_MOUNT=self.drive, DRIVE=self.drive,
             LOCAL=self.content / bootstrap.ASSET, RUNTIME=self.runtime, STATE=self.state, TAG="auto",
         ))
         self.enterContext(patch.dict(os.environ, {}, clear=True))
 
-    def bundle(self, archive, commit):
+    def legacy_bundle(self, archive, commit):
         with tempfile.TemporaryDirectory(dir=self.root) as work, tarfile.open(archive, "w:gz") as tar:
             files = {}
-            for name in [*bootstrap.BINARIES, *(f"wheels/{pkg}-1-py3-none-any.whl" for pkg in bootstrap.PACKAGES)]:
+            names = ["bin/bc-collect", "bin/bc-prepare"]
+            names.extend(f"wheels/{pkg}-1-py3-none-any.whl"
+                         for pkg in ("mahjong_bc", "mahjong_eval", "mahjong_rl"))
+            for name in names:
                 data = Path(work) / Path(name).name
                 data.write_text(name, encoding="utf-8")
                 files[name] = {"sha256": bootstrap.digest(data)}
@@ -50,7 +51,7 @@ class DeploymentTest(unittest.TestCase):
     def test_offline_snapshot_restores_original_bundle_and_run(self):
         commit = "1" * 40
         original = self.root / "original.tar.gz"
-        manifest = self.bundle(original, commit)
+        manifest = self.legacy_bundle(original, commit)
         cached = bootstrap.cache_path(f"prebuilt-{commit[:12]}")
         cached.parent.mkdir()
         cached.write_bytes(b"interrupted download")

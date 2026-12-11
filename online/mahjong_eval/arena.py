@@ -2,8 +2,7 @@
 
 Reuses :func:`mahjong_eval.execution.execute_games` as the sole execution kernel
 and shares the crash-safe run-state / JSONL streaming lifecycle from
-:mod:`mahjong_eval.records`. Existing 2N2T ``mahjong-eval compare`` artifacts
-remain untouched.
+:mod:`mahjong_eval.records`.
 """
 
 from __future__ import annotations
@@ -11,13 +10,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import itertools
+import json
 import math
 import re
 import statistics
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any
 
 from . import execution, records
 from ._terminal import SEAT_COUNT, U64_MAX, validate_settlement
@@ -44,7 +44,6 @@ MATCHUP_MODES = (
     "custom",
 )
 VALID_SPLITS = ("validation", "test")
-VALID_SCHEDULES = ("fast_forward",)
 DEFAULT_ARENA_SCHEDULE = "fast_forward"
 
 Z_95 = 1.96
@@ -108,12 +107,11 @@ __all__ = [
     "ArenaError",
     "ArenaPlan",
     "ArenaRecord",
-    "ArenaRecordWriter",
     "ArenaRunResult",
     "PolicySpec",
     "build_matchup",
     "compute_arena_summary",
-    "create_arena_run",
+    "finalize_arena_run",
     "load_arena_policies",
     "parse_policy_spec",
     "parse_seeds_file",
@@ -311,7 +309,7 @@ def load_arena_policies(
         metadata[spec.policy_id] = {
             "kind": POLICY_KIND_CHECKPOINT,
             "checkpoint": identity,
-            "training_provenance": records.training_provenance(loaded),
+            "training_provenance": loaded.training,
         }
 
     return registry, metadata, resolved_device
@@ -340,11 +338,10 @@ def _standard_placements(mode: str, order: Sequence[str]) -> list[list[str]]:
     if mode in ("1v3", "3v1"):
         solo, trio = order if mode == "1v3" else order[::-1]
         return [[solo if seat == i else trio for seat in range(SEAT_COUNT)] for i in range(SEAT_COUNT)]
-    pairs = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
     return [
         [left if seat in pair else right for seat in range(SEAT_COUNT)]
         for left, right in itertools.combinations(order, 2)
-        for pair in pairs
+        for pair in itertools.combinations(range(SEAT_COUNT), 2)
     ]
 
 
@@ -481,12 +478,9 @@ def _validate_arena_metadata(
             bucket, f"metadata.split_buckets[{key!r}]", minimum=0, maximum=99
         )
 
-    schedule = records._require_str(metadata["schedule"], "metadata.schedule")
-    if schedule not in VALID_SCHEDULES:
-        raise records.RecordError(
-            f"metadata.schedule must be one of {list(VALID_SCHEDULES)}, "
-            f"got {schedule!r}"
-        )
+    # Read historical Arena results without reviving their scheduler.
+    if metadata["schedule"] not in (DEFAULT_ARENA_SCHEDULE, "lockstep"):
+        raise records.RecordError(f"unsupported Arena schedule {metadata['schedule']!r}")
 
     selection = records._require_mapping(
         metadata["selection"], "metadata.selection"
@@ -901,32 +895,6 @@ def validate_arena_record(
         )
 
 
-class ArenaRecordWriter(records._BaseRecordWriter[ArenaPlan, ArenaRecord]):
-    """Crash-safe JSONL writer for general Arena runs."""
-
-    def __init__(self, directory: Path, plan: ArenaPlan, handle: TextIO) -> None:
-        super().__init__(directory, plan, handle)
-        self._planned_by_id = {spec.game_id: spec for spec in plan.planned_games()}
-
-    def _validated_record(self, record: ArenaRecord | Mapping[str, Any]):
-        if isinstance(record, Mapping):
-            record = ArenaRecord.from_dict(record)
-        validate_arena_record(self.plan, record, planned_by_id=self._planned_by_id)
-        return record.game_id, f"game {record.game_id!r} (seed {record.seed})", record.to_dict()
-
-
-def create_arena_run(directory: Path | str, plan: ArenaPlan) -> ArenaRecordWriter:
-    """Publish the validated plan snapshot and open games.jsonl."""
-    if not isinstance(plan, ArenaPlan):
-        raise records.RecordError("plan must be an ArenaPlan")
-    # Isolate the written/executed snapshot from nested maps owned by the caller.
-    snapshot = replace(plan)
-    paths, handle = records._prepare_run_directory(
-        directory, snapshot.to_dict()
-    )
-    return ArenaRecordWriter(paths.directory, snapshot, handle)
-
-
 def _index_arena_records(
     plan: ArenaPlan,
     game_records: Iterable[ArenaRecord],
@@ -1180,6 +1148,15 @@ def summarize_arena_run(directory: Path | str) -> dict[str, Any]:
     return _summarize_arena_records(read_arena_plan(paths.plan), paths.records)
 
 
+def finalize_arena_run(directory: Path | str) -> dict[str, Any]:
+    """Validate the run state and records before republishing its summary."""
+    paths = records.run_paths(directory)
+    records._require_complete_run_state(paths.state)
+    summary = summarize_arena_run(directory)
+    records._atomic_write_json(paths.summary, summary)
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # Arena execution driver
 
@@ -1278,23 +1255,6 @@ def _arena_costs_document(
     }
 
 
-def _verify_persisted_arena(
-    persisted: Sequence[ArenaRecord],
-    played_games: Sequence[execution.GameResult],
-) -> None:
-    played = {
-        game.game_id: ArenaRecord.from_game_result(game) for game in played_games
-    }
-    if len(persisted) != len(played):
-        raise ArenaError("persisted game count does not match the played games")
-    for record in persisted:
-        if record != played.get(record.game_id):
-            raise ArenaError(
-                f"persisted terminal result differs from the played game "
-                f"(game_id {record.game_id!r}, seed {record.seed})"
-            )
-
-
 def run_arena(
     plan: ArenaPlan,
     *,
@@ -1310,55 +1270,59 @@ def run_arena(
     ``summary.json`` is not published.
     """
 
+    if plan.metadata["schedule"] != DEFAULT_ARENA_SCHEDULE:
+        raise ArenaError("only fast_forward Arena plans can be executed")
     if set(policies) != set(plan.policies) or any(
         isinstance(policies[pid], execution.NativeTeacher) != (entry["kind"] == POLICY_KIND_TEACHER)
         for pid, entry in plan.policies.items()
     ):
         raise ArenaError("policy registry must match the plan's policy IDs and kinds")
     wrapped_policies, cuda_synced = _wrap_synchronized_policies(policies)
-    writer = create_arena_run(out, plan)
-    plan = writer.plan
+    # Use one plan snapshot for both execution and persistence.
+    plan = replace(plan)
+    paths, handle = records._prepare_run_directory(out, plan.to_dict())
     selection = plan.metadata["selection"]
-    costs_path = writer.paths.costs
+
+    def save_game(game: execution.GameResult) -> None:
+        payload = ArenaRecord.from_game_result(game).to_dict()
+        line = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        records._append_line(handle, line + "\n")
+
     try:
-        with writer:
+        with handle:
             result = execution.execute_games(
-                writer._planned_by_id.values(),
+                plan.planned_games(),
                 policies=wrapped_policies,
                 teacher_cache=teacher_cache,
                 batch_size=selection["batch_size"],
                 concurrent_games=selection["concurrent_games"],
                 decision_limit=plan.decision_limit,
-                on_terminal=lambda game: writer.append(
-                    ArenaRecord.from_game_result(game)
-                ),
+                on_terminal=save_game,
                 diagnostics=True,
                 env_factory=env_factory,
             )
-            persisted = records._read_jsonl_records(writer.paths.records, ArenaRecord.from_dict)
-            by_seed = _index_arena_records(plan, persisted, require_complete=True)
-            _verify_persisted_arena(persisted, result.games)
+            summary = _summarize_arena_records(plan, paths.records)
             costs_doc = _arena_costs_document(
                 plan=plan,
                 result=result,
                 teacher_cache=teacher_cache,
                 cuda_synchronized=cuda_synced,
             )
-            records._atomic_write_json(costs_path, costs_doc)
-        summary = _summarize_seed_blocks(plan, by_seed)
-        records.write_summary(summary, writer.paths.summary)
+            records._atomic_write_json(paths.costs, costs_doc)
+        records._write_run_state(paths.state, records.STATE_COMPLETE)
+        records._atomic_write_json(paths.summary, summary)
     except Exception as exc:
         raise ArenaError(
             f"arena run stopped; completed records are retained in "
-            f"{writer.paths.directory}: {type(exc).__name__}: {exc}"
+            f"{paths.directory}: {type(exc).__name__}: {exc}"
         ) from exc
 
     return ArenaRunResult(
-        directory=writer.paths.directory,
-        plan_path=writer.paths.plan,
-        records_path=writer.paths.records,
-        costs_path=costs_path,
-        summary_path=writer.paths.summary,
+        directory=paths.directory,
+        plan_path=paths.plan,
+        records_path=paths.records,
+        costs_path=paths.costs,
+        summary_path=paths.summary,
         summary=summary,
         costs=costs_doc,
     )

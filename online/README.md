@@ -54,9 +54,11 @@ without `ID=` (or objects with `kind` and `checkpoint`). Checkpoint and
 `finalize DIR` republishes `summary.json` from the saved plan and records of a
 cleanly closed run. `analyze` loads Arena runs as `LABEL=DIR[@POLICY]` (and
 `analysis.load_blocks_csv` loads exported CSV tables including
-`rl/reference/baseline-v1` and `baseline-v2`). Paired analysis checks matching
-seeds, seating design, and runtime provenance unless `--allow-runtime-mismatch`
-is supplied.
+`rl/reference/baseline-v1` and `baseline-v2`). Older `lockstep` Arena runs
+remain readable but cannot be executed. Paired analysis always requires matching
+deal seeds and checks seating design, scheduler, and runtime provenance unless
+`--allow-runtime-mismatch` is supplied. Use the original evaluator to read
+legacy `compare` directories, or load their exported block CSVs.
 
 ## Environment and execution API
 

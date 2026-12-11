@@ -163,7 +163,7 @@ def test_arena_2v2_runs_and_recomputes_summary(checkpoints, val_seeds, tmp_path,
     assert arena_summary["policies"]["neural"]["deal_mean"] == pytest.approx(
         -arena_summary["policies"]["teacher"]["deal_mean"], abs=1e-12
     )
-    assert records.summarize_run(arena_out) == arena_summary
+    assert arena.summarize_arena_run(arena_out) == arena_summary
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +322,11 @@ def test_arena_finalizes_from_records_and_cost_failure_stays_incomplete(
     good_out = tmp_path / "arena-ok"
     assert cli.main([*args, str(good_out)]) == 0, capsys.readouterr().err
     original = json.loads(capsys.readouterr().out)["result"]
-    records.run_paths(good_out).summary.unlink()
+    good_paths = records.run_paths(good_out)
+    good_paths.summary.unlink()
+    historical = json.loads(good_paths.plan.read_text(encoding="utf-8"))
+    historical["metadata"]["schedule"] = "lockstep"
+    good_paths.plan.write_text(json.dumps(historical), encoding="utf-8")
     assert cli.main(["finalize", str(good_out)]) == 0
     assert json.loads(capsys.readouterr().out)["result"] == original
 

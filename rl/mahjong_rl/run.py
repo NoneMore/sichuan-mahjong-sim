@@ -265,7 +265,12 @@ def resume(
     _iteration_limit(iteration_limit)
     directory = Path(directory).resolve()
     commit = read_commit(directory)
-    config = TrainConfig.from_dict(commit["config"])
+    try:
+        config = TrainConfig.from_dict(commit["config"])
+    except TypeError as exc:
+        raise ValueError(
+            f"incompatible RL recovery configuration; resume with the original runtime: {exc}"
+        ) from exc
     extended = config if ppo_iterations is None else config.extend(ppo_iterations)
     try:
         pool = validate_commit(commit, config)

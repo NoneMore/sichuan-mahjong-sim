@@ -48,7 +48,6 @@ def main() -> None:
     import torch
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    # Recovery checks thread settings against those in the original run.
     env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     rl = [sys.executable, "-m", "mahjong_rl"]
     if resume:

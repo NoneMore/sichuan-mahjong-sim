@@ -25,11 +25,9 @@ LOCAL = Path(os.environ.get("MAHJONG_PREBUILT", CONTENT / ASSET))
 STATE = Path(os.environ.get("MAHJONG_STATE", CONTENT / "mahjong-state.tar.gz"))
 DRIVE_MOUNT = CONTENT / "drive/MyDrive"
 DRIVE = Path(os.environ.get("MAHJONG_DRIVE_DIR", DRIVE_MOUNT / "mahjong-colab"))
-BIN = CONTENT / "bin"
-SYSTEM_BIN = Path("/usr/local/bin")
 TAG = os.environ.get("MAHJONG_PREBUILT_TAG", "").strip() or "auto"
 RELEASE_TAG = re.compile(r"prebuilt-[0-9a-f]{12}|v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
-BINARIES: set[str] = set()
+LEGACY_BINARIES = {"bin/bc-collect", "bin/bc-prepare"}
 PACKAGES = {"mahjong_bc", "mahjong_eval", "mahjong_rl"}
 NETWORK_ERRORS = (OSError, ValueError, http.client.HTTPException)
 
@@ -128,9 +126,10 @@ def wheel_paths(manifest: dict) -> list[str]:
     if not re.fullmatch(r"[0-9a-f]{40}", str(manifest.get("commit"))):
         raise BundleError("bundle manifest has no valid commit")
     files = manifest.get("files")
-    if not isinstance(files, dict) or not BINARIES <= files.keys():
-        raise BundleError("bundle is missing collector or preparer")
-    wheels = sorted(files.keys() - BINARIES)
+    if not isinstance(files, dict):
+        raise BundleError("bundle manifest has no file inventory")
+    # Pinned PPO runtimes predate the removal of the offline BC tools.
+    wheels = sorted(files.keys() - LEGACY_BINARIES)
     packages = {Path(path).name.split("-", 1)[0] for path in wheels
                 if re.fullmatch(r"wheels/[^/]+\.whl", path)}
     if len(wheels) != len(PACKAGES) or packages != PACKAGES:
@@ -332,7 +331,7 @@ def restore() -> None:
                 pass
         runtime = stage / RUNTIME.name
         if not runtime.is_file():
-            raise ValueError("snapshot has no saved runtime; see the legacy snapshot instructions")
+            raise ValueError("snapshot has no saved runtime; restore it with the original deployment tooling")
         items = [item for item in sorted(stage.iterdir()) if item != runtime]
         for item in items:
             destination = CONTENT / item.name

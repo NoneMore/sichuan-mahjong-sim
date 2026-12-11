@@ -258,10 +258,7 @@ pub(super) fn exchange_direction_id(direction: ExchangeDirection) -> usize {
     }
 }
 
-/// Wire numeric ID of a decision stage.
-///
-/// Shared with the collection format, which exposes it through its stable
-/// public wire API instead of owning a second mapping.
+/// Shared by the state feature layout and the Python wire stage IDs.
 pub(crate) fn stage_code(stage: DecisionStage) -> u8 {
     match stage {
         DecisionStage::Exchange => 0,
@@ -269,18 +266,6 @@ pub(crate) fn stage_code(stage: DecisionStage) -> u8 {
         DecisionStage::Turn => 2,
         DecisionStage::DiscardResponse => 3,
         DecisionStage::AddedKongResponse => 4,
-    }
-}
-
-/// Reverses [`stage_code`].
-pub(crate) fn stage_from_code(code: u8) -> Option<DecisionStage> {
-    match code {
-        0 => Some(DecisionStage::Exchange),
-        1 => Some(DecisionStage::MissingSuit),
-        2 => Some(DecisionStage::Turn),
-        3 => Some(DecisionStage::DiscardResponse),
-        4 => Some(DecisionStage::AddedKongResponse),
-        _ => None,
     }
 }
 
@@ -301,10 +286,7 @@ pub(super) fn discard_category_id(record: &DiscardInfo) -> usize {
     }
 }
 
-/// Wire numeric ID of an action kind.
-///
-/// Shared with the collection format, which exposes it through its stable
-/// public wire API instead of owning a second mapping.
+/// Shared by the candidate feature layout and the Python wire action IDs.
 pub(crate) fn action_kind_code(action: &Action) -> u8 {
     match action {
         Action::Exchange(_) => 0,

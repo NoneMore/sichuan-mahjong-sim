@@ -1,4 +1,4 @@
-"""A complete CPU RL run through the real Env and ordinary compare CLI."""
+"""A complete CPU RL run through the native environment and Arena CLI."""
 
 import hashlib
 import json
@@ -22,7 +22,7 @@ def assert_same_tensors(expected, actual):
         torch.testing.assert_close(expected[key], actual[key], rtol=0, atol=0)
 
 
-def test_native_smoke_train_extend_export_and_compare(
+def test_native_smoke_train_extend_export_and_evaluate(
     bc_checkpoint, small_model, tmp_path, capsys
 ):
     directory = tmp_path / "rl"

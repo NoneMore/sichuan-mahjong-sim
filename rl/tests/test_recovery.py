@@ -305,6 +305,11 @@ def test_reject_bad_artifacts_source_runtime_and_state_before_collection(
     write_commit(directory, damaged)
     with pytest.raises(ValueError, match="incompatible RL recovery device"):
         run.resume(directory)
+    damaged = deepcopy(commit)
+    damaged["compatibility"]["source"]["native"]["sha256"] = "0" * 64
+    write_commit(directory, damaged)
+    with pytest.raises(ValueError, match="incompatible RL recovery source"):
+        run.resume(directory)
     for group in ("actor", "critic", "reference"):
         damaged = deepcopy(commit)
         next(iter(damaged["models"][group].values())).fill_(float("nan"))
@@ -395,7 +400,7 @@ def test_warmup_ordinals_and_an_exhausted_seed_cursor(
         for key, seconds in opt.items()
         if key.startswith("actor_") and key.endswith("_seconds")
     )
-    assert opt["critic_updates"] == opt["minibatches"] > 0
+    assert opt["critic_updates"] > 0
     assert opt["critic_step_seconds"] > 0
     second_diag = run.status(warmup_only, include_diagnostics=True)["iterations"]
     assert [
@@ -556,12 +561,7 @@ def test_profile_window_and_replay_equivalence(
     opt = record["optimize"]
     assert opt["rows"] == eligible
     minibatches = config.epochs * ((eligible - 1) // config.minibatch_size + 1)
-    assert (
-        opt["minibatches"]
-        == opt["actor_updates"]
-        == opt["critic_updates"]
-        == minibatches
-    )
+    assert opt["actor_updates"] == opt["critic_updates"] == minibatches
     assert (
         2 * eligible * config.epochs
         <= opt["valid_candidates"]
@@ -576,8 +576,6 @@ def test_profile_window_and_replay_equivalence(
         for event in events
         if event.get("ph") == "X" and event.get("cat") == "user_annotation"
     )
-    assert opt["graph_minibatches"] == 0
-    assert opt["eager_minibatches"] == minibatches
     for model in ("actor", "critic"):
         assert ranges[f"rl.optimize.{model}_forward"] == minibatches
     assert {
@@ -586,7 +584,6 @@ def test_profile_window_and_replay_equivalence(
         "rl.rollout.history_select",
         "rl.rollout.collector_accept",
         "rl.optimize.prepare_targets",
-        "rl.optimize.stage_rollout",
         "rl.optimize.collate",
         "rl.optimize.evaluate_rollout",
         "rl.commit",

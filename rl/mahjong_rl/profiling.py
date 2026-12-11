@@ -111,8 +111,6 @@ class IterationProfile:
         self.padded_candidates = 0
         self.rollout_valid_candidates = 0
         self.rollout_padded_candidates = 0
-        self.staged_rollout_bytes = 0
-        self.optimize_graph_minibatches = 0
         self.trace = (
             profile(activities=invocation.activities) if invocation.activities else None
         )
@@ -239,30 +237,17 @@ class IterationProfile:
                 },
                 "optimize": {
                     "rows": eligible,
-                    "minibatches": critic_updates,
                     "actor_updates": len(diagnostics["actor_grad_norms"]),
-                    "graph_minibatches": self.optimize_graph_minibatches,
-                    "eager_minibatches": critic_updates
-                    - self.optimize_graph_minibatches,
                     "critic_updates": critic_updates,
                     "valid_candidates": self.valid_candidates,
                     "padded_candidates": self.padded_candidates,
-                    "staged_rollout_bytes": self.staged_rollout_bytes,
                     **{
                         f"{name}_seconds": self._section_seconds.get(
                             f"optimize.{name}", 0.0
                         )
                         for name in (
                             "prepare_targets",
-                            "stage_rollout",
-                            "cache_reference",
                             "collate",
-                            "graph_capture",
-                            "graph_replay",
-                            "check",
-                            "backward",
-                            "clip",
-                            "step",
                             "validate_iteration",
                             "actor_update",
                             "actor_forward",

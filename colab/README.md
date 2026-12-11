@@ -47,7 +47,9 @@ Save the runtime and experiment directories before switching VMs:
 colab exec -s mahjong --timeout 600 -f colab/bootstrap.py --env MAHJONG_ACTION=snapshot
 ```
 
-Restore on a fresh VM and resume RL:
+Restore on a fresh VM and resume RL with the saved wheels. Older PPO bundles
+can still supply those wheels; their offline collector and preparer are not
+installed.
 
 ```sh
 colab exec -s new --timeout 900 -f colab/bootstrap.py --env MAHJONG_ACTION=restore

@@ -1,4 +1,4 @@
-"""Versioned iteration commits and immutable v3 history artifacts."""
+"""Iteration commits and immutable policy snapshots."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from mahjong_bc.checkpoint import atomic_torch_save, atomic_write_bytes, build_p
 from mahjong_bc.config import ModelConfig, collect_dependency_versions
 from mahjong_bc.constants import (
     CANDIDATE_WIDTH,
-    CHECKPOINT_FORMAT_VERSION,
     ENCODING_VERSION,
     ROLE_BEST,
     ROLE_POLICY,
@@ -80,8 +79,8 @@ def require_keys(value: object, keys: set[str], label: str) -> None:
         raise ValueError(f"invalid {label} fields in RL recovery state")
 
 
-def compatibility(config: TrainConfig) -> dict:
-    """Compatibility uses imported content, with runtime settings checked separately."""
+def source_identity() -> dict:
+    """Identify the code that implements collection and optimization."""
     package_dirs = {
         "rl": Path(__file__).resolve().parent,
         "bc": Path(mahjong_bc.__file__).resolve().parent,
@@ -111,7 +110,11 @@ def compatibility(config: TrainConfig) -> dict:
         "scope": extension["source_scope"],
         "sha256": extension["source_sha256"],
     }
+    return sources
 
+
+def compatibility(config: TrainConfig) -> dict:
+    sources = source_identity()
     device = torch.device(config.device)
     runtime = {
         "device": str(device),
@@ -298,7 +301,6 @@ def build_actor(commit: dict) -> CandidatePolicy:
         or initial["role"] not in (ROLE_BEST, ROLE_POLICY)
         or initial["encoding_version"] != config.encoding_version
         or initial["model_format_version"] != config.model_format_version
-        or initial["checkpoint_format_version"] != CHECKPOINT_FORMAT_VERSION
         or not isinstance(initial["package_version"], str)
         or not initial["package_version"]
         or not isinstance(initial["path"], str)
@@ -366,7 +368,6 @@ def load_snapshot(
     if (
         identity["sha256"] != snapshot.sha256
         or loaded.role != ROLE_POLICY
-        or loaded.checkpoint_format_version != CHECKPOINT_FORMAT_VERSION
         or loaded.metrics != expected_metrics
         or loaded.model_config.to_dict() != commit["initial_checkpoint"]["model_config"]
     ):
@@ -407,6 +408,8 @@ def validate_commit(commit: dict, config: TrainConfig) -> tuple[Snapshot, ...]:
     require_keys(saved_compat, {"source", "dependencies", "runtime"}, "compatibility")
     if saved_compat["runtime"].get("device") != config.device:
         raise ValueError("incompatible RL recovery device")
+    if saved_compat["source"] != source_identity():
+        raise ValueError("incompatible RL recovery source; resume with the original runtime")
     run_id = commit["run_id"]
     if not isinstance(run_id, str) or re.fullmatch("[0-9a-f]{32}", run_id) is None:
         raise ValueError("invalid RL run identity")

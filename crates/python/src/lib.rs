@@ -18,7 +18,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList};
 use sichuan_mahjong_neural::collection::{
     build_info, environment_info, seed_split as rust_seed_split, split_bucket as rust_split_bucket,
-    stage_id, Seed,
+    stage_id,
 };
 use sichuan_mahjong_neural::encoding::{
     canonicalize, encode, ACTION_WIDTH, ENCODING_VERSION, STATE_WIDTH,
@@ -193,13 +193,13 @@ fn native_teacher_replay(
 /// Frozen seed split bucket in `0..100`, matching the Rust collection API.
 #[pyfunction]
 fn split_bucket(seed: u64) -> u8 {
-    rust_split_bucket(Seed::from_u64(seed))
+    rust_split_bucket(seed)
 }
 
 /// Frozen seed split name: `train`, `validation`, or `test`.
 #[pyfunction]
 fn seed_split(seed: u64) -> &'static str {
-    rust_seed_split(Seed::from_u64(seed)).as_str()
+    rust_seed_split(seed).as_str()
 }
 
 /// Compile-time source identity for the executing extension.

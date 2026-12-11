@@ -7,12 +7,13 @@ encoding versions are rejected before model construction.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, BinaryIO, Mapping
 
 import torch
 
@@ -295,22 +296,31 @@ def save_checkpoint(
     atomic_torch_save(payload, path)
 
 
-def _torch_load(path: Path) -> Any:
-    try:
-        return torch.load(path, map_location="cpu", weights_only=True)
-    except Exception as exc:
-        raise CheckpointError(f"failed to read checkpoint {path}: {exc}") from exc
-
-
 def load_checkpoint(
     path: Path | str,
     *,
     device: torch.device | str = "cpu",
 ) -> LoadedCheckpoint:
     """Load and validate a v3 checkpoint, rejecting unsupported formats."""
-
     source = Path(path)
-    payload = _validate_versioned_payload(_torch_load(source), source)
+    return _load_checkpoint(source, source, device)
+
+
+def load_checkpoint_bytes(
+    data: bytes, *, path: Path, device: torch.device | str = "cpu"
+) -> LoadedCheckpoint:
+    """Load captured checkpoint bytes; keep the original path as provenance."""
+    return _load_checkpoint(io.BytesIO(data), path, device)
+
+
+def _load_checkpoint(
+    data: Path | BinaryIO, source: Path, device: torch.device | str
+) -> LoadedCheckpoint:
+    try:
+        raw = torch.load(data, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise CheckpointError(f"failed to read checkpoint {source}: {exc}") from exc
+    payload = _validate_versioned_payload(raw, source)
     try:
         model_config = ModelConfig.from_dict(payload["model_config"])
     except ConfigurationError as exc:

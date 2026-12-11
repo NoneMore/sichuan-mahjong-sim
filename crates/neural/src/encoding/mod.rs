@@ -110,7 +110,7 @@ pub use schema::{
 };
 
 /// Crate-internal v1 mappings shared with the wire-action helpers.
-pub(crate) use schema::{action_kind_code, stage_code, stage_from_code};
+pub(crate) use schema::{action_kind_code, stage_code};
 
 use candidates::candidate_actions;
 use state::encode_state;

@@ -202,14 +202,16 @@ def _require_nonnegative(name: str, value: int) -> int:
 def _validate_split_seeds(seeds: Sequence[int], split: str) -> dict[str, int]:
     """Reject any seed the frozen Rust split does not assign to ``split``."""
 
+    split_for = _native_extension("seed_split")
+    bucket_for = _native_extension("split_bucket")
     buckets: dict[str, int] = {}
     for seed in seeds:
-        actual = scheduler_seed_split(seed)
+        actual = split_for(seed)
         if actual != split:
             raise arena.ArenaError(
                 f"seed {seed} belongs to the {actual!r} split, not {split!r}"
             )
-        buckets[str(seed)] = scheduler_seed_bucket(seed)
+        buckets[str(seed)] = bucket_for(seed)
     return buckets
 
 
@@ -224,14 +226,6 @@ def _native_extension(label: str) -> Any:
             "the online wheel or an editable install first "
             f"({type(exc).__name__}: {exc})"
         ) from exc
-
-
-def scheduler_seed_split(seed: int) -> str:
-    return _native_extension("seed_split")(seed)
-
-
-def scheduler_seed_bucket(seed: int) -> int:
-    return int(_native_extension("split_bucket")(seed))
 
 
 def _compiled_source() -> dict[str, Any]:
@@ -448,8 +442,8 @@ def _cmd_arena(args: argparse.Namespace) -> int:
         return cfg.get(name, default) if value is None else value
 
     schedule = cfg.get("schedule", arena.DEFAULT_ARENA_SCHEDULE)
-    if schedule not in arena.VALID_SCHEDULES:
-        raise arena.ArenaError(f"invalid schedule {schedule!r}; expected one of {arena.VALID_SCHEDULES}")
+    if schedule != arena.DEFAULT_ARENA_SCHEDULE:
+        raise arena.ArenaError("only fast_forward Arena plans can be executed")
     batch_size = _require_positive("batch_size", option("batch_size", execution.DEFAULT_BATCH_SIZE))
     concurrent_games = _require_positive(
         "concurrent_games", option("concurrent_games", execution.DEFAULT_CONCURRENT_GAMES)
@@ -558,7 +552,7 @@ def _cmd_arena(args: argparse.Namespace) -> int:
 
 def _cmd_finalize(args: argparse.Namespace) -> int:
     directory = Path(args.directory)
-    summary = records.finalize_run(directory)
+    summary = arena.finalize_arena_run(directory)
     paths = records.run_paths(directory)
     _emit(
         {

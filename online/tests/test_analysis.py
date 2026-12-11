@@ -131,12 +131,10 @@ def test_rl_baseline_v1_statistical_regression():
 
 
 # ---------------------------------------------------------------------------
-# Cross-run CLI analysis across legacy compare + general Arena runs
+# Cross-run CLI analysis across Arena runs
 
 
-def test_analyze_cli_pairs_legacy_compare_and_arena_runs_into_panel(
-    tmp_path, capsys
-):
+def test_analyze_cli_pairs_arena_runs_into_panel(tmp_path, capsys):
     seeds = _first_seeds("validation", 2)
     seed_arg = ",".join(str(s) for s in seeds)
 

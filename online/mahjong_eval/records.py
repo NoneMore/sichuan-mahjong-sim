@@ -16,9 +16,9 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Generic, Self, TextIO, TypeVar
+from typing import Any, TextIO, TypeVar
 
 from ._terminal import END_REASONS, SEAT_COUNT
 
@@ -69,14 +69,9 @@ __all__ = [
     "STATE_FORMAT_VERSION",
     "STATE_INCOMPLETE",
     "SUMMARY_FILENAME",
-    "checkpoint_identity_record",
     "collect_python_source",
-    "finalize_run",
     "load_checkpoint_with_identity",
     "run_paths",
-    "summarize_run",
-    "training_provenance",
-    "write_summary",
 ]
 
 
@@ -226,85 +221,33 @@ def _validate_source_record(value: Any, label: str) -> Mapping[str, Any]:
     return source
 
 
-def checkpoint_identity_record(
-    loaded: Any,
-    *,
-    sha256: str,
-    size_bytes: int,
-    path: Path | str | None = None,
-) -> dict[str, Any]:
-    """Build identity metadata for an already-loaded policy checkpoint."""
-
-    loaded_metadata = loaded.metadata()
-    if not isinstance(sha256, str):
-        raise RecordError("checkpoint sha256 must be a string")
-    record: dict[str, Any] = {
-        "sha256": _require_sha256(sha256.lower(), "checkpoint sha256"),
-        "size_bytes": _require_int(size_bytes, "checkpoint size_bytes", minimum=1),
-        "role": loaded.role,
-        "package_version": loaded.package_version,
-        "checkpoint_format_version": loaded.checkpoint_format_version,
-        "model_format_version": loaded_metadata["model_format_version"],
-        "encoding_version": loaded.encoding_version,
-        "model_config": loaded.model_config.to_dict(),
-        "has_training_state": loaded.training is not None,
-        "metrics": loaded.metrics,
-    }
-    if path is not None:
-        record["path"] = str(Path(path).resolve())
-    _validate_checkpoint_identity(record)
-    return record
-
-
 def load_checkpoint_with_identity(
     path: Path | str,
     *,
     device: Any = "cpu",
 ) -> tuple[Any, dict[str, Any]]:
-    """Load a policy checkpoint and identify the exact bytes that were loaded."""
-
-    from mahjong_bc.checkpoint import load_policy_checkpoint
+    """Load and hash the same bytes even if the path is later replaced."""
+    from mahjong_bc.checkpoint import load_checkpoint_bytes
 
     source = Path(path).resolve()
     try:
         data = source.read_bytes()
     except OSError as exc:
         raise RecordError(f"cannot read checkpoint {source}: {exc}") from exc
-    digest = hashlib.sha256(data).hexdigest()
-
-    descriptor, temporary = tempfile.mkstemp(
-        prefix=".mahjong-eval-checkpoint-", suffix=".pt"
-    )
-    try:
-        with os.fdopen(descriptor, "wb") as handle:
-            descriptor = -1
-            handle.write(data)
-        loaded = load_policy_checkpoint(temporary, device=device)
-    finally:
-        if descriptor != -1:
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-
-    loaded = replace(loaded, path=source)
-    identity = checkpoint_identity_record(
-        loaded, sha256=digest, size_bytes=len(data), path=source
-    )
-    return loaded, identity
-
-
-def training_provenance(loaded: Any) -> dict[str, Any] | None:
-    """Return optional JSON-safe training metadata from a loaded checkpoint."""
-
-    state = loaded.training
-    if state is None:
-        return None
-    return dict(state) if isinstance(state, Mapping) else None
+    loaded = load_checkpoint_bytes(data, path=source, device=device)
+    return loaded, {
+        "path": str(source),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+        "role": loaded.role,
+        "package_version": loaded.package_version,
+        "checkpoint_format_version": loaded.checkpoint_format_version,
+        "model_format_version": loaded.model_config.model_format_version,
+        "encoding_version": loaded.encoding_version,
+        "model_config": loaded.model_config.to_dict(),
+        "has_training_state": loaded.training is not None,
+        "metrics": loaded.metrics,
+    }
 
 
 def _git_output(
@@ -625,106 +568,7 @@ def _prepare_run_directory(
     return paths, handle
 
 
-_Plan = TypeVar("_Plan")
 _Record = TypeVar("_Record")
-
-
-class _BaseRecordWriter(Generic[_Plan, _Record]):
-    """Durably append records and mark the run complete only on a clean close."""
-
-    def __init__(self, directory: Path, plan: _Plan, handle: TextIO) -> None:
-        self._paths = run_paths(directory)
-        self._plan = plan
-        self._handle: TextIO | None = handle
-        self._seen: set[Any] = set()
-        self._failed: str | None = None
-
-    @property
-    def plan(self) -> _Plan:
-        return self._plan
-
-    @property
-    def paths(self) -> RunPaths:
-        return self._paths
-
-    @property
-    def failed(self) -> bool:
-        return self._failed is not None
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> bool:
-        try:
-            self._close(mark_complete=exc_type is None)
-        except RecordError:
-            if exc_type is None:
-                raise
-        return False
-
-    def _validated_record(
-        self, record: _Record | Mapping[str, Any]
-    ) -> tuple[Any, str, Mapping[str, Any]]:
-        raise NotImplementedError
-
-    def append(self, record: _Record | Mapping[str, Any]) -> None:
-        if self._failed is not None:
-            raise RecordError(
-                f"record writer cannot continue after a failure: {self._failed}"
-            )
-        if self._handle is None:
-            raise RecordError("record writer is closed")
-        label = "terminal record"
-        try:
-            key, label, payload = self._validated_record(record)
-            if key in self._seen:
-                raise RecordError(f"duplicate record for {label}")
-            line = json.dumps(
-                payload, sort_keys=True, separators=(",", ":"), allow_nan=False
-            )
-            _append_line(self._handle, line + "\n")
-        except Exception as exc:
-            self._failed = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, RecordError):
-                raise
-            raise RecordError(f"failed to write record for {label}: {exc}") from exc
-        self._seen.add(key)
-
-    def close(self) -> None:
-        self._close(mark_complete=True)
-
-    def _close(self, *, mark_complete: bool) -> None:
-        if self._handle is None:
-            return
-        handle, self._handle = self._handle, None
-        try:
-            handle.close()
-        except Exception as exc:
-            self._failed = f"{type(exc).__name__}: {exc}"
-            raise RecordError(f"failed to close {self._paths.records}: {exc}") from exc
-        if self._failed is not None:
-            return
-        if not mark_complete:
-            self._failed = "run exited with an exception"
-            return
-        try:
-            _write_run_state(self._paths.state, STATE_COMPLETE)
-        except RecordError as exc:
-            self._failed = f"{type(exc).__name__}: {exc}"
-            raise RecordError(f"failed to mark run complete: {exc}") from exc
-
-    def finalize(self) -> dict[str, Any]:
-        failure = self._failed
-        try:
-            self.close()
-        except RecordError as exc:
-            if failure is None:
-                failure = str(exc)
-        if failure is not None:
-            raise RecordError(
-                f"record writer failed; refusing to publish a summary: {failure}"
-            )
-        return finalize_run(self._paths.directory)
 
 
 def _read_jsonl_records(
@@ -778,37 +622,3 @@ def _read_plan_json(path: Path | str) -> Any:
     except (OSError, UnicodeError) as exc:
         raise RecordError(f"cannot read plan {source}: {exc}") from exc
     return _loads_json(text, f"plan {source}")
-
-
-def summarize_run(directory: Path | str) -> dict[str, Any]:
-    """Read the persisted Arena plan and records and recompute the summary."""
-
-    paths = run_paths(directory)
-    raw = _read_plan_json(paths.plan)
-    if not isinstance(raw, Mapping) or raw.get("format") != "mahjong-arena-plan":
-        raise RecordError(
-            f"unsupported plan format {raw.get('format') if isinstance(raw, Mapping) else type(raw).__name__!r}"
-        )
-    from . import arena
-
-    return arena._summarize_arena_records(arena.ArenaPlan.from_dict(raw), paths.records)
-
-
-def write_summary(summary: Mapping[str, Any], path: Path | str) -> None:
-    """Atomically publish a complete summary computed from persisted records."""
-
-    value = _require_mapping(summary, "summary")
-    try:
-        _atomic_write_json(path, dict(value))
-    except (OSError, TypeError, ValueError) as exc:
-        raise RecordError(f"failed to write summary {path}: {exc}") from exc
-
-
-def finalize_run(directory: Path | str) -> dict[str, Any]:
-    """Validate the run state and records, then publish ``summary.json``."""
-
-    paths = run_paths(directory)
-    _require_complete_run_state(paths.state)
-    summary = summarize_run(directory)
-    write_summary(summary, paths.summary)
-    return summary

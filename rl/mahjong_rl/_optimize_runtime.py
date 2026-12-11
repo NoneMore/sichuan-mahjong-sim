@@ -28,7 +28,6 @@ class OptimizeRuntime:
     def __init__(self, models: Models, config: TrainConfig) -> None:
         self.models = models
         self.config = config
-        self.device = torch.device(config.device)
 
     @contextmanager
     def _learning_rates(
@@ -147,8 +146,7 @@ class OptimizeRuntime:
         with section("prepare_targets"):
             targets = training.prepare_targets(rollout, version, config)
         rows = len(targets.rows)
-        with section("stage_rollout"):
-            batches = OptimizeBatches(targets, config.device, ppo=ppo)
+        batches = OptimizeBatches(targets, config.device, ppo=ppo)
         if profiler is not None and ppo:
             profiler.valid_candidates = (
                 sum(len(step.candidate_features) for step in targets.rows)
@@ -164,9 +162,9 @@ class OptimizeRuntime:
                     size = len(positions)
                     with section("collate"):
                         batch = batches.batch(positions, training=True)
-                    if profiler is not None and ppo:
-                        profiler.padded_candidates += batch.policy.inputs.mask.numel()
                     if batch.policy is not None:
+                        if profiler is not None:
+                            profiler.padded_candidates += batch.policy.inputs.mask.numel()
                         assert entropy_coef is not None
                         with actor_section("update"):
                             checks = FiniteChecks()
