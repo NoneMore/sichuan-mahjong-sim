@@ -68,8 +68,7 @@ impl ResponseView {
     /// Converts this v1 response view into a [`ResponseContext`].
     ///
     /// Because [`ResponseView`] does not distinguish an ordinary discard from a
-    /// post-kong discard, `robbing_added_kong == false` maps to
-    /// [`ResponseKind::Discard`].
+    /// post-kong discard, it preserves this uncertainty explicitly.
     pub const fn into_context(self) -> ResponseContext {
         ResponseContext {
             source: self.source,
@@ -77,7 +76,7 @@ impl ResponseView {
             kind: if self.robbing_added_kong {
                 ResponseKind::RobbingAddedKong
             } else {
-                ResponseKind::Discard
+                ResponseKind::UnclassifiedDiscard
             },
         }
     }
@@ -86,6 +85,8 @@ impl ResponseView {
 /// Public classification of a pending claim opportunity.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ResponseKind {
+    /// Discard with no information about a preceding replacement draw (v1).
+    UnclassifiedDiscard,
     /// Ordinary discard claim opportunity.
     Discard,
     /// Discard made immediately after a kong replacement draw.
@@ -112,8 +113,13 @@ impl ResponseContext {
     }
 
     /// Whether this response is on a discard made immediately after a kong draw.
-    pub const fn is_kong_discard(self) -> bool {
-        matches!(self.kind, ResponseKind::KongDiscard)
+    /// Returns `None` if the source cannot distinguish the two discard kinds.
+    pub const fn is_kong_discard(self) -> Option<bool> {
+        match self.kind {
+            ResponseKind::UnclassifiedDiscard => None,
+            ResponseKind::KongDiscard => Some(true),
+            ResponseKind::Discard | ResponseKind::RobbingAddedKong => Some(false),
+        }
     }
 
     /// Projects this context into the v1 [`ResponseView`].
@@ -206,12 +212,20 @@ impl DiscardInfo {
     }
 }
 
+/// A private tile identity aligned with one [`PublicEvent::Draw`] by position.
+/// The event supplies the draw kind; the initial deal is not a draw.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OwnDraw {
+    /// Zero-based index in [`PlayerObservation::public_events`].
+    pub event_index: usize,
+    /// Tile drawn by the observing seat, even if no longer held.
+    pub tile: Tile,
+}
+
 /// One table-public gameplay event in chronological order.
 ///
-/// This enum defines the extension boundary for future full-history recording
-/// and Encoding v2 / Transformer pipelines. Every variant contains strictly
-/// table-public facts shared by all four seats—never concealed opponent hands,
-/// wall order, or another seat's drawn tile.
+/// Public events alone are not a player's history. Combine them with
+/// [`PlayerObservation::own_draws`] and [`PlayerObservation::own_exchange`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum PublicEvent {
@@ -242,7 +256,14 @@ pub enum PublicEvent {
         /// `true` if discarded immediately after a kong replacement draw.
         after_kong: bool,
     },
-    /// A seat declared a public meld (peng, open kong, added kong, or concealed kong).
+    /// A proposed upgrade, before any robbing responses are resolved.
+    AddedKongProposed {
+        /// Seat attempting to upgrade its peng.
+        seat: Seat,
+        /// Public tile subject to robbing.
+        tile: Tile,
+    },
+    /// A meld was committed (including an unrobbed added kong).
     MeldDeclared {
         /// Seat that declared the meld.
         seat: Seat,
@@ -344,7 +365,7 @@ pub trait PlayerObservation {
     fn stage(&self) -> DecisionStage;
 
     /// Public response context during discard or added-kong responses.
-    /// The v1 [`Decision`] reports all discard responses as [`ResponseKind::Discard`].
+    /// The v1 [`Decision`] reports [`ResponseKind::UnclassifiedDiscard`] for discards.
     fn response_context(&self) -> Option<ResponseContext>;
 
     /// Actor-visible turn context during the actor's own [`DecisionStage::Turn`].
@@ -357,10 +378,9 @@ pub trait PlayerObservation {
 
     /// Whether the acting seat currently has an active passed-Hu lock.
     ///
-    /// The v1 [`Decision`] and sources without lock tracking return `false`.
-    /// This fallback is not evidence of Hu eligibility; use the legal actions.
-    fn own_pass_locked(&self) -> bool {
-        false
+    /// `None` means the source (including v1 [`Decision`]) does not track the lock.
+    fn own_pass_locked(&self) -> Option<bool> {
+        None
     }
 
     /// The acting seat's completed opening exchange (tiles given and received).
@@ -374,9 +394,14 @@ pub trait PlayerObservation {
 
     /// Optional chronological table-public event history.
     ///
-    /// Extension boundary for future full-history recording and Encoding v2.
-    /// Sources that only expose snapshot state plus [`Self::discards`] return `None`.
+    /// `None` means unavailable, not an empty history.
     fn public_events(&self) -> Option<&[PublicEvent]> {
+        None
+    }
+
+    /// Actor-only draws in chronological order, including the current draw.
+    /// `None` means unavailable; an empty slice means no draws yet.
+    fn own_draws(&self) -> Option<&[OwnDraw]> {
         None
     }
 
@@ -456,11 +481,13 @@ pub struct PlayerObservationView<'a> {
     /// Actor-visible turn context during the actor's own turn.
     pub turn: Option<TurnContext>,
     /// Whether the acting seat currently has an active passed-Hu lock.
-    pub own_pass_locked: bool,
+    pub own_pass_locked: Option<bool>,
     /// The acting seat's completed opening exchange, once all four seats have exchanged.
     pub own_exchange: Option<OwnExchange>,
     /// Optional ordered table-public event history (Encoding v2 extension boundary).
     pub public_events: Option<&'a [PublicEvent]>,
+    /// Private draw identities for this actor only, keyed by public event index.
+    pub own_draws: Option<&'a [OwnDraw]>,
 }
 
 impl<'a> PlayerObservationView<'a> {
@@ -517,7 +544,7 @@ impl PlayerObservation for PlayerObservationView<'_> {
         self.turn
     }
 
-    fn own_pass_locked(&self) -> bool {
+    fn own_pass_locked(&self) -> Option<bool> {
         self.own_pass_locked
     }
 
@@ -527,6 +554,10 @@ impl PlayerObservation for PlayerObservationView<'_> {
 
     fn public_events(&self) -> Option<&[PublicEvent]> {
         self.public_events
+    }
+
+    fn own_draws(&self) -> Option<&[OwnDraw]> {
+        self.own_draws
     }
 }
 
@@ -587,7 +618,7 @@ impl PlayerObservation for PlayerDecision<'_> {
         self.observation.turn_context()
     }
 
-    fn own_pass_locked(&self) -> bool {
+    fn own_pass_locked(&self) -> Option<bool> {
         self.observation.own_pass_locked()
     }
 
@@ -597,6 +628,10 @@ impl PlayerObservation for PlayerDecision<'_> {
 
     fn public_events(&self) -> Option<&[PublicEvent]> {
         self.observation.public_events()
+    }
+
+    fn own_draws(&self) -> Option<&[OwnDraw]> {
+        self.observation.own_draws()
     }
 }
 

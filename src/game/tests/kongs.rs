@@ -104,6 +104,7 @@ fn kong_discard_pays_one_more_than_the_same_plain_discard() {
     assert_valid(&plain);
 
     let mut kong = kong_discard_setup();
+    kong.history = Some(Box::default());
     put_tail_tile(&mut kong, t(9));
     submit_specific(&mut kong, seat(0), Action::AddedKong(w(5)));
     assert_eq!(
@@ -118,7 +119,21 @@ fn kong_discard_pays_one_more_than_the_same_plain_discard() {
             drawn_tile: Some(t(9)),
         })
     );
-    assert_eq!(kong.observe_seat(S1).unwrap().turn, None);
+    let other = kong.observe_seat(S1).unwrap();
+    assert_eq!(other.turn, None);
+    assert!(other.own_draws.unwrap().is_empty());
+    let actor = kong.observe_seat(S0).unwrap();
+    let [draw] = actor.own_draws.unwrap() else {
+        panic!("one replacement draw")
+    };
+    assert_eq!(draw.tile, t(9));
+    assert_eq!(
+        actor.public_events.unwrap()[draw.event_index],
+        PublicEvent::Draw {
+            seat: S0,
+            replacement: true
+        }
+    );
 
     let kong_before = kong.scores;
     submit_specific(&mut kong, seat(0), Action::Discard(w(9)));
@@ -132,13 +147,9 @@ fn kong_discard_pays_one_more_than_the_same_plain_discard() {
             kind: ResponseKind::KongDiscard,
         })
     );
-    assert!(
-        !response
-            .as_v1_observation()
-            .response
-            .unwrap()
-            .robbing_added_kong
-    );
+    let legacy = response.as_v1_observation().response.unwrap();
+    assert!(!legacy.robbing_added_kong);
+    assert_eq!(legacy.into_context().is_kong_discard(), None);
     submit_specific(&mut kong, seat(1), Action::Hu);
     let kong_info = kong.win_info[1].expect("the waiter won the kong discard");
     assert_eq!(kong_info.method, WinMethod::KongDiscard);

@@ -42,7 +42,10 @@ fn a_second_pass_completes_a_two_stage_response_without_looping() {
     submit_specific(&mut game, seat(0), Action::Discard(w(5)));
     submit_specific(&mut game, seat(1), Action::Pass);
     for seat in Seat::ALL {
-        assert_eq!(game.observe_seat(seat).unwrap().own_pass_locked, seat == S1);
+        assert_eq!(
+            game.observe_seat(seat).unwrap().own_pass_locked,
+            Some(seat == S1)
+        );
     }
 
     let follow_up = pending_actions(&mut game);
@@ -57,7 +60,7 @@ fn a_second_pass_completes_a_two_stage_response_without_looping() {
         "declining twice must not win"
     );
     assert_turn(&game, S1, TurnKind::AfterNormalDraw);
-    assert!(!game.observe_seat(S1).unwrap().own_pass_locked);
+    assert_eq!(game.observe_seat(S1).unwrap().own_pass_locked, Some(false));
     assert_eq!(game.discards.len(), 1);
     assert_eq!(game.discards[0].meld_claim, None);
     assert_eq!(

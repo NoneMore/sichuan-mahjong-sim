@@ -26,7 +26,7 @@ pub mod tile;
 
 pub use game::{EndReason, Game, GameError, GameResult, TrainingHiddenView};
 pub use observation::{
-    Decision, DecisionObservation, DecisionStage, DiscardInfo, LegalActions, Observation,
+    Decision, DecisionObservation, DecisionStage, DiscardInfo, LegalActions, Observation, OwnDraw,
     OwnExchange, PlayerDecision, PlayerObservation, PlayerObservationView, PlayerView, PublicEvent,
     ResponseContext, ResponseKind, ResponseView, TurnContext, TurnKind,
 };

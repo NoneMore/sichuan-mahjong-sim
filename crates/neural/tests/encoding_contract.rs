@@ -835,7 +835,7 @@ fn script_choice(decision: &Decision<'_>) -> Action {
 }
 
 fn run_coverage_game(seed: u64) -> StageCoverage {
-    let mut game = Game::new(seed);
+    let mut game = Game::with_history(seed);
     let mut coverage = StageCoverage::default();
     let mut decision_index = 0;
     // Establish the first pending decision so `next_decision` is idempotent in

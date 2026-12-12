@@ -9,8 +9,16 @@ components consume its public API rather than the reverse.
 [Tile, shape and scoring helpers](../src/rules.rs) compute pure facts.
 The [observation contract](../src/observation.rs) defines the simulator- and
 client-agnostic player-visible interface (`PlayerObservation`,
-`DecisionObservation`, borrowed views, v1 compatibility types, and the
-`PublicEvent` history extension boundary) using only core domain types.
+`DecisionObservation`, borrowed views and v1 compatibility types) using only
+core domain types. Missing information is not a negative observation: v1
+cannot report a passed-Hu lock or distinguish post-kong discards.
+
+`Game::with_history(seed)` records one public timeline. Join the actor's
+`own_draws()` to `public_events()` by event index to recover their normal and
+replacement draws, including tiles no longer held. Their completed exchange
+is available separately via `own_exchange()`. `Game::new` skips history storage;
+its history slices are unavailable (`None`), not empty.
+
 [Game](../src/game.rs) alone decides when facts apply, advances turns and
 commits settlement. Its player-scoped decisions expose legal actions, actor-
 private visible state, and public table information—never concealed opponent
