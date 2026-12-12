@@ -27,13 +27,7 @@ fn pass_then_lower_claim_is_allowed_and_peng_does_not_draw() {
     assert_eq!(game.hands[1].total(), 11);
     assert_eq!(game.wall_remaining(), wall_before, "peng does not draw");
     assert_eq!(game.discards.last().unwrap().meld_claim, Some(seat(1)));
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: S1,
-            kind: ActionKind::AfterPeng
-        }
-    ));
+    assert_turn(&game, S1, TurnKind::AfterPeng);
     let actions = pending_actions(&mut game);
     assert!(actions
         .iter()
@@ -47,7 +41,9 @@ fn a_second_pass_completes_a_two_stage_response_without_looping() {
     let wall_before = game.wall_remaining();
     submit_specific(&mut game, seat(0), Action::Discard(w(5)));
     submit_specific(&mut game, seat(1), Action::Pass);
-    assert!(game.pass_lock[1], "the first Pass declines the win");
+    for seat in Seat::ALL {
+        assert_eq!(game.observe_seat(seat).unwrap().own_pass_locked, seat == S1);
+    }
 
     let follow_up = pending_actions(&mut game);
     assert!(!follow_up.contains(&Action::Hu));
@@ -60,13 +56,8 @@ fn a_second_pass_completes_a_two_stage_response_without_looping() {
         game.winners.iter().all(|&won| !won),
         "declining twice must not win"
     );
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: S1,
-            kind: ActionKind::AfterDraw(DrawKind::Normal)
-        }
-    ));
+    assert_turn(&game, S1, TurnKind::AfterNormalDraw);
+    assert!(!game.observe_seat(S1).unwrap().own_pass_locked);
     assert_eq!(game.discards.len(), 1);
     assert_eq!(game.discards[0].meld_claim, None);
     assert_eq!(
@@ -98,10 +89,7 @@ fn hu_and_open_kong_setup() -> Game {
         t(9),
         t(9),
     ]);
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     game
 }
@@ -139,13 +127,7 @@ fn passing_then_open_kong_claims_the_discard_after_declining_hu() {
     );
     assert_eq!(game.discards[0].meld_claim, Some(seat(1)));
     assert_eq!(game.scores, [-2, 2, 0, 0]);
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: S1,
-            kind: ActionKind::AfterDraw(DrawKind::Replacement)
-        }
-    ));
+    assert_turn(&game, S1, TurnKind::AfterReplacementDraw);
     assert_valid(&game);
 }
 
@@ -156,13 +138,7 @@ fn passing_a_win_is_cleared_by_the_next_normal_draw() {
     let wall_before = game.wall_remaining();
     submit_specific(&mut game, seat(1), Action::Pass);
 
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: S1,
-            kind: ActionKind::AfterDraw(DrawKind::Normal)
-        }
-    ));
+    assert_turn(&game, S1, TurnKind::AfterNormalDraw);
     assert!(!game.pass_lock[1], "normal draw clears the passed-Hu lock");
     assert_eq!(game.wall_remaining(), wall_before - 1);
     assert_valid(&game);
@@ -187,10 +163,7 @@ fn passing_a_self_draw_is_cleared_by_a_kong_replacement_draw() {
         t(9),
         t(9),
     ]);
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
 
     submit_specific(&mut game, seat(0), Action::Pass);
@@ -204,13 +177,7 @@ fn passing_a_self_draw_is_cleared_by_a_kong_replacement_draw() {
         !game.pass_lock[0],
         "a kong replacement draw clears the passed-Hu lock"
     );
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: S0,
-            kind: ActionKind::AfterDraw(DrawKind::Replacement)
-        }
-    ));
+    assert_turn(&game, S0, TurnKind::AfterReplacementDraw);
     assert_valid(&game);
 }
 
@@ -238,10 +205,7 @@ fn discarding_a_winning_hand_arms_the_passed_hu_lock() {
         t(6),
         t(9),
     ]);
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
 
     let actions = pending_actions(&mut game);

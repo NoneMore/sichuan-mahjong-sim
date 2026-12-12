@@ -1,11 +1,3 @@
-//! Privileged training-only hidden state view for [`Game`].
-//!
-//! This view separates **training-only hidden information** (concealed opponent
-//! hands, remaining wall order, all pass locks, and completed exchanges) from
-//! both the **player-visible observation contract** ([`crate::observation`])
-//! and **game internal mechanics** (PRNG state, pending decision buffers, and
-//! uncommitted simultaneous choices).
-
 use super::*;
 
 /// Read-only view of training-only hidden game facts.
@@ -14,10 +6,6 @@ use super::*;
 /// critic or belief supervision). Policies, teachers, and inference encoders
 /// must never receive this view; it is unreachable from [`Decision`],
 /// [`PlayerDecision`], or [`crate::observation::PlayerObservation`].
-///
-/// Simulator internals (`rng`, pending decision buffers, and uncommitted
-/// simultaneous exchange, missing-suit, and response choices) are not exposed
-/// here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TrainingHiddenView<'a> {
     hands: &'a [Hand; PLAYER_COUNT],

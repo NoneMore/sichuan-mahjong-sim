@@ -28,10 +28,10 @@ impl Game {
         self.scores[to.index()] += points;
     }
 
-    pub(super) fn settle_self_draw_win(&mut self, winner: Seat, kind: ActionKind) {
+    pub(super) fn settle_self_draw_win(&mut self, winner: Seat, turn: TurnContext) {
         let index = winner.index();
-        let method = match kind {
-            ActionKind::AfterDraw(DrawKind::Replacement) => WinMethod::AfterKong,
+        let method = match turn.kind {
+            TurnKind::AfterReplacementDraw => WinMethod::AfterKong,
             _ => WinMethod::SelfDraw,
         };
         let hand = self.hands[index];
@@ -47,7 +47,7 @@ impl Game {
         self.win_info[index] = Some(WinInfo {
             method,
             fan: payment.fan,
-            winning_tile: self.last_draw_tile,
+            winning_tile: turn.drawn_tile,
             payer: None,
         });
     }

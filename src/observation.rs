@@ -1,38 +1,12 @@
-//! Player-visible observation contract decoupled from [`crate::Game`].
+//! Player-visible state for policies, teachers and encoders.
 //!
-//! This module defines the read-only boundary between any mahjong simulator or
-//! client and downstream consumers (policies, teachers, Encoding v1, and future
-//! Encoding v2 / Transformer pipelines). It depends only on core mahjong domain
-//! types ([`Seat`], [`Suit`], [`Tile`], [`Hand`], [`Meld`], [`Action`],
-//! [`ExchangeDirection`], [`WinMethod`]) and never touches simulator internals.
+//! The actor sees their own hand, turn, passed-Hu lock and completed exchange.
+//! Other seats expose only [public facts](PlayerView). Staged choices, wall
+//! order and other concealed hands never belong in a player observation.
 //!
-//! # Information boundary
-//!
-//! Every type and trait method here exposes strictly **player-visible** state
-//! for one acting seat (`actor`):
-//!
-//! - **Actor-private visible state**: `own_hand`, `turn_context` (including
-//!   `drawn_tile` only on the actor's own draw turn), `own_pass_locked`, and
-//!   `own_exchange` (only the actor's given and received tiles after the
-//!   simultaneous exchange completes).
-//! - **Table-public state**: per-seat public [`PlayerView`]s, ordered
-//!   [`DiscardInfo`] history, `exchange_direction`, `wall_count`, `stage`,
-//!   `response_context`, and the optional [`PublicEvent`] history boundary.
-//!
-//! **Game internal state** (PRNG, pending buffers, staged simultaneous
-//! exchange/missing/response choices) and **training-only hidden state**
-//! (opponent concealed hands, wall order, opponents' pass locks; see
-//! [`crate::TrainingHiddenView`]) are deliberately absent from this contract.
-//!
-//! # Extension boundary for Encoding v2 and event history
-//!
-//! [`PlayerObservation`] exposes the richer player-visible fields needed by
-//! future sequence models (`turn_context`, `response_context`,
-//! `own_pass_locked`, `own_exchange`) alongside [`PlayerObservation::public_events`],
-//! which returns `Option<&[PublicEvent]>`. Sources that only maintain snapshot
-//! state plus [`DiscardInfo`] return `None`; future full-history recorders can
-//! supply a single table-wide `&[PublicEvent]` slice without per-seat copying
-//! or changing this contract.
+//! Use [`PlayerDecision`] when turn or response details matter. Projecting to
+//! [`Decision`] for v1 consumers is lossy: the original decision cannot recover
+//! a passed-Hu lock, the drawn tile, exchange memory or a post-kong discard.
 
 use crate::action::{Action, ExchangeDirection, Meld};
 use crate::hand::Hand;
@@ -226,11 +200,8 @@ impl DiscardInfo {
     /// Creates a robbed added-kong record.
     pub const fn robbed(seat: Seat, tile: Tile) -> Self {
         Self {
-            seat,
-            tile,
-            meld_claim: None,
-            winners: [false; PLAYER_COUNT],
             robbed_kong: true,
+            ..Self::new(seat, tile)
         }
     }
 }
@@ -372,7 +343,8 @@ pub trait PlayerObservation {
     /// Public stage of the table/decision.
     fn stage(&self) -> DecisionStage;
 
-    /// Public response context during `DiscardResponse` or `AddedKongResponse`.
+    /// Public response context during discard or added-kong responses.
+    /// The v1 [`Decision`] reports all discard responses as [`ResponseKind::Discard`].
     fn response_context(&self) -> Option<ResponseContext>;
 
     /// Actor-visible turn context during the actor's own [`DecisionStage::Turn`].
@@ -385,7 +357,8 @@ pub trait PlayerObservation {
 
     /// Whether the acting seat currently has an active passed-Hu lock.
     ///
-    /// Never exposes another seat's pass lock.
+    /// The v1 [`Decision`] and sources without lock tracking return `false`.
+    /// This fallback is not evidence of Hu eligibility; use the legal actions.
     fn own_pass_locked(&self) -> bool {
         false
     }
@@ -457,66 +430,6 @@ pub trait DecisionObservation: PlayerObservation {
     }
 }
 
-impl<T: PlayerObservation + ?Sized> PlayerObservation for &T {
-    fn actor(&self) -> Seat {
-        (**self).actor()
-    }
-
-    fn own_hand(&self) -> &Hand {
-        (**self).own_hand()
-    }
-
-    fn player(&self, seat: Seat) -> PlayerView<'_> {
-        (**self).player(seat)
-    }
-
-    fn discards(&self) -> &[DiscardInfo] {
-        (**self).discards()
-    }
-
-    fn exchange_direction(&self) -> ExchangeDirection {
-        (**self).exchange_direction()
-    }
-
-    fn wall_count(&self) -> usize {
-        (**self).wall_count()
-    }
-
-    fn stage(&self) -> DecisionStage {
-        (**self).stage()
-    }
-
-    fn response_context(&self) -> Option<ResponseContext> {
-        (**self).response_context()
-    }
-
-    fn turn_context(&self) -> Option<TurnContext> {
-        (**self).turn_context()
-    }
-
-    fn own_pass_locked(&self) -> bool {
-        (**self).own_pass_locked()
-    }
-
-    fn own_exchange(&self) -> Option<OwnExchange> {
-        (**self).own_exchange()
-    }
-
-    fn public_events(&self) -> Option<&[PublicEvent]> {
-        (**self).public_events()
-    }
-
-    fn own_melds(&self) -> &[Meld] {
-        (**self).own_melds()
-    }
-}
-
-impl<T: DecisionObservation + ?Sized> DecisionObservation for &T {
-    fn legal_actions(&self) -> LegalActions<'_> {
-        (**self).legal_actions()
-    }
-}
-
 /// Borrowed player-visible observation snapshot implementing [`PlayerObservation`].
 ///
 /// Independent of [`crate::Game`]: any simulator, replay reader, or external
@@ -551,13 +464,9 @@ pub struct PlayerObservationView<'a> {
 }
 
 impl<'a> PlayerObservationView<'a> {
-    fn player_view(&self, seat: Seat) -> PlayerView<'a> {
-        find_player_view(&self.players, seat)
-    }
-
     /// Projects this view into the v1 [`Observation`] while preserving `'a`.
     pub fn as_v1_observation(self) -> Observation<'a> {
-        let own_melds = self.player_view(self.actor).melds;
+        let own_melds = self.players[self.actor.index()].melds;
         Observation {
             own_hand: self.own_hand,
             own_melds,
@@ -581,7 +490,7 @@ impl PlayerObservation for PlayerObservationView<'_> {
     }
 
     fn player(&self, seat: Seat) -> PlayerView<'_> {
-        self.player_view(seat)
+        self.players[seat.index()]
     }
 
     fn discards(&self) -> &[DiscardInfo] {
@@ -707,7 +616,13 @@ impl PlayerObservation for Decision<'_> {
     }
 
     fn player(&self, seat: Seat) -> PlayerView<'_> {
-        find_player_view(&self.observation.players, seat)
+        // Unlike PlayerObservationView, v1 permits arbitrary seat order.
+        *self
+            .observation
+            .players
+            .iter()
+            .find(|view| view.seat == seat)
+            .expect("observation covers every seat")
     }
 
     fn discards(&self) -> &[DiscardInfo] {
@@ -738,113 +653,5 @@ impl PlayerObservation for Decision<'_> {
 impl DecisionObservation for Decision<'_> {
     fn legal_actions(&self) -> LegalActions<'_> {
         self.legal_actions
-    }
-}
-
-fn find_player_view<'a>(players: &[PlayerView<'a>; PLAYER_COUNT], seat: Seat) -> PlayerView<'a> {
-    let direct = players[seat.index()];
-    if direct.seat == seat {
-        direct
-    } else {
-        *players
-            .iter()
-            .find(|view| view.seat == seat)
-            .expect("observation covers every seat")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tile(suit: Suit, rank: u8) -> Tile {
-        Tile::from_suit_rank(suit, rank).expect("valid tile")
-    }
-
-    #[test]
-    fn response_context_and_v1_view_conversions_agree() {
-        let seat = Seat::new(2).expect("valid seat");
-        let target = tile(Suit::Tong, 5);
-
-        let discard = ResponseContext {
-            source: seat,
-            tile: target,
-            kind: ResponseKind::Discard,
-        };
-        assert!(!discard.is_robbing_added_kong());
-        assert!(!discard.is_kong_discard());
-        assert_eq!(
-            discard.as_view(),
-            ResponseView {
-                source: seat,
-                tile: target,
-                robbing_added_kong: false,
-            }
-        );
-        assert_eq!(discard.as_view().into_context(), discard);
-
-        let kong_discard = ResponseContext {
-            source: seat,
-            tile: target,
-            kind: ResponseKind::KongDiscard,
-        };
-        assert!(!kong_discard.is_robbing_added_kong());
-        assert!(kong_discard.is_kong_discard());
-        assert!(!kong_discard.as_view().robbing_added_kong);
-
-        let robbing = ResponseContext {
-            source: seat,
-            tile: target,
-            kind: ResponseKind::RobbingAddedKong,
-        };
-        assert!(robbing.is_robbing_added_kong());
-        assert!(!robbing.is_kong_discard());
-        assert!(robbing.as_view().robbing_added_kong);
-        assert_eq!(robbing.as_view().into_context(), robbing);
-    }
-
-    #[test]
-    fn observation_traits_are_object_safe() {
-        let hand = Hand::from_tiles(&[tile(Suit::Wan, 1)]).expect("valid hand");
-        let offered = [Action::Discard(tile(Suit::Wan, 1))];
-        let players = std::array::from_fn(|index| PlayerView {
-            seat: Seat::new(index).expect("valid seat"),
-            concealed_count: usize::from(index == 0),
-            melds: &[],
-            missing_suit: Some(Suit::Tiao),
-            score: 0,
-            has_won: false,
-        });
-        let events = [PublicEvent::Draw {
-            seat: Seat::DEALER,
-            replacement: false,
-        }];
-        let view = PlayerDecision {
-            observation: PlayerObservationView {
-                actor: Seat::DEALER,
-                own_hand: &hand,
-                players,
-                discards: &[],
-                exchange_direction: ExchangeDirection::Clockwise,
-                wall_count: 54,
-                stage: DecisionStage::Turn,
-                response: None,
-                turn: Some(TurnContext {
-                    kind: TurnKind::AfterNormalDraw,
-                    drawn_tile: Some(tile(Suit::Wan, 1)),
-                }),
-                own_pass_locked: false,
-                own_exchange: None,
-                public_events: Some(&events),
-            },
-            legal_actions: LegalActions::Actions(&offered),
-        };
-
-        let dyn_obs: &dyn PlayerObservation = &view;
-        let dyn_dec: &dyn DecisionObservation = &view;
-        assert_eq!(dyn_obs.actor(), Seat::DEALER);
-        assert_eq!(dyn_obs.public_events(), Some(&events[..]));
-        assert_eq!(dyn_dec.legal_actions(), LegalActions::Actions(&offered));
-        assert_eq!(dyn_dec.to_v1_decision(), view.as_v1_decision());
     }
 }

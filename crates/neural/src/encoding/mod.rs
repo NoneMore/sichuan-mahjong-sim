@@ -149,12 +149,6 @@ impl EncodedDecision {
         encode(decision)
     }
 
-    /// Encodes any decision implementing the player-visible
-    /// [`DecisionObservation`] contract; the same result as [`encode_decision`].
-    pub fn encode_decision<D: DecisionObservation + ?Sized>(decision: &D) -> Self {
-        encode_decision(decision)
-    }
-
     /// Position of the canonical form of `action` in [`Self::candidates`].
     ///
     /// Teacher choices are normalized through [`canonicalize`] and matched by
@@ -172,9 +166,8 @@ impl EncodedDecision {
 /// Encodes any valid pending decision implementing the player-visible
 /// [`DecisionObservation`] contract.
 ///
-/// Both [`sichuan_mahjong_sim::Decision`], [`sichuan_mahjong_sim::PlayerDecision`],
-/// and external client adapters implementing [`DecisionObservation`] are
-/// accepted without depending on [`sichuan_mahjong_sim::Game`].
+/// V1 deliberately ignores turn details, exchange memory, passed-Hu locks and
+/// event history. It treats a post-kong discard like an ordinary discard.
 pub fn encode_decision<D: DecisionObservation + ?Sized>(decision: &D) -> EncodedDecision {
     EncodedDecision {
         state: encode_state(decision),

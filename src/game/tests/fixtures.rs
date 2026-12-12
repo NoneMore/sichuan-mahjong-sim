@@ -58,15 +58,40 @@ pub(super) fn blank_game() -> Game {
     game.missing_choices = [None; PLAYER_COUNT];
     game.pass_lock = [false; PLAYER_COUNT];
     game.kong_ledger.clear();
-    game.last_draw_tile = None;
     game.stage = Stage::Action {
         seat: Seat::DEALER,
-        kind: ActionKind::Opening,
+        turn: TurnContext {
+            kind: TurnKind::Opening,
+            drawn_tile: None,
+        },
     };
     game.pending = None;
     game.legal_actions.clear();
     game.result = None;
     game
+}
+
+pub(super) fn assert_turn(game: &Game, seat: Seat, kind: TurnKind) {
+    let view = game.observe_seat(seat).expect("active hand");
+    let turn = view.turn.expect("expected seat's turn");
+    assert_eq!(turn.kind, kind);
+    match kind {
+        TurnKind::Opening | TurnKind::AfterPeng => assert_eq!(turn.drawn_tile, None),
+        TurnKind::AfterNormalDraw | TurnKind::AfterReplacementDraw => {
+            assert!(view.own_hand.contains(turn.drawn_tile.expect("drawn tile")));
+        }
+    }
+}
+
+/// Synthetic hands already include the draw; designate one tile as the latest.
+pub(super) fn set_normal_turn(game: &mut Game, seat: Seat) {
+    game.stage = Stage::Action {
+        seat,
+        turn: TurnContext {
+            kind: TurnKind::AfterNormalDraw,
+            drawn_tile: game.hands[seat.index()].tiles().next(),
+        },
+    };
 }
 
 /// Reconstructs the active wall from all remaining physical tiles in hands,
@@ -242,10 +267,7 @@ pub(super) fn added_kong_setup() -> Game {
     game.melds[0] = vec![Meld::peng(w(5), seat(1))];
     game.hands[0] = added_kong_declarer_hand();
     game.hands[1] = five_wan_waiter_hand(w(1));
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     game
 }
@@ -254,10 +276,7 @@ pub(super) fn peng_and_hu_setup() -> Game {
     let mut game = blank_game();
     game.hands[0] = five_wan_source_hand();
     game.hands[1] = peng_or_hu_waiter_hand();
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     game
 }
@@ -266,10 +285,7 @@ pub(super) fn single_waiter_setup() -> Game {
     let mut game = blank_game();
     game.hands[0] = five_wan_source_hand();
     game.hands[1] = five_wan_waiter_hand(w(1));
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     game
 }

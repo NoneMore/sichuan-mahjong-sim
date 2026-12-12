@@ -16,10 +16,7 @@ fn three_waiter_setup() -> Game {
     game.hands[1] = five_wan_waiter_hand(w(1));
     game.hands[2] = five_wan_waiter_hand(w(2));
     game.hands[3] = five_wan_waiter_hand(w(6));
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     game
 }
@@ -161,10 +158,7 @@ fn wall_exhaustion_applies_flower_pig_big_call_and_per_payment_refunds() {
             points: 2,
         },
     ];
-    game.stage = Stage::Action {
-        seat: S3,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S3);
     refresh_wall(&mut game);
     drain_wall_to_discards(&mut game);
     assert_valid(&game);

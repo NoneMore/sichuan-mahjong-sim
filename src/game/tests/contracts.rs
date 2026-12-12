@@ -43,6 +43,9 @@ fn seeded_games_terminate_zero_sum_with_all_tiles_conserved() {
             steps += 1;
             assert!(steps < 3_000, "seed {seed} did not terminate");
         }
+        assert!(Seat::ALL
+            .into_iter()
+            .all(|seat| game.observe_seat(seat).is_none()));
         let result = *game.result().expect("terminal result");
         assert_eq!(result.scores.iter().sum::<i32>(), 0, "seed {seed}");
         assert!(
@@ -167,10 +170,7 @@ fn response_options_do_not_leak_between_seats() {
         t(8),
         t(9),
     ]);
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
 
     submit_specific(&mut game, S0, Action::Discard(w(5)));
@@ -179,7 +179,14 @@ fn response_options_do_not_leak_between_seats() {
         [Action::Peng, Action::Pass],
         "seat 1 can only peng the discard"
     );
+    let mut passed = game.clone();
+    submit_specific(&mut passed, seat(1), Action::Pass);
     submit_specific(&mut game, seat(1), Action::Peng);
+    assert_eq!(
+        game.next_player_decision(),
+        passed.next_player_decision(),
+        "seat 2 must not see seat 1's staged claim"
+    );
     assert_eq!(
         game.discards[0].meld_claim, None,
         "claims are applied only after collection"
@@ -247,10 +254,7 @@ fn legal_action_buffer_is_reused_in_pipeline_order() {
         t(9),
         t(9),
     ]);
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
 
     let expected = vec![
@@ -377,10 +381,7 @@ fn debug_validate_rejects_a_self_draw_winner_marked_on_a_discard() {
     game.hands[0] = hand(&winner);
     // A historic, unclaimed discard from an earlier turn of the same hand.
     game.discards.push(DiscardInfo::new(seat(2), b(9)));
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
 
     submit_specific(&mut game, seat(0), Action::Hu);

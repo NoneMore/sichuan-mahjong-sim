@@ -22,23 +22,30 @@ fn exchange_is_collected_atomically_and_follows_the_public_direction() {
             }
             LegalActions::Actions(_) => panic!("expected exchange"),
         };
-        let Action::Exchange(tiles) = action else {
+        let Action::Exchange(mut tiles) = action else {
             unreachable!()
         };
         sent[decision.seat.index()] = tiles;
+        tiles.reverse();
 
         let snapshot = game.hands;
-        game.submit(seat(index), action).unwrap();
+        game.submit(seat(index), Action::Exchange(tiles)).unwrap();
         if index < PLAYER_COUNT - 1 {
             assert_eq!(
                 game.hands, snapshot,
                 "a partial exchange must not move tiles"
             );
-            assert!(matches!(game.stage, Stage::Exchange));
+            assert_eq!(game.training_hidden_view().completed_exchanges(), None);
+            for seat in Seat::ALL {
+                assert_eq!(game.observe_seat(seat).unwrap().own_exchange, None);
+            }
         }
     }
 
-    assert!(matches!(game.stage, Stage::Missing));
+    assert_eq!(
+        game.training_hidden_view().completed_exchanges(),
+        Some(sent)
+    );
     for seat in Seat::ALL {
         let mut expected = before[seat.index()];
         expected
@@ -49,6 +56,15 @@ fn exchange_is_collected_atomically_and_follows_the_public_direction() {
             .add_tiles(&sent[donor.index()])
             .expect("received tiles were passed legally");
         assert_eq!(game.hands[seat.index()], expected);
+        let view = game.observe_seat(seat).unwrap();
+        assert_eq!(view.stage, DecisionStage::MissingSuit);
+        assert_eq!(
+            view.own_exchange,
+            Some(OwnExchange {
+                given: sent[seat.index()],
+                received: sent[donor.index()],
+            })
+        );
     }
     assert_valid(&game);
 }
@@ -80,13 +96,7 @@ fn missing_suit_choices_are_private_until_all_four_are_collected() {
     }
 
     assert_eq!(game.missing, [Some(Suit::Tong); PLAYER_COUNT]);
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: Seat::DEALER,
-            kind: ActionKind::Opening
-        }
-    ));
+    assert_turn(&game, S0, TurnKind::Opening);
     assert_valid(&game);
 }
 
@@ -95,10 +105,7 @@ fn missing_suit_tiles_force_discards_and_block_claims() {
     let mut game = blank_game();
     game.hands[0] = hand(&[b(1), b(2), b(3), w(1), w(2), w(3)]);
     game.missing[0] = Some(Suit::Tiao);
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
 
     let actions = pending_actions(&mut game);
