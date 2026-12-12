@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
+import random
 import shutil
-from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -23,7 +22,6 @@ from mahjong_bc import (
     DecisionInputsV2,
     MahjongTransformerPolicy,
     MahjongValueNetwork,
-    ModelConfig,
     TransformerConfig,
     build_policy,
     load_policy_checkpoint,
@@ -44,7 +42,7 @@ from mahjong_rl._optimize_batches import OptimizeBatches
 from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl._rollout_runtime import RolloutRuntime
 from mahjong_rl.config import TrainConfig
-from mahjong_rl.encoding import StepV2, adapter_for_model
+from mahjong_rl.encoding import StepV2, adapter_for_encoding
 from mahjong_rl.model import FiniteChecks, critic_values, legal_log_probs
 from mahjong_rl.planning import LEARNER, TEACHER, Snapshot, build_plan
 from mahjong_rl.recovery import COMMIT_NAME, SNAPSHOT_DIR, Models, read_commit
@@ -109,7 +107,7 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
         0,
         {"2N2P": 0, "2N2T": 0},
         (snapshot,),
-        __import__("random").Random(7),
+        random.Random(7),
     )
 
     def run_collect(use_slow_on_decision: bool):
@@ -135,7 +133,7 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
             return out, gen.get_state()
 
         collector = Collector(
-            1, "ppo", encoding_version=2, forced_from_terminal=False
+            1, "ppo", adapter=learner.adapter, forced_from_terminal=False
         )
         result = execute_games(
             [item.spec for item in plan],
@@ -207,9 +205,9 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
 
         targets = training.prepare_targets(fast_out, 1, config)
         for adapter in (
-            adapter_for_model(models.actor),
-            adapter_for_model(
-                models.actor,
+            adapter_for_encoding(models.actor.encoding_version),
+            adapter_for_encoding(
+                models.actor.encoding_version,
                 history_batch_capacity=max(dist["max"] + 4, 64),
                 candidate_batch_capacity=32,
             ),
@@ -390,7 +388,7 @@ def test_v2_padding_invariance_disjoint_params_finite_grads_and_validation(
         req = DecisionRequest(spec.game_id, spec.seed, "N", d)
         beh = Behavior(decision_key(req), 1, 0, -0.5, 0.0)
         with pytest.raises(ValueError, match=match):
-            Collector(1, "ppo", encoding_version=2).accept(
+            Collector(1, "ppo", adapter=adapter_for_encoding(2)).accept(
                 AcceptedDecision(req, 0, False, beh)
             )
 
@@ -598,10 +596,10 @@ def test_v2_atomic_recovery_replay_and_profiling(tmp_path, v2_checkpoint, monkey
     assert prof["trace"] == "iteration-000002.trace.json.gz"
 
 
+@pytest.mark.parametrize("window", [0, 16])
 def test_v2_history_window_consistency_across_training_recovery_and_inference(
-    tmp_path,
+    tmp_path, window,
 ):
-    window = 16
     config = TrainConfig(
         games_per_iteration=2,
         mode_weights=(1, 1, 0),
@@ -636,7 +634,7 @@ def test_v2_history_window_consistency_across_training_recovery_and_inference(
     policy = FrozenPolicy(export)
     assert policy.max_history_len == window
 
-    # Generate a real long decision (> 16 events) and verify FrozenPolicy applies window=16.
+    # Compare inference on a full decision against explicit recent-event padding.
     env = mahjong_eval.Env(encoding_version=2)
     d = env.reset(7)
     long_decision = None
@@ -725,7 +723,7 @@ def test_mixed_v1_v2_self_play_and_recovery(tmp_path, bc_checkpoint, v2_checkpoi
 
 
 @CUDA
-def test_v2_cuda_smoke_telemetry_and_cuda_graph_readiness(tmp_path, monkeypatch):
+def test_v2_cuda_smoke_telemetry_and_cuda_graph_readiness(tmp_path):
     # CUDA Graph capture and SDPA fast paths do not require deterministic cuBLAS;
     # temporarily relax session deterministic flag for this GPU test.
     prev_det = torch.are_deterministic_algorithms_enabled()

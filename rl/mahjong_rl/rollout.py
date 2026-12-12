@@ -18,7 +18,7 @@ from mahjong_bc.constants import (
     STAGE_NAMES,
 )
 from mahjong_bc.encoding_v2 import DecisionInputsV2
-from mahjong_bc.policy import PolicyModel, _masked_log_softmax
+from mahjong_bc.policy import PolicyModel
 from mahjong_bc.transformer import MahjongValueNetwork
 from mahjong_eval.execution import (
     AcceptedDecision,
@@ -37,12 +37,9 @@ from .encoding import (
     Behavior,
     EncodingAdapter,
     RolloutStep,
-    Step,
-    StepV2,
     adapter_for_encoding,
-    adapter_for_model,
 )
-from .model import Critic, FiniteChecks, critic_values, score_policy
+from .model import Critic, FiniteChecks, critic_values, legal_log_probs
 from .planning import LEARNER, SEATS, TEACHER, PlannedGame
 
 if TYPE_CHECKING:
@@ -76,8 +73,8 @@ class LearnerSelector:
         self.generator = generator
         self.version = version
         self.profiler = profiler
-        self.adapter = adapter_for_model(
-            actor,
+        self.adapter = adapter_for_encoding(
+            actor.encoding_version,
             max_history_len=max_history_len,
             history_batch_capacity=history_batch_capacity,
             candidate_batch_capacity=candidate_batch_capacity,
@@ -107,14 +104,7 @@ class LearnerSelector:
             inputs = inputs.to(self.device)
         checks = FiniteChecks()
         with section("learner_actor"):
-            logits = score_policy(self.actor, inputs, validate=False)
-            checks.add(
-                logits, "valid candidate logits must be finite", mask=inputs.mask
-            )
-            logs = _masked_log_softmax(logits, inputs.mask)
-            checks.add(
-                logs, "legal log probabilities must be finite", mask=inputs.mask
-            )
+            logs = legal_log_probs(self.actor, inputs, checks=checks, validate=False)
         with section("learner_critic"):
             values = critic_values(
                 self.critic, inputs, checks=checks, validate=False
@@ -156,8 +146,7 @@ class Collector:
         version: int,
         phase: str,
         *,
-        encoding_version: int = ENCODING_VERSION,
-        max_history_len: int | None = None,
+        adapter: EncodingAdapter | None = None,
         forced_from_terminal: bool = False,
         trusted_native: bool = False,
     ) -> None:
@@ -165,9 +154,7 @@ class Collector:
         self.phase = phase
         self._forced_from_terminal = forced_from_terminal
         self._trusted_native = trusted_native
-        self.adapter = adapter_for_encoding(
-            encoding_version, max_history_len=max_history_len
-        )
+        self.adapter = adapter or adapter_for_encoding(ENCODING_VERSION)
         self.steps: dict[tuple[str, int], list[RolloutStep]] = {}
         self._forced_stages = dict.fromkeys(STAGE_NAMES, 0)
         self._forced_kinds = dict.fromkeys(ACTION_KIND_NAMES, 0)
@@ -308,7 +295,10 @@ def _eligible_stats(
     steps: list[RolloutStep], adapter: EncodingAdapter
 ) -> tuple[dict[str, int], dict[str, int], int, int]:
     """Compute stage, action-kind, and Hu-decline counts over unified semantics."""
-    offsets, all_kinds = adapter.action_kinds_for_steps(steps)
+    offsets = np.empty(len(steps), dtype=np.intp)
+    offsets[0] = 0
+    np.cumsum([step.candidate_count for step in steps[:-1]], out=offsets[1:])
+    all_kinds = adapter.action_kinds_for_steps(steps)
     chosen = offsets + np.asarray([step.behavior.index for step in steps], dtype=np.intp)
     kinds = all_kinds[chosen]
     offered_hu = np.logical_or.reduceat(all_kinds == HU, offsets)
@@ -349,8 +339,7 @@ def collect(
     collector = Collector(
         learner.version,
         phase,
-        encoding_version=getattr(learner, "encoding_version", ENCODING_VERSION),
-        max_history_len=config.max_history_len,
+        adapter=learner.adapter,
         forced_from_terminal=True,
         trusted_native=type(learner) is LearnerSelector,
     )

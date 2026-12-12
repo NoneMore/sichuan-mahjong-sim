@@ -14,18 +14,16 @@ from mahjong_bc.policy import (
     PolicyModel,
     _masked_log_softmax,
     masked_log_probs,
+    score_policy,
 )
 from mahjong_bc.transformer import (
     MahjongTransformerPolicy,
     MahjongValueNetwork,
-    MultiHeadAttention,
 )
 from torch import Tensor, nn
 
 from .config import AdamWConfig
 from .encoding import BatchInputs
-
-CriticModel = "Critic | MahjongValueNetwork"
 
 
 def require_finite(values: Tensor, name: str) -> None:
@@ -77,50 +75,17 @@ def rl_model_config(config: AnyModelConfig) -> AnyModelConfig:
     return config
 
 
-def enforce_zero_dropout(model: nn.Module) -> None:
-    """Ensure all dropout probabilities on an RL model are strictly zero."""
-    for module in model.modules():
-        if isinstance(module, nn.Dropout):
-            module.p = 0.0
-        elif isinstance(module, MultiHeadAttention):
-            module.dropout = 0.0
-
-
 def build_critic(actor: PolicyModel) -> Critic | MahjongValueNetwork:
     """Build an independent value network matching the actor architecture."""
     if isinstance(actor, MahjongTransformerPolicy):
-        critic = MahjongValueNetwork.from_policy(actor, share_encoder=False)
-        enforce_zero_dropout(critic)
-        return critic
+        return MahjongValueNetwork.from_policy(actor, share_encoder=False)
     if isinstance(actor, CandidatePolicy):
         return Critic(actor)
     raise TypeError(f"unsupported actor model type {type(actor).__name__}")
 
 
 def frozen(actor: PolicyModel) -> PolicyModel:
-    copy = deepcopy(actor).eval().requires_grad_(False)
-    enforce_zero_dropout(copy)
-    return copy
-
-
-def score_policy(
-    actor: nn.Module,
-    inputs: BatchInputs,
-    *,
-    validate: bool = True,
-) -> Tensor:
-    """Score padded candidates for v1, v2, or test-mock policies."""
-    if isinstance(actor, MahjongTransformerPolicy):
-        assert isinstance(inputs, DecisionInputsV2)
-        return actor.score(inputs, validate=validate)
-    if isinstance(actor, CandidatePolicy):
-        assert isinstance(inputs, DecisionInputs)
-        return actor.score(
-            inputs.states, inputs.candidates, inputs.mask, validate=validate
-        )
-    if isinstance(inputs, DecisionInputsV2):
-        return actor(inputs)
-    return actor(inputs.states, inputs.candidates, inputs.mask)
+    return deepcopy(actor).eval().requires_grad_(False)
 
 
 def legal_log_probs(

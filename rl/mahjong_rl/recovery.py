@@ -30,7 +30,6 @@ from mahjong_bc.config import (
 from mahjong_bc.constants import (
     CANDIDATE_WIDTH,
     CHECKPOINT_FORMAT_VERSION,
-    ENCODING_V2_VERSION,
     ENCODING_VERSION,
     PACKAGE_VERSION,
     ROLE_BEST,
@@ -50,7 +49,6 @@ from .history import read_committed_entries, read_iteration_games
 from .model import (
     Critic,
     build_critic,
-    enforce_zero_dropout,
     frozen,
     make_optimizer,
     rl_model_config,
@@ -197,12 +195,8 @@ def _normalize_actor_for_rl(actor: PolicyModel) -> PolicyModel:
     if isinstance(actor, MahjongTransformerPolicy) and actor.config.dropout != 0.0:
         with torch.random.fork_rng(devices=[]), torch.device("cpu"):
             clean = MahjongTransformerPolicy(rl_model_config(actor.config)).eval()
-        clean.load_state_dict(
-            {k: v.detach().cpu() for k, v in actor.state_dict().items()}, strict=True
-        )
-        enforce_zero_dropout(clean)
+        clean.load_state_dict(actor.state_dict())
         return clean
-    enforce_zero_dropout(actor)
     return actor
 
 
@@ -322,25 +316,6 @@ def load_model_state(model: nn.Module, state: dict, label: str) -> None:
     model.load_state_dict(state, strict=True)
 
 
-def checkpoint_max_history_len(loaded: LoadedCheckpoint) -> int | None:
-    """Read and validate optional history window metadata from a v3 checkpoint."""
-    if loaded.metrics is None or "max_history_len" not in loaded.metrics:
-        return None
-    window = loaded.metrics["max_history_len"]
-    if window is None:
-        return None
-    if type(window) is not int or window < 0:
-        raise ValueError(
-            f"{loaded.path} has invalid metrics.max_history_len {window!r}"
-        )
-    if loaded.encoding_version != ENCODING_V2_VERSION:
-        raise ValueError(
-            f"{loaded.path} records max_history_len on non-v2 encoding "
-            f"{loaded.encoding_version}"
-        )
-    return window
-
-
 def validate_encoding_config(
     encoding_version: int,
     config: TrainConfig,
@@ -369,17 +344,8 @@ def read_checkpoint(path: Path) -> tuple[LoadedCheckpoint, dict]:
         loaded, identity = load_checkpoint_with_identity(path)
     if loaded.role not in (ROLE_BEST, ROLE_POLICY):
         raise ValueError("RL requires a best or policy checkpoint")
-    if loaded.encoding_version not in SUPPORTED_ENCODING_VERSIONS:
-        raise ValueError(
-            f"RL requires Encoding {list(SUPPORTED_ENCODING_VERSIONS)}, "
-            f"got Encoding v{loaded.encoding_version}"
-        )
-    checkpoint_max_history_len(loaded)
     finite_state(loaded.model.state_dict(), "checkpoint weights")
     return loaded, identity
-
-
-read_bc = read_checkpoint
 
 
 def create_random_actor(
@@ -392,8 +358,8 @@ def create_random_actor(
         raise ValueError("random initialization for PPO requires dropout=0.0")
     validate_encoding_config(model_config.encoding_version, config)
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
-        actor = build_policy(model_config, seed=config.run_seed).eval()
-    enforce_zero_dropout(actor)
+        torch.random.default_generator.manual_seed(config.run_seed)
+        actor = build_policy(model_config).eval()
     finite_state(actor.state_dict(), "initial Actor")
     payload = build_payload(actor, role=ROLE_POLICY)
     buffer = io.BytesIO()
@@ -440,7 +406,6 @@ def build_actor(commit: dict) -> PolicyModel:
     config = rl_model_config(_initial_model_config(commit))
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
         actor = build_policy(config).eval()
-    enforce_zero_dropout(actor)
     load_model_state(actor, commit["models"]["actor"], "Actor")
     return actor
 
@@ -531,12 +496,7 @@ def publish_frozen_opponent(
         raise ValueError(
             f"frozen opponent {resolved} requires a best or policy checkpoint"
         )
-    if loaded.encoding_version not in SUPPORTED_ENCODING_VERSIONS:
-        raise ValueError(
-            f"frozen opponent {resolved} has unsupported encoding version "
-            f"{loaded.encoding_version}"
-        )
-    window = checkpoint_max_history_len(loaded)
+    window = loaded.max_history_len
     finite_state(loaded.model.state_dict(), "frozen opponent weights")
     digest = hashlib.sha256(data).hexdigest()
     opponent = FrozenOpponent(
@@ -548,7 +508,7 @@ def publish_frozen_opponent(
             raise ValueError(f"existing frozen opponent differs at {destination}")
     else:
         atomic_write_bytes(destination, data)
-    return opponent, _normalize_actor_for_rl(loaded.model), window
+    return opponent, loaded.model, window
 
 
 def load_frozen_opponent(
@@ -563,7 +523,7 @@ def load_frozen_opponent(
         raise ValueError(
             f"frozen opponent integrity or identity check failed for {opponent.filename}"
         )
-    return _normalize_actor_for_rl(loaded.model), checkpoint_max_history_len(loaded)
+    return loaded.model, loaded.max_history_len
 
 
 def write_commit(directory: Path, commit: dict) -> None:
@@ -582,6 +542,10 @@ def read_commit(directory: Path) -> dict:
         or commit.get("schema_version") != SCHEMA_VERSION
     ):
         raise ValueError(f"{path} is not a supported RL recovery checkpoint")
+    # Earlier schema-v2 runs predate frozen opponents. Keep status, history
+    # verification and export available without weakening new manifest checks.
+    if isinstance(commit.get("config"), dict) and "frozen_opponents" not in commit["config"]:
+        commit.setdefault("frozen_opponents", [])
     require_keys(commit, COMMIT_FIELDS, "commit")
     if not isinstance(commit["budget_extensions"], list):
         raise TypeError("invalid PPO budget extension history")
@@ -649,7 +613,7 @@ def validate_commit(
     if not isinstance(raw_frozen, list) or len(raw_frozen) != len(config.frozen_opponents):
         raise ValueError("invalid RL frozen opponent list")
     frozen_opponents = tuple(FrozenOpponent(**entry) for entry in raw_frozen)
-    for entry, index in zip(frozen_opponents, range(len(frozen_opponents)), strict=True):
+    for index, entry in enumerate(frozen_opponents):
         if (
             type(entry.index) is not int
             or entry.index != index

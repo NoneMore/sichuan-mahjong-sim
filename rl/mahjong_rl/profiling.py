@@ -127,7 +127,6 @@ class IterationProfile:
         self.padded_history_events = 0
         self.rollout_valid_history_events = 0
         self.rollout_padded_history_events = 0
-        self.gpu_memory: dict[str, int] | None = None
         self.trace = (
             profile(activities=invocation.activities) if invocation.activities else None
         )
@@ -144,14 +143,11 @@ class IterationProfile:
     @contextmanager
     def measure(self):
         self._sync()
-        if self.invocation.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(self.invocation.device)
         with self.trace if self.trace is not None else nullcontext():
             start = perf_counter()
             with self._annotation("iteration"):
                 yield
             self.seconds = perf_counter() - start
-        self.gpu_memory = gpu_memory_snapshot(self.invocation.device)
 
     def stage(self, name: str):
         return self._timed_section(name, sync=True)
@@ -173,7 +169,12 @@ class IterationProfile:
         elapsed = perf_counter() - start
         self._section_seconds[name] = self._section_seconds.get(name, 0.0) + elapsed
 
-    def publish(self, diagnostics: dict, execution: ExecutionDiagnostics) -> None:
+    def publish(
+        self,
+        diagnostics: dict,
+        execution: ExecutionDiagnostics,
+        gpu_memory: dict[str, int] | None,
+    ) -> None:
         ordinal = diagnostics["iteration"]
         prefix = f"iteration-{ordinal:06d}"
         output = self.invocation.output
@@ -234,7 +235,7 @@ class IterationProfile:
                 "history_length_distribution": diagnostics.get(
                     "history_length_distribution"
                 ),
-                "gpu_memory": self.gpu_memory,
+                "gpu_memory": gpu_memory,
                 "execution": asdict(execution),
                 "rollout": {
                     "learner_valid_candidates": self.rollout_valid_candidates,

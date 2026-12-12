@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import mahjong_bc.checkpoint as bc_io
 import pytest
 import torch
-from mahjong_bc import TransformerConfig, build_policy
+from mahjong_bc import build_policy
 from mahjong_eval.execution import ExecutionError
 from mahjong_rl import (
     _optimize_batches,
@@ -376,19 +376,6 @@ def test_rejects_incompatible_checkpoints_and_execution_failure_is_uncommitted(
         )
     assert not (tmp_path / "v1-window" / COMMIT_NAME).exists()
 
-    # v1 MLP and v2 Transformer checkpoints are both valid starting points.
-    transformer = tmp_path / "transformer.pt"
-    bc_io.save_checkpoint(
-        transformer, build_policy(TransformerConfig(d_model=16, layers=1, heads=4, ffn_hidden=32), seed=5)
-    )
-    v2_dir = tmp_path / "v2"
-    run.train(
-        transformer,
-        v2_dir,
-        config=replace(small_run, warmup_iterations=1, ppo_iterations=1),
-        iteration_limit=1,
-    )
-    assert run.status(v2_dir)["progress"]["version"] == 1
     mlp_dir = tmp_path / "mlp"
     run.train(
         directory / COMMIT_NAME,

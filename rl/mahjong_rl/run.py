@@ -36,7 +36,6 @@ from .recovery import (
     Streams,
     build_actor,
     build_status,
-    checkpoint_max_history_len,
     compatibility,
     create_random_actor,
     initial_identity,
@@ -261,7 +260,7 @@ def _run_iterations(
             )
             if measured is not None:
                 assert execution is not None
-                measured.publish(diagnostics, execution)
+                measured.publish(diagnostics, execution, performance[-1]["gpu_memory"])
             completed += 1
             phase = _phase(progress, config)
     return {**report(commit), "performance": performance}
@@ -293,7 +292,7 @@ def train(
         validate_encoding_config(
             loaded.encoding_version,
             config,
-            checkpoint_window=checkpoint_max_history_len(loaded),
+            checkpoint_window=loaded.max_history_len,
         )
         initial_actor = loaded.model
         del loaded
@@ -321,7 +320,6 @@ def train(
             "seed_cursor": config.train_seed_start,
             "placements": dict.fromkeys(MIXED_MODES, 0),
         },
-        "frozen_opponents": [],
         "last_diagnostics": None,
         "budget_extensions": [],
         "rng": streams.state(),
@@ -332,14 +330,12 @@ def train(
         else None
     )
     initial_frozen: dict[FrozenOpponent, tuple[PolicyModel, int | None]] = {}
-    frozen_entries: list[dict] = []
     for index, source_path in enumerate(config.frozen_opponents):
         opponent, model, window = publish_frozen_opponent(
             directory, Path(source_path), commit, index
         )
         initial_frozen[opponent] = (model, window)
-        frozen_entries.append(asdict(opponent))
-    commit["frozen_opponents"] = frozen_entries
+    commit["frozen_opponents"] = [asdict(opponent) for opponent in initial_frozen]
 
     history_writer = HistoryWriter.initialize(directory)
     commit["history"] = history_writer.anchor

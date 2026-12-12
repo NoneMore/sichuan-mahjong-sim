@@ -601,14 +601,14 @@ class MahjongStateEncoder(nn.Module):
         global_tok = global_tok + type_weights[_TOKEN_TYPE_GLOBAL]
         player_tok = player_tok + type_weights[_TOKEN_TYPE_PLAYER]
         tile_tok = tile_tok + type_weights[_TOKEN_TYPE_TILE]
-        families = [global_tok, player_tok, tile_tok]
-        if inputs.history_capacity:
-            history = self.history_encoder(inputs.history, self.embeddings)
-            temporal = self.history_temporal(inputs.history_mask, dtype=history.dtype)
-            families.append(history + type_weights[_TOKEN_TYPE_HISTORY] + temporal)
+        # Keep empty history in the graph: even a zero-event window must
+        # initialize the same AdamW slots as a fully masked padded batch.
+        history = self.history_encoder(inputs.history, self.embeddings)
+        temporal = self.history_temporal(inputs.history_mask, dtype=history.dtype)
+        history = history + type_weights[_TOKEN_TYPE_HISTORY] + temporal
 
         # Padded positions are never attention keys. Clear them once at the output.
-        tokens = torch.cat(families, dim=1)
+        tokens = torch.cat((global_tok, player_tok, tile_tok, history), dim=1)
         static_mask = torch.ones(
             (inputs.batch_size, 1 + PLAYER_TOKEN_COUNT + TILE_TOKEN_COUNT),
             device=tokens.device,

@@ -7,11 +7,11 @@ from typing import TYPE_CHECKING
 
 import torch
 from mahjong_bc.constants import ENCODING_V2_VERSION
-from mahjong_bc.policy import PolicyModel, _masked_log_softmax
+from mahjong_bc.policy import PolicyModel
 from mahjong_eval.execution import DecisionRequest
 
-from .encoding import adapter_for_model
-from .model import FiniteChecks, enforce_zero_dropout, frozen, score_policy
+from .encoding import adapter_for_encoding
+from .model import FiniteChecks, frozen, legal_log_probs
 
 if TYPE_CHECKING:
     from .planning import FrozenOpponent, PlannedGame, Snapshot
@@ -31,9 +31,9 @@ class _HistorySelector:
         self.actor = actor
         self.device = device
         self.generator = generator
-        v2 = getattr(actor, "encoding_version", 1) == ENCODING_V2_VERSION
-        self.adapter = adapter_for_model(
-            actor,
+        v2 = actor.encoding_version == ENCODING_V2_VERSION
+        self.adapter = adapter_for_encoding(
+            actor.encoding_version,
             max_history_len=max_history_len if v2 else None,
             history_batch_capacity=history_batch_capacity if v2 else None,
             candidate_batch_capacity=candidate_batch_capacity,
@@ -49,10 +49,7 @@ class _HistorySelector:
             [request.decision for request in requests]
         ).to(self.device)
         checks = FiniteChecks()
-        logits = score_policy(self.actor, inputs, validate=False)
-        checks.add(logits, "valid candidate logits must be finite", mask=inputs.mask)
-        logs = _masked_log_softmax(logits, inputs.mask)
-        checks.add(logs, "legal log probabilities must be finite", mask=inputs.mask)
+        logs = legal_log_probs(self.actor, inputs, checks=checks, validate=False)
         checks.validate()
         indices = torch.multinomial(logs.exp(), 1, generator=self.generator).squeeze(1)
         return indices.tolist()
@@ -89,7 +86,6 @@ class RolloutRuntime:
             actor = frozen(source)
         else:
             actor = source.to(self.device).eval().requires_grad_(False)
-            enforce_zero_dropout(actor)
         return _HistorySelector(
             actor,
             self.device,
@@ -99,32 +95,13 @@ class RolloutRuntime:
             candidate_batch_capacity=self._candidate_batch_capacity,
         )
 
-    def adopt(
-        self,
-        snapshot: Snapshot,
-        source: PolicyModel,
-        *,
-        max_history_len: int | None = None,
-    ) -> None:
-        """Take ownership of a verified model, or snapshot the live learner."""
-        window = (
-            self._max_history_len
-            if max_history_len is None and source.encoding_version == ENCODING_V2_VERSION
-            else max_history_len
-        )
+    def adopt(self, snapshot: Snapshot, source: PolicyModel) -> None:
+        """Only learner snapshots rotate; all share its architecture and window."""
         if len(self.history) == self._capacity:
-            evicted = self.history.pop(next(iter(self.history)))
-            if (
-                type(evicted.actor) is type(source)
-                and evicted.actor.config == source.config
-                and evicted.adapter.max_history_len == window
-            ):
-                evicted.actor.load_state_dict(source.state_dict(), assign=False)
-                selector = evicted
-            else:
-                selector = self._make_selector(source, max_history_len=window)
+            selector = self.history.pop(next(iter(self.history)))
+            selector.actor.load_state_dict(source.state_dict())
         else:
-            selector = self._make_selector(source, max_history_len=window)
+            selector = self._make_selector(source, max_history_len=self._max_history_len)
         self.history[snapshot] = selector
 
     def adopt_frozen(

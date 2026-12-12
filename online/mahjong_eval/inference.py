@@ -27,8 +27,7 @@ from mahjong_bc.constants import (
 from mahjong_bc.data import DecisionInputs, pad_decision_inputs
 from mahjong_bc.encoding_v2 import DecisionInputsV2, pad_decision_inputs_v2
 from mahjong_bc.errors import CheckpointError, ConfigurationError, DataError
-from mahjong_bc.policy import CandidatePolicy, greedy_indices, sample_indices
-from mahjong_bc.transformer import MahjongTransformerPolicy
+from mahjong_bc.policy import greedy_indices, sample_indices, score_policy
 from torch import Tensor
 
 from .execution import DecisionRequest
@@ -36,28 +35,6 @@ from .execution import DecisionRequest
 _SUPPORTED_ROLES = (ROLE_BEST, ROLE_POLICY)
 
 __all__ = ["FrozenPolicy", "SamplingSelector"]
-
-
-def _checkpoint_max_history_len(loaded: LoadedCheckpoint) -> int | None:
-    if loaded.metrics is None or "max_history_len" not in loaded.metrics:
-        return None
-    window = loaded.metrics["max_history_len"]
-    if window is None:
-        return None
-    if (
-        not isinstance(window, int)
-        or isinstance(window, bool)
-        or window < 0
-    ):
-        raise CheckpointError(
-            f"{loaded.path} has invalid metrics.max_history_len {window!r}"
-        )
-    if loaded.encoding_version != ENCODING_V2_VERSION:
-        raise CheckpointError(
-            f"{loaded.path} records max_history_len on non-v2 encoding "
-            f"{loaded.encoding_version}"
-        )
-    return window
 
 
 class FrozenPolicy:
@@ -121,7 +98,7 @@ class FrozenPolicy:
                 f"{loaded.path} has checkpoint role {loaded.role!r}. Frozen "
                 "inference requires a 'best' or 'policy' checkpoint."
             )
-        recorded_window = _checkpoint_max_history_len(loaded)
+        recorded_window = loaded.max_history_len
         if max_history_len is not None:
             if (
                 not isinstance(max_history_len, int)
@@ -262,15 +239,7 @@ class FrozenPolicy:
         """Score one batch already placed on the policy device."""
 
         with torch.no_grad():
-            if isinstance(inputs, DecisionInputsV2):
-                if isinstance(self._model, MahjongTransformerPolicy):
-                    return self._model.score(inputs, validate=False)
-                return self._model(inputs)
-            if isinstance(self._model, CandidatePolicy):
-                return self._model.score(
-                    inputs.states, inputs.candidates, inputs.mask, validate=False
-                )
-            return self._model(inputs.states, inputs.candidates, inputs.mask)
+            return score_policy(self._model, inputs, validate=False)
 
     def _select(
         self,

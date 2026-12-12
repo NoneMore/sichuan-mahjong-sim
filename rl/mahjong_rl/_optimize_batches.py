@@ -9,11 +9,7 @@ import torch
 from mahjong_bc.encoding_v2 import DecisionInputsV2
 from torch import Tensor
 
-from .encoding import (
-    BatchInputs,
-    EncodingAdapter,
-    adapter_for_encoding,
-)
+from .encoding import BatchInputs, EncodingAdapter
 
 if TYPE_CHECKING:
     from .training import Targets
@@ -33,10 +29,6 @@ class OptimizeBatch:
     critic_targets: Tensor | None
     policy: PolicyBatch | None
 
-    @property
-    def states(self) -> Tensor | DecisionInputsV2:
-        return self.critic_inputs
-
 
 class OptimizeBatches:
     """Slice and pad rollout rows into encoding-agnostic minibatches."""
@@ -47,16 +39,12 @@ class OptimizeBatches:
         device: str,
         *,
         ppo: bool,
-        adapter: EncodingAdapter | None = None,
+        adapter: EncodingAdapter,
     ) -> None:
         self._rows = targets.rows
         self._device = torch.device(device)
         self._ppo = ppo
-        self._adapter = (
-            adapter
-            if adapter is not None
-            else adapter_for_encoding(self._rows[0].encoding_version)
-        )
+        self._adapter = adapter
         self._selected = targets.indices
         self._old_logs = targets.old_logs
         self._advantages = targets.advantages

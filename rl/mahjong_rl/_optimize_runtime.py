@@ -15,7 +15,7 @@ from torch.nn import functional as F
 
 from . import training
 from ._optimize_batches import OptimizeBatches, PolicyBatch
-from .encoding import adapter_for_model
+from .encoding import adapter_for_encoding
 from .model import FiniteChecks, critic_values, legal_log_probs
 
 if TYPE_CHECKING:
@@ -31,8 +31,8 @@ class OptimizeRuntime:
     def __init__(self, models: Models, config: TrainConfig) -> None:
         self.models = models
         self.config = config
-        self.adapter = adapter_for_model(
-            models.actor,
+        self.adapter = adapter_for_encoding(
+            models.actor.encoding_version,
             max_history_len=config.max_history_len,
             history_batch_capacity=config.history_batch_capacity,
             candidate_batch_capacity=config.candidate_batch_capacity,

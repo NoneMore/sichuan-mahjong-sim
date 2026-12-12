@@ -71,8 +71,10 @@ mahjong-eval arena --policy rl=checkpoint:checkpoints/rl-policy.pt \
 
 `--iteration-limit` counts commits made by the current invocation across both
 phases. `--ppo-iterations` on resume specifies a total and may increase an
-exhausted budget. PPO always enforces `dropout = 0` on Transformer models so
-rollout behavior probabilities match training recomputation. Export writes a
+exhausted budget. Random Transformer initialization requires `dropout = 0`;
+PPO disables dropout on pretrained models so rollout probabilities match
+training recomputation. When fine-tuning a windowed policy, set `max_history_len`
+to its recorded value (`0` omits all event tokens). Export writes a
 standalone v3 checkpoint with role `policy` (preserving `max_history_len` in
 checkpoint metrics when configured) for
 [Arena evaluation](../online/README.md#arena-evaluation-and-cross-run-analysis).
@@ -108,7 +110,8 @@ below:
 optimizers, RNG and collection cursors, the active snapshot manifest, budget
 audit, `last_diagnostics`, and a fixed-size `history` anchor referencing
 `diagnostics.jsonl` and `games/iter-NNNNNN.jsonl.gz`. `snapshots/` holds
-immutable v3 opponents beginning at P0.
+immutable v3 opponents beginning at P0 and copies of any fixed opponents.
+Resume uses these copies, not the original checkpoint paths.
 
 `resume` checks the resolved configuration, device, source identity, active
 snapshots, history boundary, and cursors before discarding any uncommitted tail.

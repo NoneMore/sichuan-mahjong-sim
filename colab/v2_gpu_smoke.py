@@ -13,7 +13,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from itertools import count, islice
 from pathlib import Path
 
@@ -46,7 +45,7 @@ def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> str:
 def main() -> int:
     import mahjong_eval
     import torch
-    from mahjong_bc import TransformerConfig, load_policy_checkpoint
+    from mahjong_bc import TransformerConfig
     from mahjong_eval.inference import FrozenPolicy
 
     allow_cpu = os.environ.get("MAHJONG_ALLOW_CPU") == "1"
@@ -156,7 +155,7 @@ def main() -> int:
             "--profile-skip",
             "0",
             "--profile-iterations",
-            str(ppo_iters),
+            str(warmup + ppo_iters - 1),
         ],
         cwd=work,
         env=env,
@@ -170,10 +169,9 @@ def main() -> int:
         env=env,
     )
 
-    loaded = load_policy_checkpoint(export_path, device=device)
-    assert loaded.encoding_version == 2, f"expected v2 export, got {loaded.encoding_version}"
-    assert loaded.model_config.dropout == 0.0, f"expected dropout=0.0, got {loaded.model_config.dropout}"
-    policy = FrozenPolicy(export_path, device=device)
+    policy = FrozenPolicy(export_path)
+    assert policy.encoding_version == 2, f"expected v2 export, got {policy.encoding_version}"
+    assert policy.model_config.dropout == 0.0, f"expected dropout=0.0, got {policy.model_config.dropout}"
     assert policy.max_history_len == max_history_len
 
     # 4) Run short 2v2 Arena evaluation against native Teacher.

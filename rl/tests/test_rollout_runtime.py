@@ -68,7 +68,7 @@ def test_learner_and_history_match_reference_sampling_and_rng(
 
 
 @torch.no_grad()
-def test_nonfinite_actor_rejected_before_sampling_or_critic(
+def test_nonfinite_outputs_rejected_before_sampling(
     small_model, learner_and_history
 ):
     learner, history = learner_and_history
@@ -79,7 +79,7 @@ def test_nonfinite_actor_rejected_before_sampling_or_critic(
 
     small_model.candidate_scorer[-1].bias.fill_(float("inf"))
     before = learner.generator.get_state()
-    with pytest.raises(ValueError, match="valid candidate logits must be finite"):
+    with pytest.raises(ValueError, match="legal log probabilities must be finite"):
         learner.select(sample)
     assert torch.equal(learner.generator.get_state(), before)
 
@@ -87,6 +87,6 @@ def test_nonfinite_actor_rejected_before_sampling_or_critic(
     history.history[snapshot(0)].select(sample)
     history.adopt(snapshot(1), small_model)
     before = learner.generator.get_state()
-    with pytest.raises(ValueError, match="valid candidate logits must be finite"):
+    with pytest.raises(ValueError, match="legal log probabilities must be finite"):
         history.history[snapshot(1)].select(sample)
     assert torch.equal(learner.generator.get_state(), before)

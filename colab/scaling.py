@@ -60,7 +60,8 @@ def copy_file(source: Path, target: Path, *, sha256: str | None = None) -> None:
         return
     data = source.read_bytes()
     if hashlib.sha256(data).hexdigest() != sha256:
-        raise ValueError(f"RL games shard integrity check failed: {source}")
+        kind = "games shard" if source.parent.name == GAMES else "frozen opponent"
+        raise ValueError(f"RL {kind} integrity check failed: {source}")
     target.write_bytes(data)
 
 
@@ -121,6 +122,15 @@ def diagnostics_entries(data: bytes, state: dict) -> list[dict]:
 
 def game_shard(ordinal: int) -> str:
     return f"iter-{ordinal:06d}.jsonl.gz"
+
+
+def frozen_snapshots(state: dict):
+    # Fixed opponents are recovery dependencies, not learner milestones.
+    for index, entry in enumerate(state.get("frozen_opponents", ())):
+        digest = entry["sha256"]
+        if entry["index"] != index or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid frozen opponent identity")
+        yield f"f{index}-{digest}.pt", digest
 
 
 def snapshot_index(run: Path, state: dict, published=()) -> dict[int, Path]:
@@ -215,6 +225,8 @@ def restore_run(run: Path, drive: Path) -> dict:
             if not SNAPSHOT.fullmatch(name):
                 raise ValueError(f"invalid published snapshot name: {name!r}")
             shutil.copyfile(drive / "snapshots" / name, staged / "snapshots" / name)
+        for name, digest in frozen_snapshots(report["status"]):
+            copy_file(drive / "snapshots" / name, staged / "snapshots" / name, sha256=digest)
         write_timing(staged, report["timing"])
         if run.is_dir():
             run.rmdir()
@@ -258,6 +270,10 @@ def publish_run(run: Path, drive: Path, state: dict, timing: list[dict], previou
         target = drive / "snapshots" / source.name
         if not target.is_file():
             atomic_copy(source, target)
+    for name, digest in frozen_snapshots(state):
+        target = drive / "snapshots" / name
+        if not target.is_file():
+            atomic_copy(run / "snapshots" / name, target, sha256=digest)
     report = {"status": state, "timing": timing, "snapshots": [p.name for p in snapshots.values()]}
     # Only the archive publishes a new recovery point; loose files are not authoritative.
     with tempfile.TemporaryDirectory(dir=drive) as temp:

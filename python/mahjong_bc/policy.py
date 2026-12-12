@@ -13,6 +13,8 @@ import torch
 from torch import Tensor, nn
 
 from .config import AnyModelConfig, ModelConfig, TransformerConfig
+from .data import DecisionInputs
+from .encoding_v2 import DecisionInputsV2
 from .errors import ConfigurationError, DataError
 from .transformer import MahjongTransformerPolicy
 
@@ -210,6 +212,21 @@ class CandidatePolicy(nn.Module):
 
 
 PolicyModel = Union[CandidatePolicy, MahjongTransformerPolicy]
+
+
+def score_policy(
+    model: nn.Module,
+    inputs: DecisionInputs | DecisionInputsV2,
+    *,
+    validate: bool = True,
+) -> Tensor:
+    """Score a padded batch, optionally skipping previously checked values."""
+    if isinstance(inputs, DecisionInputsV2):
+        return model(inputs, validate=validate)
+    args = inputs.states, inputs.candidates, inputs.mask
+    if isinstance(model, CandidatePolicy):
+        return model(*args, validate=validate)
+    return model(*args)
 
 
 def build_policy(
