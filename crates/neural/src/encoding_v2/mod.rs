@@ -46,6 +46,7 @@
 mod codes;
 mod encode;
 mod schema;
+mod tensor;
 
 #[cfg(test)]
 mod tests;
@@ -61,4 +62,12 @@ pub use schema::{
     CandidateFeaturesV2, CandidateV2, EncodedDecisionV2, EncodedObservationV2, GlobalFeaturesV2,
     HistoryEventV2, HistoryFeaturesV2, MeldSlotV2, PlayerFeaturesV2, TileFeaturesV2,
     ENCODING_V2_VERSION, MAX_ACTION_TILES, MELD_SLOT_COUNT, PLAYER_TOKEN_COUNT, TILE_TOKEN_COUNT,
+};
+pub use tensor::{
+    encoding_v2_contract_json, pack_candidate, pack_candidate_padding, pack_global,
+    pack_history_event, pack_history_padding, pack_player, pack_tile, PackedDecisionV2,
+    PackedObservationV2, VocabContract, CANDIDATE_FEATURE_WIDTH, CANDIDATE_FIELD_NAMES,
+    GLOBAL_FEATURE_WIDTH, GLOBAL_FIELD_NAMES, HISTORY_FEATURE_WIDTH, HISTORY_FIELD_NAMES,
+    PLAYER_FEATURE_WIDTH, PLAYER_FIELD_NAMES, TENSOR_V2_CONTRACT_VERSION, TILE_FEATURE_WIDTH,
+    TILE_FIELD_NAMES, VOCABULARY_CONTRACTS,
 };

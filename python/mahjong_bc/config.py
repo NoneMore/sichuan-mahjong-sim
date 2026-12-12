@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import math
 import platform
 from dataclasses import asdict, dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Union
 
 from .constants import (
     CANDIDATE_WIDTH,
+    ENCODING_V2_VERSION,
     ENCODING_VERSION,
     MODEL_FORMAT_VERSION,
     STATE_WIDTH,
     SUIT_RANK_RESNET_MODEL_FORMAT_VERSION,
+    TRANSFORMER_MODEL_FORMAT_VERSION,
 )
 from .errors import ConfigurationError
 
 ACTIVATION_NAMES = ("relu", "gelu", "tanh")
 MODEL_ARCHITECTURES = ("mlp", "suit-rank-resnet")
+TRANSFORMER_ARCHITECTURE = "mahjong-transformer"
 
 
 def _require_mapping(value: Any, name: str) -> Mapping[str, Any]:
@@ -141,6 +145,138 @@ class ModelConfig:
             activation=value["activation"],
             architecture=value.get("architecture", "mlp"),
         )
+
+
+def _require_positive_int(value: Any, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        raise ConfigurationError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _require_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigurationError(f"{name} must be a finite number, got {value!r}")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ConfigurationError(f"{name} must be finite, got {value!r}")
+    return result
+
+
+@dataclass(frozen=True)
+class TransformerConfig:
+    """Unified Encoding v2 Mahjong Transformer architecture configuration.
+
+    Default Small configuration: ``d_model=96``, ``layers=6``, ``heads=4``,
+    ``ffn_hidden=256``, ``decoder_layers=1``, ``dropout=0.0``.
+    """
+
+    architecture: str = TRANSFORMER_ARCHITECTURE
+    encoding_version: int = ENCODING_V2_VERSION
+    d_model: int = 96
+    layers: int = 6
+    heads: int = 4
+    ffn_hidden: int = 256
+    decoder_layers: int = 1
+    dropout: float = 0.0
+    norm_eps: float = 1e-6
+
+    def __post_init__(self) -> None:
+        if self.architecture != TRANSFORMER_ARCHITECTURE:
+            raise ConfigurationError(
+                f"TransformerConfig architecture must be {TRANSFORMER_ARCHITECTURE!r}, "
+                f"got {self.architecture!r}"
+            )
+        if (
+            not isinstance(self.encoding_version, int)
+            or isinstance(self.encoding_version, bool)
+            or self.encoding_version != ENCODING_V2_VERSION
+        ):
+            raise ConfigurationError(
+                f"TransformerConfig requires encoding_version {ENCODING_V2_VERSION}, "
+                f"got {self.encoding_version!r}"
+            )
+        d_model = _require_positive_int(self.d_model, "d_model")
+        layers = _require_positive_int(self.layers, "layers")
+        heads = _require_positive_int(self.heads, "heads")
+        ffn_hidden = _require_positive_int(self.ffn_hidden, "ffn_hidden")
+        decoder_layers = _require_positive_int(self.decoder_layers, "decoder_layers")
+        if d_model % heads != 0:
+            raise ConfigurationError(
+                f"d_model ({d_model}) must be divisible by heads ({heads})"
+            )
+        dropout = _require_finite_float(self.dropout, "dropout")
+        if not 0.0 <= dropout < 1.0:
+            raise ConfigurationError(
+                f"dropout must be in [0.0, 1.0), got {self.dropout!r}"
+            )
+        norm_eps = _require_finite_float(self.norm_eps, "norm_eps")
+        if norm_eps <= 0.0:
+            raise ConfigurationError(
+                f"norm_eps must be positive, got {self.norm_eps!r}"
+            )
+        object.__setattr__(self, "d_model", d_model)
+        object.__setattr__(self, "layers", layers)
+        object.__setattr__(self, "heads", heads)
+        object.__setattr__(self, "ffn_hidden", ffn_hidden)
+        object.__setattr__(self, "decoder_layers", decoder_layers)
+        object.__setattr__(self, "dropout", dropout)
+        object.__setattr__(self, "norm_eps", norm_eps)
+
+    @property
+    def head_dim(self) -> int:
+        return self.d_model // self.heads
+
+    @property
+    def model_format_version(self) -> int:
+        return TRANSFORMER_MODEL_FORMAT_VERSION
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, value: Any) -> TransformerConfig:
+        value = _require_mapping(value, "model_config")
+        _require_exact_keys(
+            value,
+            {
+                "architecture",
+                "encoding_version",
+                "d_model",
+                "layers",
+                "heads",
+                "ffn_hidden",
+                "decoder_layers",
+                "dropout",
+                "norm_eps",
+            },
+            "model_config",
+        )
+        return cls(
+            architecture=value["architecture"],
+            encoding_version=value["encoding_version"],
+            d_model=value["d_model"],
+            layers=value["layers"],
+            heads=value["heads"],
+            ffn_hidden=value["ffn_hidden"],
+            decoder_layers=value["decoder_layers"],
+            dropout=value["dropout"],
+            norm_eps=value["norm_eps"],
+        )
+
+
+AnyModelConfig = Union[ModelConfig, TransformerConfig]
+
+
+def model_config_from_dict(value: Any) -> AnyModelConfig:
+    """Deserialize either a v1 ``ModelConfig`` or a v2 ``TransformerConfig``."""
+
+    mapping = _require_mapping(value, "model_config")
+    if (
+        mapping.get("architecture") == TRANSFORMER_ARCHITECTURE
+        or mapping.get("encoding_version") == ENCODING_V2_VERSION
+    ):
+        return TransformerConfig.from_dict(mapping)
+    return ModelConfig.from_dict(mapping)
 
 
 @dataclass(frozen=True)

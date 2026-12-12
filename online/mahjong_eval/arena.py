@@ -245,6 +245,7 @@ def load_arena_policies(
     *,
     device: str = "cpu",
     runtime_encoding: int | None = None,
+    supported_encodings: Sequence[int] | None = None,
 ) -> tuple[dict[str, execution.Selector | execution.NativeTeacher], dict[str, dict[str, Any]], str | None]:
     """Instantiate Arena selectors and collect their immutable provenance records.
 
@@ -296,7 +297,15 @@ def load_arena_policies(
         policy_device = str(policy.device)
         if resolved_device is None:
             resolved_device = policy_device
-        if (
+        if supported_encodings is not None:
+            allowed = tuple(int(v) for v in supported_encodings)
+            if int(identity["encoding_version"]) not in allowed:
+                raise ArenaError(
+                    f"policy {spec.policy_id!r} checkpoint encoding version "
+                    f"{identity['encoding_version']} is not supported by native "
+                    f"runtime versions {list(allowed)}"
+                )
+        elif (
             runtime_encoding is not None
             and int(identity["encoding_version"]) != int(runtime_encoding)
         ):
@@ -428,14 +437,18 @@ def _validate_policy_entry(
             f"policies.{policy_id}",
         )
         checkpoint = records._validate_checkpoint_identity(entry["checkpoint"])
-        if (
-            expected_encoding is not None
-            and checkpoint["encoding_version"] != expected_encoding
-        ):
-            raise records.RecordError(
-                f"policies.{policy_id}.checkpoint.encoding_version differs from "
-                "metadata.encoding_version"
-            )
+        if expected_encoding is not None:
+            if isinstance(expected_encoding, int):
+                if checkpoint["encoding_version"] != expected_encoding:
+                    raise records.RecordError(
+                        f"policies.{policy_id}.checkpoint.encoding_version differs from "
+                        "metadata.encoding_version"
+                    )
+            elif checkpoint["encoding_version"] not in expected_encoding:
+                raise records.RecordError(
+                    f"policies.{policy_id}.checkpoint.encoding_version is not in "
+                    "metadata.supported_encoding_versions"
+                )
         provenance = entry["training_provenance"]
         if provenance is not None:
             records._require_mapping(
@@ -605,8 +618,24 @@ class ArenaPlan:
             metadata_copy, has_checkpoint=has_checkpoint, seeds=seeds
         )
         encoding_version = int(validated_meta["encoding_version"])
+        raw_supported = validated_meta.get("supported_encoding_versions")
+        expected_encoding: int | set[int] = encoding_version
+        if raw_supported is not None:
+            if not isinstance(raw_supported, Sequence) or isinstance(
+                raw_supported, (str, bytes)
+            ) or not raw_supported:
+                raise records.RecordError(
+                    "metadata.supported_encoding_versions must be a nonempty sequence of integers"
+                )
+            supported_set = {
+                records._require_int(
+                    v, "metadata.supported_encoding_versions[]", minimum=1
+                )
+                for v in raw_supported
+            }
+            expected_encoding = supported_set
         for pid, entry in policies_copy.items():
-            _validate_policy_entry(pid, entry, expected_encoding=encoding_version)
+            _validate_policy_entry(pid, entry, expected_encoding=expected_encoding)
 
         matchup_copy = copy.deepcopy(
             dict(records._require_mapping(self.matchup, "matchup"))
@@ -1197,6 +1226,7 @@ def _wrap_synchronized_policies(
             wrapped[policy_id] = execution._SynchronizedSelector(
                 selector.select,
                 lambda dev=device: _synchronize_device(dev),
+                encoding_version=getattr(selector, "encoding_version", 1),
             )
         else:
             wrapped[policy_id] = selector

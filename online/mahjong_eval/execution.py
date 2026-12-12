@@ -120,6 +120,7 @@ class _SynchronizedSelector:
 
     select: Callable[[Sequence[DecisionRequest]], Sequence[int]]
     synchronize: Callable[[], None]
+    encoding_version: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -562,8 +563,19 @@ def execute_games(
                     for seat, policy in enumerate(spec.seat_policies)
                     if policy in teachers
                 )
+            seat_encodings = (
+                _seat_encoding_versions(spec, registry, teachers)
+                if native_env
+                else None
+            )
             game = _start_game(
-                spec, env_factory, decision_limit, trace, stats, teacher_mask=teacher_mask
+                spec,
+                env_factory,
+                decision_limit,
+                trace,
+                stats,
+                teacher_mask=teacher_mask,
+                seat_encodings=seat_encodings,
             )
             next_game += 1
             if advance(game):
@@ -690,6 +702,35 @@ def _game_error(
     )
 
 
+def _seat_encoding_versions(
+    spec: GameSpec,
+    registry: Mapping[str, Selector | NativeTeacher],
+    teachers: set[str],
+) -> tuple[int, int, int, int]:
+    """Resolve per-seat native encoding versions for one game."""
+
+    raw: list[int | None] = []
+    non_teacher_versions: set[int] = set()
+    for policy in spec.seat_policies:
+        if policy in teachers:
+            raw.append(None)
+            continue
+        version = getattr(registry[policy], "encoding_version", 1)
+        if not is_int(version) or version not in (1, 2):
+            raise _game_error(
+                spec,
+                f"policy {policy!r} declared unsupported encoding_version {version!r}",
+            )
+        raw.append(version)
+        non_teacher_versions.add(version)
+    teacher_default = (
+        next(iter(non_teacher_versions)) if len(non_teacher_versions) == 1 else 1
+    )
+    resolved = tuple(teacher_default if v is None else v for v in raw)
+    assert len(resolved) == SEAT_COUNT
+    return resolved  # type: ignore[return-value]
+
+
 def _start_game(
     spec: GameSpec,
     env_factory: Callable[..., Any],
@@ -698,9 +739,21 @@ def _start_game(
     stats: _RunStats | None,
     *,
     teacher_mask: int | None,
+    seat_encodings: tuple[int, int, int, int] | None = None,
 ) -> _RunningGame:
     try:
-        env = env_factory(decision_limit=decision_limit)
+        if seat_encodings is None or seat_encodings == (1, 1, 1, 1):
+            env = env_factory(decision_limit=decision_limit)
+        elif len(set(seat_encodings)) == 1:
+            env = env_factory(
+                decision_limit=decision_limit,
+                encoding_version=seat_encodings[0],
+            )
+        else:
+            env = env_factory(
+                decision_limit=decision_limit,
+                seat_encoding_versions=seat_encodings,
+            )
     except Exception as exc:
         raise _game_error(spec, "environment creation failed", cause=exc) from exc
     begin = time.perf_counter() if stats is not None else 0.0

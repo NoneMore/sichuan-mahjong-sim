@@ -337,8 +337,10 @@ def test_observation_surface_is_isolated_and_hidden_information_free() -> None:
         "advance",
         "commit",
         "decision_limit",
+        "encoding_version",
         "reset",
         "reset_fast",
+        "seat_encoding_versions",
         "step",
         "teacher_index",
     }

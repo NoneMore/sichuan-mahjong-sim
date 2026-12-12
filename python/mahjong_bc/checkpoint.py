@@ -18,19 +18,21 @@ from typing import Any, BinaryIO, Mapping
 import torch
 
 from ._device import resolve_device
-from .config import ModelConfig
+from .config import AnyModelConfig, TransformerConfig, model_config_from_dict
 from .constants import (
     CHECKPOINT_FORMAT_VERSION,
     CHECKPOINT_KIND,
-    ENCODING_VERSION,
     MODEL_FORMAT_VERSION,
     PACKAGE_VERSION,
     ROLE_POLICY,
     ROLES,
     SUIT_RANK_RESNET_MODEL_FORMAT_VERSION,
+    SUPPORTED_ENCODING_VERSIONS,
+    TRANSFORMER_MODEL_FORMAT_VERSION,
 )
 from .errors import CheckpointError, ConfigurationError
-from .policy import CandidatePolicy
+from .policy import CandidatePolicy, PolicyModel
+from .transformer import MahjongTransformerPolicy
 
 _CHECKPOINT_KEYS = {
     "kind",
@@ -64,8 +66,8 @@ class LoadedCheckpoint:
     """A loaded, eval-mode policy plus optional JSON-safe training metadata."""
 
     path: Path
-    model: CandidatePolicy
-    model_config: ModelConfig
+    model: PolicyModel
+    model_config: AnyModelConfig
     role: str
     package_version: str
     checkpoint_format_version: int
@@ -214,17 +216,21 @@ def _validate_versioned_payload(payload: Any, path: Path) -> Mapping[str, Any]:
             f"supported version is {CHECKPOINT_FORMAT_VERSION}"
         )
     model_version = payload["model_format_version"]
-    readable_models = (MODEL_FORMAT_VERSION, SUIT_RANK_RESNET_MODEL_FORMAT_VERSION)
+    readable_models = (
+        MODEL_FORMAT_VERSION,
+        SUIT_RANK_RESNET_MODEL_FORMAT_VERSION,
+        TRANSFORMER_MODEL_FORMAT_VERSION,
+    )
     if model_version not in readable_models:
         raise CheckpointError(
             f"{path} has model format version {model_version}; "
             f"supported versions are {list(readable_models)}"
         )
     encoding_version = payload["encoding_version"]
-    if encoding_version != ENCODING_VERSION:
+    if encoding_version not in SUPPORTED_ENCODING_VERSIONS:
         raise CheckpointError(
             f"{path} has encoding version {encoding_version}; "
-            f"supported version is {ENCODING_VERSION}"
+            f"supported versions are {list(SUPPORTED_ENCODING_VERSIONS)}"
         )
     role = payload["role"]
     if role not in ROLES:
@@ -248,7 +254,7 @@ def _validate_versioned_payload(payload: Any, path: Path) -> Mapping[str, Any]:
 
 
 def build_payload(
-    model: CandidatePolicy,
+    model: PolicyModel,
     *,
     role: str = ROLE_POLICY,
     training: Mapping[str, Any] | None = None,
@@ -256,8 +262,10 @@ def build_payload(
 ) -> dict[str, Any]:
     """Build the versioned checkpoint payload without touching the filesystem."""
 
-    if not isinstance(model, CandidatePolicy):
-        raise ConfigurationError("model must be a CandidatePolicy")
+    if not isinstance(model, (CandidatePolicy, MahjongTransformerPolicy)):
+        raise ConfigurationError(
+            "model must be a CandidatePolicy or MahjongTransformerPolicy"
+        )
     if role not in ROLES:
         raise ConfigurationError(f"unsupported checkpoint role {role!r}")
     if role == ROLE_POLICY and training is not None:
@@ -270,7 +278,7 @@ def build_payload(
         "kind": CHECKPOINT_KIND,
         "checkpoint_format_version": CHECKPOINT_FORMAT_VERSION,
         "model_format_version": model.config.model_format_version,
-        "encoding_version": ENCODING_VERSION,
+        "encoding_version": model.config.encoding_version,
         "package_version": PACKAGE_VERSION,
         "role": role,
         "model_config": model.config.to_dict(),
@@ -282,7 +290,7 @@ def build_payload(
 
 def save_checkpoint(
     path: Path | str,
-    model: CandidatePolicy,
+    model: PolicyModel,
     *,
     role: str = ROLE_POLICY,
     training: Mapping[str, Any] | None = None,
@@ -322,7 +330,7 @@ def _load_checkpoint(
         raise CheckpointError(f"failed to read checkpoint {source}: {exc}") from exc
     payload = _validate_versioned_payload(raw, source)
     try:
-        model_config = ModelConfig.from_dict(payload["model_config"])
+        model_config = model_config_from_dict(payload["model_config"])
     except ConfigurationError as exc:
         raise CheckpointError(f"invalid model configuration: {exc}") from exc
     if payload["model_format_version"] != model_config.model_format_version:
@@ -334,7 +342,11 @@ def _load_checkpoint(
             "checkpoint encoding version does not match its model configuration"
         )
     raw_model_state = payload["model_state"]
-    model = CandidatePolicy(model_config)
+    model: PolicyModel = (
+        MahjongTransformerPolicy(model_config)
+        if isinstance(model_config, TransformerConfig)
+        else CandidatePolicy(model_config)
+    )
     try:
         model.load_state_dict(raw_model_state, strict=True)
     except Exception as exc:

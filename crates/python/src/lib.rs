@@ -22,6 +22,7 @@ use sichuan_mahjong_neural::collection::{
 use sichuan_mahjong_neural::encoding::{
     canonicalize, encode, ACTION_WIDTH, ENCODING_VERSION, STATE_WIDTH,
 };
+use sichuan_mahjong_neural::encoding_v2::ENCODING_V2_VERSION;
 use sichuan_mahjong_sim::policy::{HeuristicCache, HeuristicPolicy, Policy, DEFAULT_BUDGET_BYTES};
 use sichuan_mahjong_sim::runner::DEFAULT_DECISION_LIMIT;
 use sichuan_mahjong_sim::Game;
@@ -30,7 +31,9 @@ mod env;
 mod snapshot;
 
 use env::{limit_error, make_decision_id, Env};
-use snapshot::{action_dict, set_terminal_fields, Decision, Terminal};
+use snapshot::{
+    action_dict, encoding_v2_contract_dict, set_terminal_fields, Decision, DecisionV2, Terminal,
+};
 
 create_exception!(mahjong_eval._native, MahjongEvalError, PyException);
 create_exception!(
@@ -201,6 +204,13 @@ fn seed_split(seed: u64) -> &'static str {
     rust_seed_split(seed).as_str()
 }
 
+/// Returns the frozen Encoding v2 tensor contract (vocabularies, sentinels,
+/// shapes, dtypes, field orders, and canonical padding rows) directly from Rust.
+#[pyfunction]
+fn encoding_v2_contract(py: Python<'_>) -> PyResult<Py<PyDict>> {
+    encoding_v2_contract_dict(py)
+}
+
 /// Compile-time source identity for the executing extension.
 ///
 /// `extension` covers this binding crate plus the simulator core and neural
@@ -213,6 +223,10 @@ fn compiled_source(py: Python<'_>) -> PyResult<Py<PyAny>> {
     root.set_item("extension", extension_build_dict(py)?)?;
     root.set_item("environment", environment_dict(py)?)?;
     root.set_item("encoding_version", ENCODING_VERSION)?;
+    root.set_item(
+        "supported_encoding_versions",
+        vec![ENCODING_VERSION, ENCODING_V2_VERSION],
+    )?;
     Ok(root.into_any().unbind())
 }
 
@@ -258,12 +272,14 @@ fn environment_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Env>()?;
     module.add_class::<Decision>()?;
+    module.add_class::<DecisionV2>()?;
     module.add_class::<Terminal>()?;
     module.add_class::<TeacherCache>()?;
     module.add_function(wrap_pyfunction!(native_teacher_replay, module)?)?;
     module.add_function(wrap_pyfunction!(split_bucket, module)?)?;
     module.add_function(wrap_pyfunction!(seed_split, module)?)?;
     module.add_function(wrap_pyfunction!(compiled_source, module)?)?;
+    module.add_function(wrap_pyfunction!(encoding_v2_contract, module)?)?;
     module.add(
         "MahjongEvalError",
         module.py().get_type::<MahjongEvalError>(),
@@ -287,6 +303,11 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("GameRuleError", module.py().get_type::<GameRuleError>())?;
     module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add("ENCODING_VERSION", ENCODING_VERSION)?;
+    module.add("ENCODING_V2_VERSION", ENCODING_V2_VERSION)?;
+    module.add(
+        "SUPPORTED_ENCODING_VERSIONS",
+        (ENCODING_VERSION, ENCODING_V2_VERSION),
+    )?;
     module.add("STATE_WIDTH", STATE_WIDTH)?;
     module.add("CANDIDATE_WIDTH", ACTION_WIDTH)?;
     module.add("DEFAULT_DECISION_LIMIT", DEFAULT_DECISION_LIMIT)?;

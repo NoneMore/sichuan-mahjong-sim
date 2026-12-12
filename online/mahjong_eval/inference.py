@@ -15,17 +15,20 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch
+from mahjong_bc import resolve_device
 from mahjong_bc.checkpoint import LoadedCheckpoint, load_policy_checkpoint
-from mahjong_bc.config import ModelConfig
+from mahjong_bc.config import AnyModelConfig
 from mahjong_bc.constants import (
+    ENCODING_V2_VERSION,
+    ENCODING_VERSION,
     FORCED_CANDIDATE_COUNT,
     ROLE_BEST,
     ROLE_POLICY,
 )
 from mahjong_bc.data import DecisionInputs, pad_decision_inputs
+from mahjong_bc.encoding_v2 import DecisionInputsV2, pad_decision_inputs_v2
 from mahjong_bc.errors import CheckpointError, ConfigurationError, DataError
 from mahjong_bc.policy import greedy_indices, sample_indices
-from mahjong_bc import resolve_device
 from torch import Tensor
 
 from .execution import DecisionRequest
@@ -127,7 +130,7 @@ class FrozenPolicy:
         return self._loaded.encoding_version
 
     @property
-    def model_config(self) -> ModelConfig:
+    def model_config(self) -> AnyModelConfig:
         return self._loaded.model_config
 
     @property
@@ -170,6 +173,31 @@ class FrozenPolicy:
         if not items:
             return []
 
+        if self.encoding_version == ENCODING_V2_VERSION:
+            inputs_v2 = pad_decision_inputs_v2(items)
+            selected = [0] * len(items)
+            active = [
+                row
+                for row, count in enumerate(inputs_v2.mask.sum(dim=1).tolist())
+                if count > FORCED_CANDIDATE_COUNT
+            ]
+            if not active:
+                return selected
+            rows = torch.tensor(active, dtype=torch.int64)
+            active_inputs_v2 = inputs_v2.index_select(rows)
+            for row, index in zip(
+                active, self._select(active_inputs_v2, generator=generator)
+            ):
+                selected[row] = index
+            return selected
+
+        for item in items:
+            item_encoding = getattr(item, "encoding_version", ENCODING_VERSION)
+            if item_encoding != ENCODING_VERSION:
+                raise DataError(
+                    f"expected Encoding v{ENCODING_VERSION} decision, "
+                    f"got encoding_version={item_encoding!r}"
+                )
         inputs = pad_decision_inputs(items)
         selected = [0] * len(items)
         active = [
@@ -189,14 +217,19 @@ class FrozenPolicy:
             selected[row] = index
         return selected
 
-    def _score(self, inputs: DecisionInputs) -> Tensor:
+    def _score(self, inputs: DecisionInputs | DecisionInputsV2) -> Tensor:
         """Score one batch already placed on the policy device."""
 
         with torch.no_grad():
+            if isinstance(inputs, DecisionInputsV2):
+                return self._model(inputs)
             return self._model(inputs.states, inputs.candidates, inputs.mask)
 
     def _select(
-        self, inputs: DecisionInputs, *, generator: torch.Generator | None
+        self,
+        inputs: DecisionInputs | DecisionInputsV2,
+        *,
+        generator: torch.Generator | None,
     ) -> list[int]:
         moved = inputs.to(self._device)
         logits = self._score(moved)
@@ -222,6 +255,10 @@ class SamplingSelector:
             )
         self._policy = policy
         self._generator = generator
+
+    @property
+    def encoding_version(self) -> int:
+        return self._policy.encoding_version
 
     def select(self, requests: Sequence[DecisionRequest]) -> list[int]:
         """Sample one local canonical index per request."""

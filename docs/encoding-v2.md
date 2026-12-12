@@ -108,3 +108,42 @@ a lower claim) locks Hu until the player's next draw. The lock and current
 legal candidates distinguish follow-up decisions on the same turn or discard
 even when the public timeline has not changed. The encoder does not infer
 private passes or overridden claims from public events.
+
+## Native tensor contract and history boundaries
+
+The [Rust tensor contract](../crates/neural/src/encoding_v2/tensor.rs) is the
+single source of truth for flat cross-language arrays, field orders, dtypes,
+vocabularies, and canonical padding rows. Both
+[`mahjong_eval.encoding_v2_contract()`](../crates/python/src/lib.rs) and the
+Rust-verified [`python/mahjong_bc/_encoding_v2_contract.json`](../python/mahjong_bc/_encoding_v2_contract.json)
+export this exact contract.
+
+| Tensor | Dtype | Shape (single / batched) | Notes |
+| --- | --- | --- | --- |
+| `tiles` | `uint8` | `(27, 27)` / `(B, 27, 27)` | Canonical tile order |
+| `players` | `uint8` | `(4, 21)` / `(B, 4, 21)` | Relative seat order (`0 = self`) |
+| `player_scores` | `int32` | `(4,)` / `(B, 4)` | Exact unclipped net scores |
+| `global_features` | `uint8` | `(20,)` / `(B, 20)` | Includes `history_availability` and `own_draws_availability` |
+| `history_len` / `history_lengths` | `int32` | scalar / `(B,)` | True event count (`u16` promoted to `int32`) |
+| `history` | `uint8` | `(H, 20)` / `(B, H_max, 20)` | Padded with `HistoryEventV2::padding()` |
+| `history_mask` | `bool` | — / `(B, H_max)` | `True` for valid chronological events |
+| `candidates` | `uint8` | `(C, 6)` / `(B, C_max, 6)` | Padded with `CandidateFeaturesV2::padding()` |
+| `candidate_mask` | `bool` | — / `(B, C_max)` | `True` for legal candidates (`>= 1` per row) |
+
+`Env(encoding_version=2)` uses `Game::with_history` and `next_player_decision()`
+and emits `DecisionV2` snapshots. `Env(seat_encoding_versions=(...))` supports
+mixed v1/v2 games on one authoritative game handle.
+
+Downstream v2 consumers ([`mahjong_bc.encoding_v2`](../python/mahjong_bc/encoding_v2.py))
+enforce the following history boundaries:
+
+- **Full history**: `history_availability=Present`, `own_draws_availability=Present`,
+  `history_lengths == valid_events`.
+- **Empty present history**: `history_availability=Present`, `valid_events == 0`
+  (opening exchange).
+- **Unavailable (missing) history**: `history_availability=Unavailable`. Must
+  have zero valid events and `history_lengths == 0`.
+- **Partial history**: either public-only (`history_availability=Present`,
+  `own_draws_availability=Unavailable`) or a recent-event window where
+  `history_availability=Present` and `history_lengths >= valid_events`.
+  `history_availability=Unavailable` with nonzero events or length is rejected.

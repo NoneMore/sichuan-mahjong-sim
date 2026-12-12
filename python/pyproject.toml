@@ -19,6 +19,9 @@ dev = ["pytest>=8"]
 [tool.setuptools]
 packages = ["mahjong_bc"]
 
+[tool.setuptools.package-data]
+mahjong_bc = ["_encoding_v2_contract.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
