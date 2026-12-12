@@ -5,137 +5,62 @@ use super::*;
 use sichuan_mahjong_sim::{Action, Suit, Tile};
 
 #[test]
-fn all_discrete_code_vocabularies_round_trip_and_reject_out_of_range() {
-    for raw in 0..BoolCode::VOCAB_SIZE as u8 {
-        let code = BoolCode::from_id(raw).expect("valid BoolCode id");
-        assert_eq!(code.id(), raw);
+fn categorical_ids_match_the_frozen_v2_order() {
+    macro_rules! check {
+        ($code:ident: $($value:ident),+ $(,)?) => {{
+            let codes = [$($code::$value),+];
+            assert_eq!($code::VOCAB_SIZE, codes.len());
+            for (id, code) in codes.into_iter().enumerate() {
+                assert_eq!(code.id(), id as u8);
+                assert_eq!($code::from_id(id as u8), Some(code));
+            }
+            assert_eq!($code::from_id(codes.len() as u8), None);
+        }};
     }
-    assert_eq!(BoolCode::from_id(BoolCode::VOCAB_SIZE as u8), None);
-    assert_ne!(BoolCode::KnownFalse.id(), BoolCode::NotApplicable.id());
-    assert_ne!(BoolCode::KnownFalse.id(), BoolCode::Unknown.id());
-    assert_ne!(BoolCode::KnownFalse.id(), BoolCode::Padding.id());
-    assert_ne!(BoolCode::NotApplicable.id(), BoolCode::Unknown.id());
-    assert_ne!(BoolCode::NotApplicable.id(), BoolCode::Padding.id());
-    assert_ne!(BoolCode::Unknown.id(), BoolCode::Padding.id());
+    check!(BoolCode: KnownFalse, KnownTrue, NotApplicable, Unknown, Padding);
+    check!(SuitCode: Wan, Tong, Tiao, NotApplicable, Unknown, Padding);
+    check!(RelativeSeatCode: SelfSeat, NextClockwise, Opposite, PreviousClockwise, NotApplicable, Unknown, Padding);
+    check!(ExchangeDirectionCode: Clockwise, CounterClockwise, Opposite, NotApplicable, Unknown, Padding);
+    check!(StageCode: Exchange, MissingSuit, Turn, DiscardResponse, AddedKongResponse, Padding);
+    check!(TurnKindCode: Opening, AfterNormalDraw, AfterReplacementDraw, AfterPeng, NotApplicable, Unknown, Padding);
+    check!(ResponseKindCode: Discard, KongDiscard, RobbingAddedKong, UnclassifiedDiscard, NotApplicable, Unknown, Padding);
+    check!(MeldKindCode: Peng, OpenKong, AddedKong, ConcealedKong, NotApplicable, Unknown, Padding);
+    check!(WinMethodCode: Discard, SelfDraw, AfterKong, KongDiscard, RobbingKong, NotApplicable, Unknown, Padding);
+    check!(HistoryEventKindCode: ExchangeCompleted, MissingSuitsDeclared, Draw, Discard, AddedKongProposed, MeldDeclared, Win, Unknown, Padding);
+    check!(ActionKindCode: Exchange, ChooseMissing, Discard, Peng, OpenKong, ConcealedKong, AddedKong, Hu, Pass, Padding);
+    check!(HistoryAvailability: Unavailable, Present);
+    check!(ExchangeMemoryStatus: NotApplicable, Unknown, Known, Padding);
+}
 
+#[test]
+fn numeric_sentinels_are_not_domain_values() {
     for raw in 0..TileCode::VOCAB_SIZE as u8 {
-        let code = TileCode::from_id(raw).expect("valid TileCode id");
+        let code = TileCode::from_id(raw).unwrap();
         assert_eq!(code.id(), raw);
-        assert_eq!(code.as_tile().is_some(), raw < 27);
+        assert_eq!(code.as_tile(), Tile::from_index(raw));
     }
-    assert_eq!(TileCode::from_id(TileCode::VOCAB_SIZE as u8), None);
-    assert_eq!(TileCode::NOT_APPLICABLE.as_tile(), None);
-    assert_eq!(TileCode::UNKNOWN.as_tile(), None);
-    assert_eq!(TileCode::PADDING.as_tile(), None);
-    assert!(TileCode::PADDING.is_padding());
-    assert!(!TileCode::UNKNOWN.is_padding());
-    assert!(!TileCode::NOT_APPLICABLE.is_padding());
-
-    for raw in 0..SuitCode::VOCAB_SIZE as u8 {
-        assert_eq!(SuitCode::from_id(raw).unwrap().id(), raw);
+    assert_eq!(TileCode::from_id(30), None);
+    assert_eq!(FanCode::from_id(9), None);
+    assert_eq!(ExchangeTileCountCode::from_id(7), None);
+    for tile in Tile::ALL {
+        assert_eq!(TileCode::from_tile(tile).as_tile(), Some(tile));
     }
-    assert_eq!(SuitCode::from_id(SuitCode::VOCAB_SIZE as u8), None);
-
-    for raw in 0..RelativeSeatCode::VOCAB_SIZE as u8 {
-        assert_eq!(RelativeSeatCode::from_id(raw).unwrap().id(), raw);
+    for code in [
+        TileCode::NOT_APPLICABLE,
+        TileCode::UNKNOWN,
+        TileCode::PADDING,
+    ] {
+        assert_eq!(code.as_tile(), None);
     }
-    assert_eq!(
-        RelativeSeatCode::from_id(RelativeSeatCode::VOCAB_SIZE as u8),
-        None
-    );
-
-    for raw in 0..ExchangeDirectionCode::VOCAB_SIZE as u8 {
-        assert_eq!(ExchangeDirectionCode::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(
-        ExchangeDirectionCode::from_id(ExchangeDirectionCode::VOCAB_SIZE as u8),
-        None
-    );
-
-    for raw in 0..StageCode::VOCAB_SIZE as u8 {
-        assert_eq!(StageCode::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(StageCode::from_id(StageCode::VOCAB_SIZE as u8), None);
-
-    for raw in 0..TurnKindCode::VOCAB_SIZE as u8 {
-        assert_eq!(TurnKindCode::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(TurnKindCode::from_id(TurnKindCode::VOCAB_SIZE as u8), None);
-
-    for raw in 0..ResponseKindCode::VOCAB_SIZE as u8 {
-        assert_eq!(ResponseKindCode::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(
-        ResponseKindCode::from_id(ResponseKindCode::VOCAB_SIZE as u8),
-        None
-    );
-
-    for raw in 0..MeldKindCode::VOCAB_SIZE as u8 {
-        assert_eq!(MeldKindCode::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(MeldKindCode::from_id(MeldKindCode::VOCAB_SIZE as u8), None);
-
-    for raw in 0..WinMethodCode::VOCAB_SIZE as u8 {
-        assert_eq!(WinMethodCode::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(
-        WinMethodCode::from_id(WinMethodCode::VOCAB_SIZE as u8),
-        None
-    );
-
-    for raw in 0..HistoryEventKindCode::VOCAB_SIZE as u8 {
-        assert_eq!(HistoryEventKindCode::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(
-        HistoryEventKindCode::from_id(HistoryEventKindCode::VOCAB_SIZE as u8),
-        None
-    );
-
-    for raw in 0..ActionKindCode::VOCAB_SIZE as u8 {
-        assert_eq!(ActionKindCode::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(
-        ActionKindCode::from_id(ActionKindCode::VOCAB_SIZE as u8),
-        None
-    );
-
-    for raw in 0..FanCode::VOCAB_SIZE as u8 {
-        let code = FanCode::from_id(raw).unwrap();
-        assert_eq!(code.id(), raw);
-        assert_eq!(code.as_fan().is_some(), raw <= FanCode::MAX_FAN);
-    }
-    assert_eq!(FanCode::from_id(FanCode::VOCAB_SIZE as u8), None);
-    assert_eq!(FanCode::from_capped_fan(99), FanCode::UNKNOWN);
-
-    for raw in 0..ExchangeTileCountCode::VOCAB_SIZE as u8 {
-        let code = ExchangeTileCountCode::from_id(raw).unwrap();
-        assert_eq!(code.id(), raw);
-        assert_eq!(code.as_count().is_some(), raw <= 3);
-    }
-    assert_eq!(
-        ExchangeTileCountCode::from_id(ExchangeTileCountCode::VOCAB_SIZE as u8),
-        None
-    );
+    assert_eq!(FanCode::from_capped_fan(5).as_fan(), Some(5));
+    assert_eq!(FanCode::from_capped_fan(6), FanCode::UNKNOWN);
+    assert_eq!(FanCode::NOT_APPLICABLE.as_fan(), None);
+    assert_eq!(ExchangeTileCountCode::from_count(3).as_count(), Some(3));
     assert_eq!(
         ExchangeTileCountCode::from_count(4),
         ExchangeTileCountCode::UNKNOWN
     );
-
-    for raw in 0..HistoryAvailability::VOCAB_SIZE as u8 {
-        assert_eq!(HistoryAvailability::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(
-        HistoryAvailability::from_id(HistoryAvailability::VOCAB_SIZE as u8),
-        None
-    );
-
-    for raw in 0..ExchangeMemoryStatus::VOCAB_SIZE as u8 {
-        assert_eq!(ExchangeMemoryStatus::from_id(raw).unwrap().id(), raw);
-    }
-    assert_eq!(
-        ExchangeMemoryStatus::from_id(ExchangeMemoryStatus::VOCAB_SIZE as u8),
-        None
-    );
+    assert_eq!(ExchangeTileCountCode::NOT_APPLICABLE.as_count(), None);
 }
 
 #[test]

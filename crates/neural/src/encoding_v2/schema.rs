@@ -353,44 +353,31 @@ pub struct CandidateFeaturesV2 {
 }
 
 impl CandidateFeaturesV2 {
-    /// Builds structured features from a canonical [`Action`].
+    /// Canonicalizes and encodes an [`Action`].
     pub fn from_action(action: Action) -> Self {
-        let canonical = canonicalize(action);
-        let kind = ActionKindCode::from_action(&canonical);
-        match canonical {
-            Action::Exchange(tiles) => Self {
-                kind,
-                tiles: [
-                    TileCode::from_tile(tiles[0]),
-                    TileCode::from_tile(tiles[1]),
-                    TileCode::from_tile(tiles[2]),
-                ],
-                tile_count: 3,
-                suit: SuitCode::NotApplicable,
-            },
-            Action::ChooseMissing(suit) => Self {
-                kind,
-                tiles: [TileCode::NOT_APPLICABLE; MAX_ACTION_TILES],
-                tile_count: 0,
-                suit: SuitCode::from_suit(suit),
-            },
-            Action::Discard(tile) | Action::ConcealedKong(tile) | Action::AddedKong(tile) => Self {
-                kind,
-                tiles: [
-                    TileCode::from_tile(tile),
-                    TileCode::NOT_APPLICABLE,
-                    TileCode::NOT_APPLICABLE,
-                ],
-                tile_count: 1,
-                suit: SuitCode::NotApplicable,
-            },
-            Action::Peng | Action::OpenKong | Action::Hu | Action::Pass => Self {
-                kind,
-                tiles: [TileCode::NOT_APPLICABLE; MAX_ACTION_TILES],
-                tile_count: 0,
-                suit: SuitCode::NotApplicable,
-            },
+        Self::from_canonical(canonicalize(action))
+    }
+
+    fn from_canonical(action: Action) -> Self {
+        let mut features = Self {
+            kind: ActionKindCode::from_action(&action),
+            tiles: [TileCode::NOT_APPLICABLE; MAX_ACTION_TILES],
+            tile_count: 0,
+            suit: SuitCode::NotApplicable,
+        };
+        match action {
+            Action::Exchange(tiles) => {
+                features.tiles = tiles.map(TileCode::from_tile);
+                features.tile_count = 3;
+            }
+            Action::ChooseMissing(suit) => features.suit = SuitCode::from_suit(suit),
+            Action::Discard(tile) | Action::ConcealedKong(tile) | Action::AddedKong(tile) => {
+                features.tiles[0] = TileCode::from_tile(tile);
+                features.tile_count = 1;
+            }
+            Action::Peng | Action::OpenKong | Action::Hu | Action::Pass => {}
         }
+        features
     }
 
     /// Canonical padding features for downstream batching of candidate sets.
@@ -423,7 +410,7 @@ impl CandidateV2 {
     pub(super) fn from_canonical(action: Action) -> Self {
         Self {
             action,
-            features: CandidateFeaturesV2::from_action(action),
+            features: CandidateFeaturesV2::from_canonical(action),
         }
     }
 }

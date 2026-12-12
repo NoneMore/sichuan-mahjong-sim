@@ -2,8 +2,7 @@
 //!
 //! Encoding v2 builds on [`sichuan_mahjong_sim::PlayerObservation`] and
 //! [`sichuan_mahjong_sim::DecisionObservation`] to provide a simulator-,
-//! client-, and model-scale-independent structured representation of every
-//! player-visible fact.
+//! client-, and model-scale-independent structured representation of player-visible state.
 //!
 //! # Example
 //!
@@ -22,32 +21,10 @@
 //! assert!(!encoded.candidates.is_empty());
 //! ```
 //!
-//! # Structured feature groups
-//!
-//! Unlike v1's flat `f32` one-hot layout, v2 separates five structured groups
-//! using compact `u8` discrete integer IDs and exact numeric types (`u8`,
-//! `u16`, `i32`):
-//!
-//! 1. **Tile** ([`TileFeaturesV2`], fixed `[TileFeaturesV2; 27]`): per-tile
-//!    identity (`tile_id`, `suit`, `rank`), own hand count, public/actor-known
-//!    visibility counts, per-seat discard counts, per-seat meld kinds, turn
-//!    drawn-tile flag, response-tile flag, own missing-suit flag, and own
-//!    exchange given/received counts.
-//! 2. **Player** ([`PlayerFeaturesV2`], fixed `[PlayerFeaturesV2; 4]`):
-//!    relative seat (`0 = self` clockwise), concealed count, missing suit,
-//!    exact unclipped net score, win flag, pass-lock status, response-source
-//!    flag, meld/kong/discard counts, and 4 sorted [`MeldSlotV2`] slots.
-//! 3. **Global** ([`GlobalFeaturesV2`]): wall count, active player count,
-//!    discard record count, exchange direction, stage, turn sub-kind and drawn
-//!    tile, response classification/tile/source, own pass-lock, own exchange
-//!    memory, and explicit history availability + length.
-//! 4. **History** ([`HistoryFeaturesV2`]): unified, untruncated chronological
-//!    sequence of [`HistoryEventV2`] joining `public_events`, `own_draws`, and
-//!    `own_exchange`, with [`HistoryAvailability`] separating missing history
-//!    (`Unavailable`) from empty history (`Present` with `events.is_empty()`).
-//! 5. **Candidate** ([`CandidateV2`]): canonical semantic actions paired with
-//!    discrete [`CandidateFeaturesV2`] in deterministic canonical order,
-//!    matching via [`EncodedDecisionV2::target_index`].
+//! See [`EncodedObservationV2`] for tile, player, global and history fields,
+//! and [`EncodedDecisionV2`] for canonical legal actions and target lookup.
+//! Use [`sichuan_mahjong_sim::Game::with_history`] for the full timeline.
+//! Without public events, discards contribute counts but not their chronology.
 //!
 //! # Seat relativization
 //!
@@ -65,21 +42,6 @@
 //! - **Unknown** (hidden by rules or omitted by a lossy source such as v1
 //!   `Decision`),
 //! - **Padding** (unused fixed-size slots or downstream batch padding).
-//!
-//! # Information completeness and boundaries
-//!
-//! - Only `PlayerObservation` and `DecisionObservation` are read;
-//!   `TrainingHiddenView` is never accepted.
-//! - No derived strategy features (shanten, danger, teacher analysis) and no
-//!   learnable embeddings live in the encoder.
-//! - History is never truncated by the encoder; windowing/batch padding belongs
-//!   to downstream collators.
-//! - Own historical `Pass` actions are intentionally not required as separate
-//!   history events: rule-relevant pass state is captured by `own_pass_locked`,
-//!   follow-up decisions after declining Hu are distinguished by
-//!   `own_pass_locked` and `candidates`, private passes are unobserved by
-//!   opponents, and the actor's hand trajectory is already recoverable from
-//!   `own_exchange`, `own_draws`, and `public_events`.
 
 mod codes;
 mod encode;

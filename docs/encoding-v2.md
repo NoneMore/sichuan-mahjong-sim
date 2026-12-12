@@ -40,7 +40,7 @@ observation by `+k (mod 4)` leaves the entire v2 encoding identical.
 
 ## Sentinel semantics
 
-Discrete vocabularies explicitly separate four non-positive states so
+Discrete vocabularies explicitly separate the following states so
 downstream embedding layers never conflate them:
 
 - **Known False** (`BoolCode::KnownFalse = 0`): observed and known false.
@@ -76,62 +76,35 @@ downstream embedding layers never conflate them:
 | `HistoryAvailability` | `0=Unavailable`, `1=Present` | — | — | — | `2` |
 | `ExchangeMemoryStatus` | `0=NotApplicable`, `1=Unknown`, `2=Known` | `0` | `1` | `3` | `4` |
 
-## Feature groups
+## Using the feature groups
 
-1. **Tile (`[TileFeaturesV2; 27]`)**: one token per canonical tile kind
-   (`Wan 1..9`, `Tong 1..9`, `Tiao 1..9`). Carries `tile_id`, `suit`,
-   `rank: u8` (`0..=8`), `own_hand_count: u8` (`0..=4`),
-   `public_visible_count: u8` (`0..=4`), `actor_known_count: u8` (`0..=4`),
-   per-relative-seat discard counts (`unclaimed`, `meld_claimed`, `hu_claimed`,
-   each `[u8; 4]`), `meld_kind_by_seat: [MeldKindCode; 4]`, `is_drawn_tile`,
-   `is_response_tile`, `is_own_missing_suit`, and `own_exchange_given_count` /
-   `own_exchange_received_count`.
-2. **Player (`[PlayerFeaturesV2; 4]`)**: one token per relative seat (`0 = self`).
-   Carries `relative_seat`, `concealed_count: u8` (`0..=14`), `missing_suit`,
-   exact unclipped `score: i32`, `has_won`, `pass_locked` (`Unknown` for active
-   opponents during play, `NotApplicable` for won/pre-play opponents),
-   `is_response_source`, `meld_count: u8`, `kong_count: u8`,
-   `discard_count: u8`, and 4 `MeldSlotV2` slots sorted by ascending tile index
-   with unused slots set to `MeldSlotV2::padding()`.
-3. **Global (`GlobalFeaturesV2`)**: `wall_count: u8` (`0..=108`),
-   `active_player_count: u8` (`1..=4`), `total_discard_records: u8` (`0..=108`),
-   `exchange_direction`, `stage`, `turn_kind`, `drawn_tile`, `response_kind`,
-   `response_tile`, `response_source`, `own_pass_locked`, `own_exchange_status`,
-   canonical sorted `own_exchange_given` / `own_exchange_received`,
-   `history_availability`, `own_draws_availability`, and `history_len: u16`.
-4. **History (`HistoryFeaturesV2`)**: unified, untruncated chronological sequence
-   of `HistoryEventV2` joining `public_events`, `own_draws`, and `own_exchange`:
-   - `availability == Unavailable` (`public_events() == None`) is explicitly
-     distinct from `availability == Present` with `events.is_empty()`
-     (`public_events() == Some(&[])`).
-   - `ExchangeCompleted` embeds sorted `own_exchange` triples when known, or
-     `[TileCode::UNKNOWN; 3]` when omitted.
-   - `MissingSuitsDeclared` reorders all four declared suits into relative seat
-     order `0..4`.
-   - `Draw` joins `own_draws` by event index for `actor_seat == SelfSeat`
-     (falling back to `TileCode::UNKNOWN` when unavailable) and always encodes
-     opponent draws as `TileCode::UNKNOWN`.
-   - History is never truncated at the observation or encoder boundary.
-5. **Candidate (`Vec<CandidateV2>`)**: canonical semantic actions sorted by
-   `(action_kind, tile_ids, suit_id)`, independent of offered order and client
-   action numbering. Each `CandidateFeaturesV2` holds `kind: ActionKindCode`,
-   `tiles: [TileCode; 3]`, `tile_count: u8` (`0`, `1`, or `3`), and
-   `suit: SuitCode`. `EncodedDecisionV2::target_index` resolves any semantic
-   `Action` after canonicalization.
+The [Rust schema](../crates/neural/src/encoding_v2/schema.rs) defines all fields,
+ranges and padding constructors. Tile tokens follow canonical tile order;
+player tokens follow relative seat order, with melds sorted by tile. A claimed
+discard belongs to its meld or counts once for all Hu winners. A proposed
+added-kong tile is public but still in the declarer's concealed hand, so it
+must not be counted twice from that seat.
 
-## Own decisions and Pass completeness audit
+Use `Game::with_history` and `next_player_decision()` for full history. Each
+public event produces one token in order. Exchange completion includes the
+actor's sorted triples, and private draws fill only the actor's draw tokens
+at matching public event indices. Missing private identities remain `Unknown`.
+Windowing and batch padding belong downstream.
 
-Under the [fixed gameplay rules](baseline-rules.md), `PlayerObservation` plus
-`DecisionObservation` already capture all necessary player-visible decision and
-Pass information without adding simulator-specific private pass logs:
+An unavailable timeline (`None`) differs from an empty one (`Some(&[])`).
+Without public events, discard counts remain available, but the encoding does
+not preserve discard order or individual Hu associations. Projecting through
+v1 `Decision` also loses private turn details, pass lock, exchange memory and
+the distinction between ordinary and post-kong discards.
 
-- The sole rule-state consequence of passing (or declining Hu via a lower
-  claim) is the passed-Hu lock until the actor's next draw, exposed by
-  `own_pass_locked`.
-- Follow-up decisions after declining Hu on the same turn or same discard are
-  unambiguously distinguished by `own_pass_locked` (`KnownFalse` → `KnownTrue`)
-  and the updated legal `candidates`.
-- Declined claims and overridden claim attempts are private and never observed
-  by opponents, so they do not alter opponent beliefs; the actor's full hand
-  trajectory is already recoverable from `own_exchange`, `own_draws`, and
-  `public_events`.
+Candidates are sorted by `(action_kind, tile_ids, suit_id)`, independent of
+client action numbering. Use `EncodedDecisionV2::target_index` to resolve an
+`Action`, including any permutation of an exchange triple.
+
+## Declining Hu
+
+Under the [fixed rules](baseline-rules.md), declining Hu (including choosing
+a lower claim) locks Hu until the player's next draw. The lock and current
+legal candidates distinguish follow-up decisions on the same turn or discard
+even when the public timeline has not changed. The encoder does not infer
+private passes or overridden claims from public events.

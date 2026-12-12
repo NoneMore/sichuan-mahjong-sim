@@ -48,7 +48,7 @@ categories and ownership semantics.
 (`u8`, `u16`, `i32`), explicit `KnownFalse` / `NotApplicable` / `Unknown` /
 `Padding` sentinels, and an untruncated unified player-visible history
 sequence. See the [Encoding v2 contract](../../docs/encoding-v2.md) for the
-frozen vocabulary tables, seat relativization, and completeness audit.
+frozen vocabularies, seat conventions, and history requirements.
 
 ## Development
 
