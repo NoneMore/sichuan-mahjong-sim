@@ -221,12 +221,12 @@ def build_policy(
             raise ConfigurationError("seed must fit in an unsigned 64-bit integer")
         torch.manual_seed(seed)
     if isinstance(config, TransformerConfig):
-        return MahjongTransformerPolicy(config).float()
+        return MahjongTransformerPolicy(config)
     if config is not None and not isinstance(config, ModelConfig):
         raise ConfigurationError(
             "config must be a ModelConfig, TransformerConfig, or None"
         )
-    return CandidatePolicy(config).float()
+    return CandidatePolicy(config)
 
 
 def _validate_policy_inputs(

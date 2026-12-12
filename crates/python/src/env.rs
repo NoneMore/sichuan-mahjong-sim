@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use sichuan_mahjong_neural::collection::stage_id;
-use sichuan_mahjong_neural::encoding::{canonicalize, sole_action, ENCODING_VERSION};
+use sichuan_mahjong_neural::encoding::{canonicalize, ENCODING_VERSION};
 use sichuan_mahjong_neural::encoding_v2::{sole_action_for, ENCODING_V2_VERSION};
 use sichuan_mahjong_sim::policy::{HeuristicCache, HeuristicPolicy, Policy};
 use sichuan_mahjong_sim::runner::DEFAULT_DECISION_LIMIT;
@@ -86,10 +86,8 @@ enum NextOutcome {
 /// a [`Terminal`](crate::snapshot::Terminal). Every rejection is raised before
 /// authoritative game state changes.
 ///
-/// Encoding v1 handles use `Game::new(seed)` and `next_decision()`. Encoding v2
-/// (and mixed v1/v2) handles use `Game::with_history(seed)` and
-/// `next_player_decision()` so every v2 snapshot carries the full player-visible
-/// history stream.
+/// Only games with v2 seats allocate history. Legacy seats and the Teacher
+/// receive the same v1 projection as `Game::next_decision()`.
 ///
 /// Fast-forward callers may separate commit and progression with `reset_fast`,
 /// `commit`, and `advance` so forced single-candidate turns and native Teacher
@@ -108,10 +106,6 @@ pub(super) struct Env {
 }
 
 impl Env {
-    fn uses_v2(&self) -> bool {
-        self.seat_encodings.contains(&ENCODING_V2_VERSION)
-    }
-
     fn check_active(&self) -> PyResult<()> {
         let Some(game) = self.game.as_ref() else {
             return Err(EnvironmentStateError::new_err(
@@ -228,33 +222,24 @@ impl Env {
             .generation
             .checked_add(1)
             .ok_or_else(|| PyRuntimeError::new_err("environment reset generation exhausted"))?;
-        let uses_v2 = self.uses_v2();
         let seat_encodings = self.seat_encodings;
         let (game, opening) = py
             .allow_threads(|| {
-                let mut game = if uses_v2 {
+                let mut game = if seat_encodings.contains(&ENCODING_V2_VERSION) {
                     Game::with_history(seed)
                 } else {
                     Game::new(seed)
                 };
                 let opening = if expose_first {
                     let decision_id = make_decision_id(generation, DECISION_ID_FIRST_SEQUENCE);
-                    if uses_v2 {
-                        let decision = game
-                            .next_player_decision()
-                            .ok_or(NativeError::MissingOpeningDecision)?;
-                        let seat_ver = seat_encodings[decision.actor().index()];
-                        Some(EncodedSnapshot::capture_for_seat(
-                            &decision,
-                            decision_id,
-                            seat_ver,
-                        ))
-                    } else {
-                        let decision = game
-                            .next_decision()
-                            .ok_or(NativeError::MissingOpeningDecision)?;
-                        Some(EncodedSnapshot::capture_v1(&decision, decision_id))
-                    }
+                    let decision = game
+                        .next_player_decision()
+                        .ok_or(NativeError::MissingOpeningDecision)?;
+                    Some(EncodedSnapshot::capture(
+                        &decision,
+                        decision_id,
+                        seat_encodings,
+                    ))
                 } else {
                     None
                 };
@@ -285,41 +270,21 @@ impl Env {
         expose_next: bool,
     ) -> PyResult<Py<PyAny>> {
         let (seat, stage, action, forced) = self.validate_pending(decision_id, candidate_index)?;
-        let uses_v2 = self.uses_v2();
         let outcome = py
             .allow_threads(|| {
                 self.submit(seat, stage, action, forced)?;
                 let next_id = make_decision_id(self.generation, self.sequence);
-                if uses_v2 {
-                    let seat_encodings = self.seat_encodings;
-                    let game = self.game.as_mut().expect("game is present");
-                    match game.next_player_decision() {
-                        Some(next) if expose_next => {
-                            let seat_ver = seat_encodings[next.actor().index()];
-                            Ok(NextOutcome::Decision(EncodedSnapshot::capture_for_seat(
-                                &next, next_id, seat_ver,
-                            )))
-                        }
-                        Some(_) => Ok(NextOutcome::Unexposed),
-                        None => game
-                            .result()
-                            .copied()
-                            .map(NextOutcome::Terminal)
-                            .ok_or(NativeError::MissingTerminalResult),
-                    }
-                } else {
-                    let game = self.game.as_mut().expect("game is present");
-                    match game.next_decision() {
-                        Some(next) if expose_next => Ok(NextOutcome::Decision(
-                            EncodedSnapshot::capture_v1(&next, next_id),
-                        )),
-                        Some(_) => Ok(NextOutcome::Unexposed),
-                        None => game
-                            .result()
-                            .copied()
-                            .map(NextOutcome::Terminal)
-                            .ok_or(NativeError::MissingTerminalResult),
-                    }
+                let game = self.game.as_mut().expect("game is present");
+                match game.next_player_decision() {
+                    Some(next) if expose_next => Ok(NextOutcome::Decision(
+                        EncodedSnapshot::capture(&next, next_id, self.seat_encodings),
+                    )),
+                    Some(_) => Ok(NextOutcome::Unexposed),
+                    None => game
+                        .result()
+                        .copied()
+                        .map(NextOutcome::Terminal)
+                        .ok_or(NativeError::MissingTerminalResult),
                 }
             })
             .map_err(NativeError::into_py_err)?;
@@ -476,91 +441,48 @@ impl Env {
             Some(cache) => cache.borrow(py).inner.clone(),
             None => self.teacher_cache.clone(),
         };
-        let uses_v2 = self.uses_v2();
-        let seat_encodings = self.seat_encodings;
-
         let outcome = py
             .allow_threads(|| {
                 let mut teacher = HeuristicPolicy::with_cache(cache);
                 loop {
                     let accepted = self.accepted();
                     let decision_id = make_decision_id(self.generation, self.sequence);
-                    if uses_v2 {
-                        let game = self.game.as_mut().expect("game is present");
-                        let Some(decision) = game.next_player_decision() else {
-                            return game
-                                .result()
-                                .copied()
-                                .map(NextOutcome::Terminal)
-                                .ok_or(NativeError::MissingTerminalResult);
-                        };
-                        if accepted >= self.decision_limit {
-                            return Err(NativeError::Limit {
-                                seed: self.seed,
-                                limit: self.decision_limit,
-                                accepted,
-                                decision_id,
-                            });
-                        }
-                        let seat = decision.actor();
-                        let stage = stage_id(decision.stage());
-                        if let Some(sole) = sole_action_for(&decision) {
-                            self.submit(seat, stage, sole, true)?;
-                            continue;
-                        }
-                        if (teacher_mask & (1 << seat.index())) != 0 {
-                            let started = measure_teacher.then(Instant::now);
-                            let legacy = decision.as_v1_decision();
-                            let action = canonicalize(teacher.choose(&legacy));
-                            let elapsed =
-                                started.map_or(0.0, |start| start.elapsed().as_secs_f64());
-                            self.submit(seat, stage, action, false)?;
-                            self.counters.record_teacher(seat.index(), elapsed);
-                            continue;
-                        }
-                        let seat_ver = seat_encodings[seat.index()];
-                        return Ok(NextOutcome::Decision(EncodedSnapshot::capture_for_seat(
-                            &decision,
+                    let game = self.game.as_mut().expect("game is present");
+                    let Some(decision) = game.next_player_decision() else {
+                        return game
+                            .result()
+                            .copied()
+                            .map(NextOutcome::Terminal)
+                            .ok_or(NativeError::MissingTerminalResult);
+                    };
+                    if accepted >= self.decision_limit {
+                        return Err(NativeError::Limit {
+                            seed: self.seed,
+                            limit: self.decision_limit,
+                            accepted,
                             decision_id,
-                            seat_ver,
-                        )));
-                    } else {
-                        let game = self.game.as_mut().expect("game is present");
-                        let Some(decision) = game.next_decision() else {
-                            return game
-                                .result()
-                                .copied()
-                                .map(NextOutcome::Terminal)
-                                .ok_or(NativeError::MissingTerminalResult);
-                        };
-                        if accepted >= self.decision_limit {
-                            return Err(NativeError::Limit {
-                                seed: self.seed,
-                                limit: self.decision_limit,
-                                accepted,
-                                decision_id,
-                            });
-                        }
-                        let seat = decision.seat;
-                        let stage = stage_id(decision.observation.stage);
-                        if let Some(sole) = sole_action(&decision) {
-                            self.submit(seat, stage, sole, true)?;
-                            continue;
-                        }
-                        if (teacher_mask & (1 << seat.index())) != 0 {
-                            let started = measure_teacher.then(Instant::now);
-                            let action = canonicalize(teacher.choose(&decision));
-                            let elapsed =
-                                started.map_or(0.0, |start| start.elapsed().as_secs_f64());
-                            self.submit(seat, stage, action, false)?;
-                            self.counters.record_teacher(seat.index(), elapsed);
-                            continue;
-                        }
-                        return Ok(NextOutcome::Decision(EncodedSnapshot::capture_v1(
-                            &decision,
-                            decision_id,
-                        )));
+                        });
                     }
+                    let seat = decision.actor();
+                    let stage = stage_id(decision.stage());
+                    if let Some(sole) = sole_action_for(&decision) {
+                        self.submit(seat, stage, sole, true)?;
+                        continue;
+                    }
+                    if (teacher_mask & (1 << seat.index())) != 0 {
+                        let started = measure_teacher.then(Instant::now);
+                        let legacy = decision.as_v1_decision();
+                        let action = canonicalize(teacher.choose(&legacy));
+                        let elapsed = started.map_or(0.0, |start| start.elapsed().as_secs_f64());
+                        self.submit(seat, stage, action, false)?;
+                        self.counters.record_teacher(seat.index(), elapsed);
+                        continue;
+                    }
+                    return Ok(NextOutcome::Decision(EncodedSnapshot::capture(
+                        &decision,
+                        decision_id,
+                        self.seat_encodings,
+                    )));
                 }
             })
             .map_err(NativeError::into_py_err)?;

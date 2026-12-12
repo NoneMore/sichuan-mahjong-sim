@@ -3,8 +3,15 @@
 Shared candidate-scoring policy models (Encoding v1 `mlp` and
 `suit-rank-resnet`, and the unified Encoding v2 `mahjong-transformer` with
 reusable state encoder and value head), masked log-softmax/selection
-primitives, decision input padding, and versioned v3 checkpoint I/O consumed by
-[`mahjong-eval`](../online/README.md) and [`mahjong-rl`](../rl/README.md).
+primitives, decision input padding, and versioned v3 checkpoint I/O.
+[Online evaluation](../online/README.md) accepts both encodings, including
+mixed tables. [PPO](../rl/README.md) still requires a v1 checkpoint.
+
+For [structured decisions](../docs/encoding-v2.md), use
+`batch = pad_decision_inputs_v2(decisions)` and `policy(batch)`. Pass
+`batch.candidate_mask` to selection or masked log-softmax; padded logits are
+not legal actions. The optional `max_history_len` keeps the most recent events
+without changing the original event count.
 
 ## Setup and verification
 

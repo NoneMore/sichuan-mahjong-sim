@@ -1,10 +1,9 @@
 """Frozen encoding, policy, and checkpoint constants."""
 
-#: Decision encoding version implemented by ``sichuan-mahjong-neural`` (v1 frozen).
-ENCODING_VERSION = 1
+from .encoding_v2 import ENCODING_V2_VERSION
 
-#: Structured integer decision encoding version implemented by ``sichuan-mahjong-neural``.
-ENCODING_V2_VERSION = 2
+#: Frozen Encoding v1 version.
+ENCODING_VERSION = 1
 
 #: All supported decision encoding versions.
 SUPPORTED_ENCODING_VERSIONS = (ENCODING_VERSION, ENCODING_V2_VERSION)

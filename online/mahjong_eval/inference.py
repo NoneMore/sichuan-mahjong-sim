@@ -2,8 +2,7 @@
 
 A :class:`FrozenPolicy` owns one eval-mode candidate policy loaded from an
 offline checkpoint, or adopted from an already loaded ``LoadedCheckpoint``.
-Pending decisions need only expose ``state`` and ``candidate_features`` arrays;
-batching, padding, masking and greedy selection reuse the offline package. No
+The checkpoint selects v1 flat or v2 structured decision inputs. No
 native extension, training data, or run directory is required.
 """
 
@@ -145,7 +144,7 @@ class FrozenPolicy:
     def select_indices(self, decisions: Iterable[object]) -> list[int]:
         """Return one greedy local candidate index per decision, in input order.
 
-        Every decision must expose ``state`` and ``candidate_features`` arrays.
+        Each decision must match the checkpoint encoding.
         Multi-candidate decisions are padded to the batch maximum and scored
         together; ties choose the lowest local index, which is canonical order.
         Valid non-finite logits raise :class:`~mahjong_bc.errors.DataError`
@@ -174,31 +173,14 @@ class FrozenPolicy:
             return []
 
         if self.encoding_version == ENCODING_V2_VERSION:
-            inputs_v2 = pad_decision_inputs_v2(items)
-            selected = [0] * len(items)
-            active = [
-                row
-                for row, count in enumerate(inputs_v2.mask.sum(dim=1).tolist())
-                if count > FORCED_CANDIDATE_COUNT
-            ]
-            if not active:
-                return selected
-            rows = torch.tensor(active, dtype=torch.int64)
-            active_inputs_v2 = inputs_v2.index_select(rows)
-            for row, index in zip(
-                active, self._select(active_inputs_v2, generator=generator)
-            ):
-                selected[row] = index
-            return selected
+            inputs = pad_decision_inputs_v2(items)
+        else:
+            for item in items:
+                version = getattr(item, "encoding_version", ENCODING_VERSION)
+                if version != ENCODING_VERSION:
+                    raise DataError(f"expected Encoding v{ENCODING_VERSION}, got {version!r}")
+            inputs = pad_decision_inputs(items)
 
-        for item in items:
-            item_encoding = getattr(item, "encoding_version", ENCODING_VERSION)
-            if item_encoding != ENCODING_VERSION:
-                raise DataError(
-                    f"expected Encoding v{ENCODING_VERSION} decision, "
-                    f"got encoding_version={item_encoding!r}"
-                )
-        inputs = pad_decision_inputs(items)
         selected = [0] * len(items)
         active = [
             row
@@ -207,13 +189,11 @@ class FrozenPolicy:
         ]
         if not active:
             return selected
+        if len(active) == len(items):
+            return self._select(inputs, generator=generator)
         rows = torch.tensor(active, dtype=torch.int64)
-        active_inputs = DecisionInputs(
-            states=inputs.states.index_select(0, rows),
-            candidates=inputs.candidates.index_select(0, rows),
-            mask=inputs.mask.index_select(0, rows),
-        )
-        for row, index in zip(active, self._select(active_inputs, generator=generator)):
+        indices = self._select(inputs.index_select(rows), generator=generator)
+        for row, index in zip(active, indices, strict=True):
             selected[row] = index
         return selected
 

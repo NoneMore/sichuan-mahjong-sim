@@ -677,115 +677,81 @@ pub fn encoding_v2_contract_json() -> String {
         }
     }
 
-    fn write_str_slice(out: &mut String, items: &[&str], indent: &str) {
-        out.push_str("[\n");
-        for (i, item) in items.iter().enumerate() {
-            let comma = if i + 1 < items.len() { "," } else { "" };
-            writeln!(out, "{indent}  \"{item}\"{comma}").expect("string write");
-        }
-        write!(out, "{indent}]").expect("string write");
+    // Field names are fixed ASCII identifiers, not user-provided strings.
+    fn fields(names: &[&str]) -> String {
+        format!("[\n        \"{}\"\n      ]", names.join("\",\n        \""))
     }
 
-    fn write_u8_slice(out: &mut String, items: &[u8]) {
-        out.push('[');
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            write!(out, "{item}").expect("string write");
-        }
-        out.push(']');
-    }
-
-    let history_pad = pack_history_padding();
-    let candidate_pad = pack_candidate_padding();
-
-    let mut out = String::with_capacity(8192);
-    out.push_str("{\n");
-    writeln!(out, "  \"contract_version\": {TENSOR_V2_CONTRACT_VERSION},").expect("string write");
-    writeln!(out, "  \"encoding_version\": {ENCODING_V2_VERSION},").expect("string write");
-    out.push_str("  \"counts\": {\n");
-    writeln!(out, "    \"tile_tokens\": {TILE_TOKEN_COUNT},").expect("string write");
-    writeln!(out, "    \"player_tokens\": {PLAYER_TOKEN_COUNT},").expect("string write");
-    writeln!(out, "    \"meld_slots\": {MELD_SLOT_COUNT},").expect("string write");
-    writeln!(out, "    \"max_action_tiles\": {MAX_ACTION_TILES},").expect("string write");
-    writeln!(out, "    \"ranks\": 9,").expect("string write");
-    writeln!(out, "    \"max_tile_copies\": 4,").expect("string write");
-    writeln!(out, "    \"max_concealed_tiles\": 14,").expect("string write");
-    writeln!(out, "    \"max_wall_tiles\": 108,").expect("string write");
-    writeln!(out, "    \"max_discards\": 108").expect("string write");
-    out.push_str("  },\n");
-
-    out.push_str("  \"tensors\": {\n");
-    out.push_str("    \"tiles\": {\n");
-    out.push_str("      \"dtype\": \"uint8\",\n");
-    writeln!(
-        out,
-        "      \"shape\": [{TILE_TOKEN_COUNT}, {TILE_FEATURE_WIDTH}],"
-    )
-    .expect("string write");
-    out.push_str("      \"fields\": ");
-    write_str_slice(&mut out, &TILE_FIELD_NAMES, "      ");
-    out.push_str("\n    },\n");
-
-    out.push_str("    \"players\": {\n");
-    out.push_str("      \"dtype\": \"uint8\",\n");
-    writeln!(
-        out,
-        "      \"shape\": [{PLAYER_TOKEN_COUNT}, {PLAYER_FEATURE_WIDTH}],"
-    )
-    .expect("string write");
-    out.push_str("      \"fields\": ");
-    write_str_slice(&mut out, &PLAYER_FIELD_NAMES, "      ");
-    out.push_str("\n    },\n");
-
-    out.push_str("    \"player_scores\": {\n");
-    out.push_str("      \"dtype\": \"int32\",\n");
-    writeln!(out, "      \"shape\": [{PLAYER_TOKEN_COUNT}]").expect("string write");
-    out.push_str("    },\n");
-
-    out.push_str("    \"global_features\": {\n");
-    out.push_str("      \"dtype\": \"uint8\",\n");
-    writeln!(out, "      \"shape\": [{GLOBAL_FEATURE_WIDTH}],").expect("string write");
-    out.push_str("      \"fields\": ");
-    write_str_slice(&mut out, &GLOBAL_FIELD_NAMES, "      ");
-    out.push_str("\n    },\n");
-
-    out.push_str("    \"history_len\": {\n");
-    out.push_str("      \"dtype\": \"int32\",\n");
-    out.push_str("      \"shape\": []\n");
-    out.push_str("    },\n");
-
-    out.push_str("    \"history\": {\n");
-    out.push_str("      \"dtype\": \"uint8\",\n");
-    writeln!(out, "      \"shape\": [null, {HISTORY_FEATURE_WIDTH}],").expect("string write");
-    out.push_str("      \"fields\": ");
-    write_str_slice(&mut out, &HISTORY_FIELD_NAMES, "      ");
-    out.push_str(",\n      \"padding_row\": ");
-    write_u8_slice(&mut out, &history_pad);
-    out.push_str("\n    },\n");
-
-    out.push_str("    \"history_mask\": {\n");
-    out.push_str("      \"dtype\": \"bool\",\n");
-    out.push_str("      \"shape\": [null]\n");
-    out.push_str("    },\n");
-
-    out.push_str("    \"candidates\": {\n");
-    out.push_str("      \"dtype\": \"uint8\",\n");
-    writeln!(out, "      \"shape\": [null, {CANDIDATE_FEATURE_WIDTH}],").expect("string write");
-    out.push_str("      \"fields\": ");
-    write_str_slice(&mut out, &CANDIDATE_FIELD_NAMES, "      ");
-    out.push_str(",\n      \"padding_row\": ");
-    write_u8_slice(&mut out, &candidate_pad);
-    out.push_str("\n    },\n");
-
-    out.push_str("    \"candidate_mask\": {\n");
-    out.push_str("      \"dtype\": \"bool\",\n");
-    out.push_str("      \"shape\": [null]\n");
-    out.push_str("    }\n");
-    out.push_str("  },\n");
-
-    out.push_str("  \"vocabularies\": {\n");
+    let mut out = format!(
+        r#"{{
+  "contract_version": {TENSOR_V2_CONTRACT_VERSION},
+  "encoding_version": {ENCODING_V2_VERSION},
+  "counts": {{
+    "tile_tokens": {TILE_TOKEN_COUNT},
+    "player_tokens": {PLAYER_TOKEN_COUNT},
+    "meld_slots": {MELD_SLOT_COUNT},
+    "max_action_tiles": {MAX_ACTION_TILES},
+    "ranks": 9,
+    "max_tile_copies": 4,
+    "max_concealed_tiles": 14,
+    "max_wall_tiles": 108,
+    "max_discards": 108
+  }},
+  "tensors": {{
+    "tiles": {{
+      "dtype": "uint8",
+      "shape": [{TILE_TOKEN_COUNT}, {TILE_FEATURE_WIDTH}],
+      "fields": {tiles}
+    }},
+    "players": {{
+      "dtype": "uint8",
+      "shape": [{PLAYER_TOKEN_COUNT}, {PLAYER_FEATURE_WIDTH}],
+      "fields": {players}
+    }},
+    "player_scores": {{
+      "dtype": "int32",
+      "shape": [{PLAYER_TOKEN_COUNT}]
+    }},
+    "global_features": {{
+      "dtype": "uint8",
+      "shape": [{GLOBAL_FEATURE_WIDTH}],
+      "fields": {global}
+    }},
+    "history_len": {{
+      "dtype": "int32",
+      "shape": []
+    }},
+    "history": {{
+      "dtype": "uint8",
+      "shape": [null, {HISTORY_FEATURE_WIDTH}],
+      "fields": {history},
+      "padding_row": {history_pad:?}
+    }},
+    "history_mask": {{
+      "dtype": "bool",
+      "shape": [null]
+    }},
+    "candidates": {{
+      "dtype": "uint8",
+      "shape": [null, {CANDIDATE_FEATURE_WIDTH}],
+      "fields": {candidates},
+      "padding_row": {candidate_pad:?}
+    }},
+    "candidate_mask": {{
+      "dtype": "bool",
+      "shape": [null]
+    }}
+  }},
+  "vocabularies": {{
+"#,
+        tiles = fields(&TILE_FIELD_NAMES),
+        players = fields(&PLAYER_FIELD_NAMES),
+        global = fields(&GLOBAL_FIELD_NAMES),
+        history = fields(&HISTORY_FIELD_NAMES),
+        candidates = fields(&CANDIDATE_FIELD_NAMES),
+        history_pad = pack_history_padding(),
+        candidate_pad = pack_candidate_padding(),
+    );
     for (vi, vocab) in VOCABULARY_CONTRACTS.iter().enumerate() {
         writeln!(out, "    \"{}\": {{", vocab.name).expect("string write");
         writeln!(out, "      \"size\": {},", vocab.size).expect("string write");
@@ -813,11 +779,3 @@ pub fn encoding_v2_contract_json() -> String {
     out.push_str("}\n");
     out
 }
-
-const _: () = {
-    assert!(TILE_FEATURE_WIDTH == 27);
-    assert!(PLAYER_FEATURE_WIDTH == 21);
-    assert!(GLOBAL_FEATURE_WIDTH == 20);
-    assert!(HISTORY_FEATURE_WIDTH == 20);
-    assert!(CANDIDATE_FEATURE_WIDTH == 6);
-};

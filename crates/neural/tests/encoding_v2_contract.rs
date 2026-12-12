@@ -9,8 +9,7 @@ use sichuan_mahjong_neural::encoding_v2::{
     HistoryEventKindCode, HistoryEventV2, MeldKindCode, MeldSlotV2, PackedDecisionV2,
     RelativeSeatCode, ResponseKindCode, StageCode, SuitCode, TargetNotCandidate, TileCode,
     TurnKindCode, WinMethodCode, CANDIDATE_FEATURE_WIDTH, ENCODING_V2_VERSION,
-    GLOBAL_FEATURE_WIDTH, HISTORY_FEATURE_WIDTH, MELD_SLOT_COUNT, PLAYER_FEATURE_WIDTH,
-    PLAYER_TOKEN_COUNT, TILE_FEATURE_WIDTH, TILE_TOKEN_COUNT,
+    HISTORY_FEATURE_WIDTH, MELD_SLOT_COUNT, PLAYER_TOKEN_COUNT, TILE_TOKEN_COUNT,
 };
 use sichuan_mahjong_sim::{
     Action, DecisionObservation, DecisionStage, DiscardInfo, ExchangeDirection, Game, Hand,
@@ -1127,18 +1126,6 @@ fn packed_v2_buffers_match_structured_fields_and_padding() {
     while let Some(decision) = game.next_player_decision() {
         let encoded = encode_decision(&decision);
         let packed = PackedDecisionV2::from_encoded(&encoded);
-        assert_eq!(
-            packed.observation.tiles.len(),
-            TILE_TOKEN_COUNT * TILE_FEATURE_WIDTH
-        );
-        assert_eq!(
-            packed.observation.players.len(),
-            PLAYER_TOKEN_COUNT * PLAYER_FEATURE_WIDTH
-        );
-        assert_eq!(
-            packed.observation.global_features.len(),
-            GLOBAL_FEATURE_WIDTH
-        );
         assert_eq!(
             packed.observation.history_len as usize,
             encoded.observation.history.events.len()

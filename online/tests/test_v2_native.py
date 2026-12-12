@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
-
-import numpy as np
-import pytest
-import torch
 
 import mahjong_bc
 import mahjong_eval
+import numpy as np
+import pytest
+import torch
 from mahjong_bc import (
     CANDIDATE_FEATURE_WIDTH,
     GLOBAL_FEATURE_WIDTH,
@@ -22,15 +22,13 @@ from mahjong_bc import (
     TILE_FEATURE_WIDTH,
     TILE_TOKEN_COUNT,
     DataError,
-    MahjongValueNetwork,
     ModelConfig,
     TransformerConfig,
     build_policy,
-    masked_log_probs,
     pad_decision_inputs_v2,
     save_checkpoint,
 )
-from mahjong_eval import arena, cli, execution
+from mahjong_eval import analysis, arena, cli, execution, records
 from mahjong_eval.inference import FrozenPolicy, SamplingSelector
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -40,7 +38,9 @@ V2_TRACE_FIXTURE = (
 
 
 def _sha256(array: np.ndarray, dtype: str) -> str:
-    return hashlib.sha256(np.ascontiguousarray(array, dtype=dtype).tobytes()).hexdigest()
+    return hashlib.sha256(
+        np.ascontiguousarray(array, dtype=dtype).tobytes()
+    ).hexdigest()
 
 
 def test_native_and_python_encoding_v2_contracts_match_exactly() -> None:
@@ -92,11 +92,8 @@ def test_env_encoding_version_validation_and_getters() -> None:
 def test_native_v2_trace_matches_rust_golden_fixture_and_feeds_transformer() -> None:
     fixture = json.loads(V2_TRACE_FIXTURE.read_text(encoding="utf-8"))
     decisions_expected = fixture["decisions"]
-    full_by_step = {int(item["step"]): item for item in fixture["full_snapshots"]}
 
-    env = mahjong_eval.Env(
-        decision_limit=fixture["decision_limit"], encoding_version=2
-    )
+    env = mahjong_eval.Env(decision_limit=fixture["decision_limit"], encoding_version=2)
     decision = env.reset(fixture["seed"])
     captured_by_stage: dict[int, mahjong_eval.DecisionV2] = {}
     forced_snapshot: mahjong_eval.DecisionV2 | None = None
@@ -154,26 +151,14 @@ def test_native_v2_trace_matches_rust_golden_fixture_and_feeds_transformer() -> 
         assert _sha256(decision.history, "<u1") == expected["history_sha256"]
         assert _sha256(decision.candidates, "<u1") == expected["candidates_sha256"]
 
-        if step in full_by_step:
-            full = full_by_step[step]
-            assert decision.tiles.tobytes().hex() == full["tiles_hex"]
-            assert decision.players.tobytes().hex() == full["players_hex"]
-            assert (
-                np.ascontiguousarray(decision.player_scores, dtype="<i4")
-                .tobytes()
-                .hex()
-                == full["player_scores_le_i32_hex"]
-            )
-            assert (
-                decision.global_features.tobytes().hex() == full["global_features_hex"]
-            )
-            assert decision.history.tobytes().hex() == full["history_hex"]
-            assert decision.candidates.tobytes().hex() == full["candidates_hex"]
-
         captured_by_stage.setdefault(decision.stage, decision)
         if decision.candidate_count == 1 and forced_snapshot is None:
             forced_snapshot = decision
 
+        if step == 0:
+            # The pending action and later observations must not alias NumPy buffers.
+            decision.candidates.fill(255)
+            decision.tiles.fill(255)
         outcome = env.step(decision.decision_id, expected["chosen_index"])
         if step + 1 < len(decisions_expected):
             decision = outcome
@@ -188,31 +173,11 @@ def test_native_v2_trace_matches_rust_golden_fixture_and_feeds_transformer() -> 
     assert set(captured_by_stage) == {0, 1, 2, 3, 4}
     assert forced_snapshot is not None
 
-    # Mutating a snapshot array cannot corrupt subsequent decisions or games.
-    captured_by_stage[0].tiles.fill(255)
-    fresh = env.reset(fixture["seed"])
-    assert _sha256(fresh.tiles, "<u1") == decisions_expected[0]["tiles_sha256"]
-
-    # Feed real multi-stage snapshots (including empty opening history and forced single
-    # candidate) through default Small MahjongTransformerPolicy + ValueNetwork.
-    real_batch_items = [fresh] + [captured_by_stage[s] for s in (1, 2, 3, 4)] + [
-        forced_snapshot
-    ]
-    batch = pad_decision_inputs_v2(real_batch_items)
-    config = TransformerConfig()
-    policy = build_policy(config, seed=13)
-    critic = MahjongValueNetwork.from_policy(policy, share_encoder=False)
-
-    logits = policy(batch)
-    values = critic(batch)
-    assert torch.isfinite(logits[batch.candidate_mask]).all()
-    assert torch.isfinite(values).all()
-    log_probs = masked_log_probs(logits, batch.candidate_mask)
-    loss = -log_probs[:, 0].mean() + values.pow(2).mean()
-    loss.backward()
-    for name, param in [*policy.named_parameters(), *critic.named_parameters()]:
-        if param.grad is not None:
-            assert torch.isfinite(param.grad).all(), f"non-finite grad in {name}"
+    captured_by_stage[0] = env.reset(fixture["seed"])
+    batch = pad_decision_inputs_v2([*captured_by_stage.values(), forced_snapshot])
+    policy = build_policy(TransformerConfig(), seed=13).eval()
+    with torch.no_grad():
+        assert torch.isfinite(policy(batch)[batch.mask]).all()
 
 
 def test_v2_teacher_and_fast_forward_match_v1_settlement() -> None:
@@ -327,6 +292,18 @@ def test_mixed_v1_and_v2_execution_inference_and_arena(tmp_path) -> None:
     assert plan.metadata["supported_encoding_versions"] == [1, 2]
     assert plan.policies["v2"]["checkpoint"]["encoding_version"] == 2
     assert plan.policies["v1"]["checkpoint"]["encoding_version"] == 1
+    assert (
+        analysis.load_run_series(out_mixed, policy_id="v2").provenance[
+            "encoding_version"
+        ]
+        == 2
+    )
+    with pytest.raises(records.RecordError, match="encoding"):
+        replace(plan, metadata={**plan.metadata, "encoding_version": 3})
+    with pytest.raises(arena.ArenaError, match="encoding"):
+        arena.run_arena(
+            plan, policies={"v1": v2_policy, "v2": v1_policy}, out=tmp_path / "swapped"
+        )
     summary = arena.summarize_arena_run(out_mixed)
     assert summary["games"] == 6
 

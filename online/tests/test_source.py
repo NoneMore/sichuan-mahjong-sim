@@ -56,6 +56,9 @@ def test_source_hash_preserves_v1_identity_when_package_is_relocated(tmp_path):
     relocated = _write_package(tmp_path / "__pycache__", "mahjong_eval")
     assert hash_source_directory(str(relocated)) == expected
 
+    (relocated / "_encoding_v2_contract.json").write_text("{}", encoding="utf-8")
+    assert hash_source_directory(relocated) != expected
+
     module = package / "sub" / "module.py"
     module.rename(module.with_name("renamed.py"))
     assert hash_source_directory(package) != expected

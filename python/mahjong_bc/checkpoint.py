@@ -18,7 +18,7 @@ from typing import Any, BinaryIO, Mapping
 import torch
 
 from ._device import resolve_device
-from .config import AnyModelConfig, TransformerConfig, model_config_from_dict
+from .config import AnyModelConfig, model_config_from_dict
 from .constants import (
     CHECKPOINT_FORMAT_VERSION,
     CHECKPOINT_KIND,
@@ -31,7 +31,7 @@ from .constants import (
     TRANSFORMER_MODEL_FORMAT_VERSION,
 )
 from .errors import CheckpointError, ConfigurationError
-from .policy import CandidatePolicy, PolicyModel
+from .policy import CandidatePolicy, PolicyModel, build_policy
 from .transformer import MahjongTransformerPolicy
 
 _CHECKPOINT_KEYS = {
@@ -342,11 +342,7 @@ def _load_checkpoint(
             "checkpoint encoding version does not match its model configuration"
         )
     raw_model_state = payload["model_state"]
-    model: PolicyModel = (
-        MahjongTransformerPolicy(model_config)
-        if isinstance(model_config, TransformerConfig)
-        else CandidatePolicy(model_config)
-    )
+    model = build_policy(model_config)
     try:
         model.load_state_dict(raw_model_state, strict=True)
     except Exception as exc:

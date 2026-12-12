@@ -709,11 +709,9 @@ def _seat_encoding_versions(
 ) -> tuple[int, int, int, int]:
     """Resolve per-seat native encoding versions for one game."""
 
-    raw: list[int | None] = []
-    non_teacher_versions: set[int] = set()
+    versions = {}
     for policy in spec.seat_policies:
         if policy in teachers:
-            raw.append(None)
             continue
         version = getattr(registry[policy], "encoding_version", 1)
         if not is_int(version) or version not in (1, 2):
@@ -721,14 +719,10 @@ def _seat_encoding_versions(
                 spec,
                 f"policy {policy!r} declared unsupported encoding_version {version!r}",
             )
-        raw.append(version)
-        non_teacher_versions.add(version)
-    teacher_default = (
-        next(iter(non_teacher_versions)) if len(non_teacher_versions) == 1 else 1
-    )
-    resolved = tuple(teacher_default if v is None else v for v in raw)
-    assert len(resolved) == SEAT_COUNT
-    return resolved  # type: ignore[return-value]
+        versions[policy] = version
+    # Teacher snapshots follow a uniform table in trace mode; mixed tables use v1.
+    teacher_version = 2 if set(versions.values()) == {2} else 1
+    return tuple(versions.get(p, teacher_version) for p in spec.seat_policies)
 
 
 def _start_game(
@@ -744,11 +738,6 @@ def _start_game(
     try:
         if seat_encodings is None or seat_encodings == (1, 1, 1, 1):
             env = env_factory(decision_limit=decision_limit)
-        elif len(set(seat_encodings)) == 1:
-            env = env_factory(
-                decision_limit=decision_limit,
-                encoding_version=seat_encodings[0],
-            )
         else:
             env = env_factory(
                 decision_limit=decision_limit,

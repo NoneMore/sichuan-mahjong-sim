@@ -301,10 +301,11 @@ def _git_source_identity(
 
 
 def hash_source_directory(directory: Path | str) -> str:
-    """Return the stable SHA-256 of one package's sorted Python sources."""
+    """Hash the package sources, including the field layout read by v2 models."""
 
     root = Path(directory)
-    files = []
+    contract = root / "_encoding_v2_contract.json"
+    files = [contract.name] if contract.is_file() else []
     for path in root.rglob("*.py"):
         relative = path.relative_to(root)
         if "__pycache__" not in relative.parts and path.is_file():

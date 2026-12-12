@@ -278,6 +278,8 @@ def load_arena_policies(
             ) from exc
         frozen_policy_cls = FrozenPolicy
 
+    if supported_encodings is None and runtime_encoding is not None:
+        supported_encodings = (runtime_encoding,)
     registry: dict[str, execution.Selector | execution.NativeTeacher] = {}
     metadata: dict[str, dict[str, Any]] = {}
     resolved_device: str | None = None
@@ -293,27 +295,15 @@ def load_arena_policies(
         loaded, identity = records.load_checkpoint_with_identity(
             spec.checkpoint, device=device
         )
-        policy = frozen_policy_cls.from_loaded(loaded, device=device)
-        policy_device = str(policy.device)
-        if resolved_device is None:
-            resolved_device = policy_device
-        if supported_encodings is not None:
-            allowed = tuple(int(v) for v in supported_encodings)
-            if int(identity["encoding_version"]) not in allowed:
-                raise ArenaError(
-                    f"policy {spec.policy_id!r} checkpoint encoding version "
-                    f"{identity['encoding_version']} is not supported by native "
-                    f"runtime versions {list(allowed)}"
-                )
-        elif (
-            runtime_encoding is not None
-            and int(identity["encoding_version"]) != int(runtime_encoding)
-        ):
+        if supported_encodings is not None and loaded.encoding_version not in supported_encodings:
             raise ArenaError(
                 f"policy {spec.policy_id!r} checkpoint encoding version "
-                f"{identity['encoding_version']} does not match native encoder "
-                f"version {runtime_encoding}"
+                f"{loaded.encoding_version} is not supported by native "
+                f"runtime versions {list(supported_encodings)}"
             )
+        policy = frozen_policy_cls.from_loaded(loaded, device=device)
+        if resolved_device is None:
+            resolved_device = str(policy.device)
         registry[spec.policy_id] = policy
         metadata[spec.policy_id] = {
             "kind": POLICY_KIND_CHECKPOINT,
@@ -419,9 +409,7 @@ def build_matchup(
 # Arena plan, record, and persistence schema
 
 
-def _validate_policy_entry(
-    policy_id: str, value: Any, *, expected_encoding: int | None
-) -> Mapping[str, Any]:
+def _validate_policy_entry(policy_id: str, value: Any) -> Mapping[str, Any]:
     _validate_policy_id(policy_id, "policy_id")
     entry = records._require_mapping(value, f"policies.{policy_id}")
     kind = records._require_str(entry.get("kind"), f"policies.{policy_id}.kind")
@@ -436,19 +424,7 @@ def _validate_policy_entry(
             frozenset({"kind", "checkpoint", "training_provenance"}),
             f"policies.{policy_id}",
         )
-        checkpoint = records._validate_checkpoint_identity(entry["checkpoint"])
-        if expected_encoding is not None:
-            if isinstance(expected_encoding, int):
-                if checkpoint["encoding_version"] != expected_encoding:
-                    raise records.RecordError(
-                        f"policies.{policy_id}.checkpoint.encoding_version differs from "
-                        "metadata.encoding_version"
-                    )
-            elif checkpoint["encoding_version"] not in expected_encoding:
-                raise records.RecordError(
-                    f"policies.{policy_id}.checkpoint.encoding_version is not in "
-                    "metadata.supported_encoding_versions"
-                )
+        records._validate_checkpoint_identity(entry["checkpoint"])
         provenance = entry["training_provenance"]
         if provenance is not None:
             records._require_mapping(
@@ -617,25 +593,32 @@ class ArenaPlan:
         validated_meta = _validate_arena_metadata(
             metadata_copy, has_checkpoint=has_checkpoint, seeds=seeds
         )
-        encoding_version = int(validated_meta["encoding_version"])
-        raw_supported = validated_meta.get("supported_encoding_versions")
-        expected_encoding: int | set[int] = encoding_version
-        if raw_supported is not None:
-            if not isinstance(raw_supported, Sequence) or isinstance(
-                raw_supported, (str, bytes)
-            ) or not raw_supported:
-                raise records.RecordError(
-                    "metadata.supported_encoding_versions must be a nonempty sequence of integers"
-                )
-            supported_set = {
-                records._require_int(
-                    v, "metadata.supported_encoding_versions[]", minimum=1
-                )
-                for v in raw_supported
-            }
-            expected_encoding = supported_set
-        for pid, entry in policies_copy.items():
-            _validate_policy_entry(pid, entry, expected_encoding=expected_encoding)
+        versions = set()
+        for pid, value in policies_copy.items():
+            entry = _validate_policy_entry(pid, value)
+            if entry["kind"] == POLICY_KIND_CHECKPOINT:
+                versions.add(entry["checkpoint"]["encoding_version"])
+
+        # A mixed plan records the versions actually used, not a second runtime
+        # capability list. Historical single-version plans have only the scalar.
+        default = validated_meta["encoding_version"]
+        declared = validated_meta.get("supported_encoding_versions", [default])
+        if not isinstance(declared, (list, tuple)) or not declared:
+            raise records.RecordError("metadata.supported_encoding_versions must be a nonempty list")
+        declared = {
+            records._require_int(v, "metadata.supported_encoding_versions[]", minimum=1)
+            for v in declared
+        }
+        runtime = validated_meta["rust_runtime"]
+        if len(versions) > 1 and default != runtime.get("encoding_version", default):
+            raise records.RecordError("mixed plan encoding_version differs from the runtime default")
+        if default not in declared or (versions and versions != declared):
+            raise records.RecordError("checkpoint encoding versions differ from plan metadata")
+        supported = runtime.get("supported_encoding_versions")
+        if supported is not None and (
+            not isinstance(supported, (list, tuple)) or any(v not in supported for v in declared)
+        ):
+            raise records.RecordError("plan encoding versions not supported by rust_runtime")
 
         matchup_copy = copy.deepcopy(
             dict(records._require_mapping(self.matchup, "matchup"))
@@ -1307,6 +1290,11 @@ def run_arena(
         for pid, entry in plan.policies.items()
     ):
         raise ArenaError("policy registry must match the plan's policy IDs and kinds")
+    for pid, entry in plan.policies.items():
+        if entry["kind"] == POLICY_KIND_CHECKPOINT and (
+            getattr(policies[pid], "encoding_version", 1) != entry["checkpoint"]["encoding_version"]
+        ):
+            raise ArenaError(f"policy {pid!r} encoding version differs from the plan")
     wrapped_policies, cuda_synced = _wrap_synchronized_policies(policies)
     # Use one plan snapshot for both execution and persistence.
     plan = replace(plan)

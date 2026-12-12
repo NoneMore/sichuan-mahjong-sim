@@ -7,7 +7,7 @@ It consumes only [`PlayerObservation`](../src/observation.rs) and
 [`sichuan_mahjong_neural::encoding_v2`](../crates/neural/src/encoding_v2/mod.rs).
 
 Encoding v1 ([`sichuan_mahjong_neural::encoding`](../crates/neural/src/encoding/mod.rs))
-and its frozen layout, golden fixtures, and v3 policy checkpoints remain
+and its frozen layout, golden fixtures, and existing v3 policy checkpoints remain
 unchanged.
 
 ## Versioning and compatibility
@@ -116,7 +116,8 @@ single source of truth for flat cross-language arrays, field orders, dtypes,
 vocabularies, and canonical padding rows. Both
 [`mahjong_eval.encoding_v2_contract()`](../crates/python/src/lib.rs) and the
 Rust-verified [`python/mahjong_bc/_encoding_v2_contract.json`](../python/mahjong_bc/_encoding_v2_contract.json)
-export this exact contract.
+export this exact contract. After an intentional schema change, regenerate the
+Python artifact with `UPDATE_ENCODING_V2_CONTRACT=1 cargo test -p sichuan-mahjong-neural --test encoding_v2_contract python_encoding_v2_contract_json_matches_rust_source_of_truth`.
 
 | Tensor | Dtype | Shape (single / batched) | Notes |
 | --- | --- | --- | --- |
@@ -139,11 +140,11 @@ enforce the following history boundaries:
 
 - **Full history**: `history_availability=Present`, `own_draws_availability=Present`,
   `history_lengths == valid_events`.
-- **Empty present history**: `history_availability=Present`, `valid_events == 0`
+- **Empty present history**: `history_availability=Present`, `history_lengths == 0`
   (opening exchange).
 - **Unavailable (missing) history**: `history_availability=Unavailable`. Must
   have zero valid events and `history_lengths == 0`.
 - **Partial history**: either public-only (`history_availability=Present`,
   `own_draws_availability=Unavailable`) or a recent-event window where
-  `history_availability=Present` and `history_lengths >= valid_events`.
-  `history_availability=Unavailable` with nonzero events or length is rejected.
+  `history_availability=Present` and `history_lengths > valid_events`. A zero-size
+  window still retains the original length.

@@ -1,6 +1,6 @@
 use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::PyDict;
 use sichuan_mahjong_neural::collection::{
     action_kind_id, encode_action, stage_id, ACTION_KIND_NAMES,
 };
@@ -8,16 +8,11 @@ use sichuan_mahjong_neural::encoding::{
     encode, Candidate, EncodedDecision, StateFeatures, ACTION_WIDTH, STATE_WIDTH,
 };
 use sichuan_mahjong_neural::encoding_v2::{
-    encode_decision as encode_decision_v2, pack_candidate_padding, pack_history_padding,
-    PackedDecisionV2, CANDIDATE_FEATURE_WIDTH, CANDIDATE_FIELD_NAMES, ENCODING_V2_VERSION,
-    GLOBAL_FEATURE_WIDTH, GLOBAL_FIELD_NAMES, HISTORY_FEATURE_WIDTH, HISTORY_FIELD_NAMES,
-    MAX_ACTION_TILES, MELD_SLOT_COUNT, PLAYER_FEATURE_WIDTH, PLAYER_FIELD_NAMES,
-    PLAYER_TOKEN_COUNT, TENSOR_V2_CONTRACT_VERSION, TILE_FEATURE_WIDTH, TILE_FIELD_NAMES,
-    TILE_TOKEN_COUNT, VOCABULARY_CONTRACTS,
+    encode_decision as encode_decision_v2, PackedDecisionV2, CANDIDATE_FEATURE_WIDTH,
+    ENCODING_V2_VERSION, HISTORY_FEATURE_WIDTH, PLAYER_FEATURE_WIDTH, PLAYER_TOKEN_COUNT,
+    TILE_FEATURE_WIDTH, TILE_TOKEN_COUNT,
 };
-use sichuan_mahjong_sim::{
-    Action, Decision as GameDecision, EndReason, GameResult, PlayerDecision, PlayerObservation,
-};
+use sichuan_mahjong_sim::{Action, EndReason, GameResult, PlayerDecision, PlayerObservation};
 
 const STAGE_COUNT: usize = 5;
 const ACTION_KIND_COUNT: usize = ACTION_KIND_NAMES.len();
@@ -78,55 +73,30 @@ pub(super) struct EncodedSnapshot {
 }
 
 impl EncodedSnapshot {
-    pub(super) fn capture_v1(decision: &GameDecision<'_>, decision_id: u64) -> Self {
-        let encoded = encode(decision);
-        let candidate_actions = encoded
-            .candidates
-            .iter()
-            .map(|candidate| candidate.action)
-            .collect();
-        let pending = PendingDecision {
-            decision_id,
-            actor_seat: decision.seat.index() as u8,
-            stage: stage_id(decision.observation.stage),
-            candidate_actions,
-        };
-        Self {
-            pending,
-            payload: EncodedPayload::V1(encoded),
-        }
-    }
-
-    pub(super) fn capture_v2(decision: &PlayerDecision<'_>, decision_id: u64) -> Self {
-        let encoded = encode_decision_v2(decision);
-        let candidate_actions = encoded
-            .candidates
-            .iter()
-            .map(|candidate| candidate.action)
-            .collect();
-        let packed = PackedDecisionV2::from_encoded(&encoded);
-        let pending = PendingDecision {
-            decision_id,
-            actor_seat: decision.actor().index() as u8,
-            stage: stage_id(decision.stage()),
-            candidate_actions,
-        };
-        Self {
-            pending,
-            payload: EncodedPayload::V2(packed),
-        }
-    }
-
-    pub(super) fn capture_for_seat(
+    pub(super) fn capture(
         decision: &PlayerDecision<'_>,
         decision_id: u64,
-        encoding_version: u32,
+        seat_encodings: [u32; 4],
     ) -> Self {
-        if encoding_version == ENCODING_V2_VERSION {
-            Self::capture_v2(decision, decision_id)
+        let actor = decision.actor().index();
+        let (payload, candidate_actions) = if seat_encodings[actor] == ENCODING_V2_VERSION {
+            let encoded = encode_decision_v2(decision);
+            let packed = PackedDecisionV2::from_encoded(&encoded);
+            let actions = encoded.candidates.into_iter().map(|c| c.action).collect();
+            (EncodedPayload::V2(packed), actions)
         } else {
-            let legacy = decision.as_v1_decision();
-            Self::capture_v1(&legacy, decision_id)
+            let encoded = encode(&decision.as_v1_decision());
+            let actions = encoded.candidates.iter().map(|c| c.action).collect();
+            (EncodedPayload::V1(encoded), actions)
+        };
+        Self {
+            pending: PendingDecision {
+                decision_id,
+                actor_seat: actor as u8,
+                stage: stage_id(decision.stage()),
+                candidate_actions,
+            },
+            payload,
         }
     }
 
@@ -162,8 +132,10 @@ impl EncodedSnapshot {
                         PLAYER_FEATURE_WIDTH,
                         &packed.observation.players,
                     ),
-                    player_scores: i32_1d_array(py, &packed.observation.player_scores),
-                    global_features: u8_1d_array(py, &packed.observation.global_features),
+                    player_scores: PyArray1::from_slice(py, &packed.observation.player_scores)
+                        .unbind(),
+                    global_features: PyArray1::from_slice(py, &packed.observation.global_features)
+                        .unbind(),
                     history: u8_2d_array(
                         py,
                         packed.observation.history_len as usize,
@@ -254,11 +226,17 @@ pub(super) struct DecisionV2 {
     /// Number of chronological history event rows (`history.shape[0]`).
     #[pyo3(get)]
     history_len: i32,
+    #[pyo3(get)]
     tiles: Py<PyArray2<u8>>,
+    #[pyo3(get)]
     players: Py<PyArray2<u8>>,
+    #[pyo3(get)]
     player_scores: Py<PyArray1<i32>>,
+    #[pyo3(get)]
     global_features: Py<PyArray1<u8>>,
+    #[pyo3(get)]
     history: Py<PyArray2<u8>>,
+    #[pyo3(get)]
     candidates: Py<PyArray2<u8>>,
 }
 
@@ -268,42 +246,6 @@ impl DecisionV2 {
     #[getter]
     fn encoding_version(&self) -> u32 {
         ENCODING_V2_VERSION
-    }
-
-    /// Per-tile structured features of shape `(27, 27)`, dtype `uint8`.
-    #[getter]
-    fn tiles(&self, py: Python<'_>) -> Py<PyArray2<u8>> {
-        self.tiles.clone_ref(py)
-    }
-
-    /// Per-player structured features of shape `(4, 21)`, dtype `uint8`.
-    #[getter]
-    fn players(&self, py: Python<'_>) -> Py<PyArray2<u8>> {
-        self.players.clone_ref(py)
-    }
-
-    /// Exact unclipped net scores by relative seat of shape `(4,)`, dtype `int32`.
-    #[getter]
-    fn player_scores(&self, py: Python<'_>) -> Py<PyArray1<i32>> {
-        self.player_scores.clone_ref(py)
-    }
-
-    /// Global structured features of shape `(20,)`, dtype `uint8`.
-    #[getter]
-    fn global_features(&self, py: Python<'_>) -> Py<PyArray1<u8>> {
-        self.global_features.clone_ref(py)
-    }
-
-    /// Chronological player-visible history of shape `(history_len, 20)`, dtype `uint8`.
-    #[getter]
-    fn history(&self, py: Python<'_>) -> Py<PyArray2<u8>> {
-        self.history.clone_ref(py)
-    }
-
-    /// Canonical candidate intent features of shape `(candidate_count, 6)`, dtype `uint8`.
-    #[getter]
-    fn candidates(&self, py: Python<'_>) -> Py<PyArray2<u8>> {
-        self.candidates.clone_ref(py)
     }
 
     fn __repr__(&self) -> String {
@@ -316,122 +258,6 @@ impl DecisionV2 {
             self.history_len
         )
     }
-}
-
-/// Builds the Encoding v2 tensor contract dictionary directly from Rust
-/// definitions so Python callers can inspect or verify the live native schema.
-pub(super) fn encoding_v2_contract_dict(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    let root = PyDict::new(py);
-    root.set_item("contract_version", TENSOR_V2_CONTRACT_VERSION)?;
-    root.set_item("encoding_version", ENCODING_V2_VERSION)?;
-
-    let counts = PyDict::new(py);
-    counts.set_item("tile_tokens", TILE_TOKEN_COUNT)?;
-    counts.set_item("player_tokens", PLAYER_TOKEN_COUNT)?;
-    counts.set_item("meld_slots", MELD_SLOT_COUNT)?;
-    counts.set_item("max_action_tiles", MAX_ACTION_TILES)?;
-    counts.set_item("ranks", 9usize)?;
-    counts.set_item("max_tile_copies", 4usize)?;
-    counts.set_item("max_concealed_tiles", 14usize)?;
-    counts.set_item("max_wall_tiles", 108usize)?;
-    counts.set_item("max_discards", 108usize)?;
-    root.set_item("counts", counts)?;
-
-    let tensors = PyDict::new(py);
-
-    let tiles = PyDict::new(py);
-    tiles.set_item("dtype", "uint8")?;
-    tiles.set_item("shape", vec![TILE_TOKEN_COUNT, TILE_FEATURE_WIDTH])?;
-    tiles.set_item("fields", TILE_FIELD_NAMES.to_vec())?;
-    tensors.set_item("tiles", tiles)?;
-
-    let players = PyDict::new(py);
-    players.set_item("dtype", "uint8")?;
-    players.set_item("shape", vec![PLAYER_TOKEN_COUNT, PLAYER_FEATURE_WIDTH])?;
-    players.set_item("fields", PLAYER_FIELD_NAMES.to_vec())?;
-    tensors.set_item("players", players)?;
-
-    let player_scores = PyDict::new(py);
-    player_scores.set_item("dtype", "int32")?;
-    player_scores.set_item("shape", vec![PLAYER_TOKEN_COUNT])?;
-    tensors.set_item("player_scores", player_scores)?;
-
-    let global_features = PyDict::new(py);
-    global_features.set_item("dtype", "uint8")?;
-    global_features.set_item("shape", vec![GLOBAL_FEATURE_WIDTH])?;
-    global_features.set_item("fields", GLOBAL_FIELD_NAMES.to_vec())?;
-    tensors.set_item("global_features", global_features)?;
-
-    let history_len = PyDict::new(py);
-    history_len.set_item("dtype", "int32")?;
-    history_len.set_item("shape", Vec::<usize>::new())?;
-    tensors.set_item("history_len", history_len)?;
-
-    let history = PyDict::new(py);
-    history.set_item("dtype", "uint8")?;
-    history.set_item(
-        "shape",
-        PyList::new(
-            py,
-            [
-                py.None(),
-                HISTORY_FEATURE_WIDTH.into_pyobject(py)?.into_any().unbind(),
-            ],
-        )?,
-    )?;
-    history.set_item("fields", HISTORY_FIELD_NAMES.to_vec())?;
-    history.set_item("padding_row", PyList::new(py, pack_history_padding())?)?;
-    tensors.set_item("history", history)?;
-
-    let history_mask = PyDict::new(py);
-    history_mask.set_item("dtype", "bool")?;
-    history_mask.set_item("shape", PyList::new(py, [py.None()])?)?;
-    tensors.set_item("history_mask", history_mask)?;
-
-    let candidates = PyDict::new(py);
-    candidates.set_item("dtype", "uint8")?;
-    candidates.set_item(
-        "shape",
-        PyList::new(
-            py,
-            [
-                py.None(),
-                CANDIDATE_FEATURE_WIDTH
-                    .into_pyobject(py)?
-                    .into_any()
-                    .unbind(),
-            ],
-        )?,
-    )?;
-    candidates.set_item("fields", CANDIDATE_FIELD_NAMES.to_vec())?;
-    candidates.set_item("padding_row", PyList::new(py, pack_candidate_padding())?)?;
-    tensors.set_item("candidates", candidates)?;
-
-    let candidate_mask = PyDict::new(py);
-    candidate_mask.set_item("dtype", "bool")?;
-    candidate_mask.set_item("shape", PyList::new(py, [py.None()])?)?;
-    tensors.set_item("candidate_mask", candidate_mask)?;
-
-    root.set_item("tensors", tensors)?;
-
-    let vocabularies = PyDict::new(py);
-    for vocab in VOCABULARY_CONTRACTS {
-        let entry = PyDict::new(py);
-        entry.set_item("size", vocab.size)?;
-        entry.set_item("real_count", vocab.real_count)?;
-        entry.set_item("not_applicable", vocab.not_applicable)?;
-        entry.set_item("unknown", vocab.unknown)?;
-        entry.set_item("padding", vocab.padding)?;
-        let values = PyDict::new(py);
-        for &(name, id) in vocab.values {
-            values.set_item(name, id)?;
-        }
-        entry.set_item("values", values)?;
-        vocabularies.set_item(vocab.name, entry)?;
-    }
-    root.set_item("vocabularies", vocabularies)?;
-
-    Ok(root.unbind())
 }
 
 type StageRow = (u64, u64, u64, u64, u64);
@@ -643,30 +469,6 @@ fn candidate_array(py: Python<'_>, candidates: &[Candidate]) -> Py<PyArray2<f32>
         for (row, candidate) in slice.chunks_exact_mut(ACTION_WIDTH).zip(candidates.iter()) {
             row.copy_from_slice(&candidate.features.flatten());
         }
-    }
-    array.unbind()
-}
-
-fn u8_1d_array(py: Python<'_>, data: &[u8]) -> Py<PyArray1<u8>> {
-    let array = PyArray1::<u8>::zeros(py, [data.len()], false);
-    if !data.is_empty() {
-        let mut writable = array.readwrite();
-        writable
-            .as_slice_mut()
-            .expect("new u8 array is contiguous")
-            .copy_from_slice(data);
-    }
-    array.unbind()
-}
-
-fn i32_1d_array(py: Python<'_>, data: &[i32]) -> Py<PyArray1<i32>> {
-    let array = PyArray1::<i32>::zeros(py, [data.len()], false);
-    if !data.is_empty() {
-        let mut writable = array.readwrite();
-        writable
-            .as_slice_mut()
-            .expect("new i32 array is contiguous")
-            .copy_from_slice(data);
     }
     array.unbind()
 }

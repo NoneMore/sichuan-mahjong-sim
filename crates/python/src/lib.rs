@@ -22,7 +22,7 @@ use sichuan_mahjong_neural::collection::{
 use sichuan_mahjong_neural::encoding::{
     canonicalize, encode, ACTION_WIDTH, ENCODING_VERSION, STATE_WIDTH,
 };
-use sichuan_mahjong_neural::encoding_v2::ENCODING_V2_VERSION;
+use sichuan_mahjong_neural::encoding_v2::{encoding_v2_contract_json, ENCODING_V2_VERSION};
 use sichuan_mahjong_sim::policy::{HeuristicCache, HeuristicPolicy, Policy, DEFAULT_BUDGET_BYTES};
 use sichuan_mahjong_sim::runner::DEFAULT_DECISION_LIMIT;
 use sichuan_mahjong_sim::Game;
@@ -31,9 +31,7 @@ mod env;
 mod snapshot;
 
 use env::{limit_error, make_decision_id, Env};
-use snapshot::{
-    action_dict, encoding_v2_contract_dict, set_terminal_fields, Decision, DecisionV2, Terminal,
-};
+use snapshot::{action_dict, set_terminal_fields, Decision, DecisionV2, Terminal};
 
 create_exception!(mahjong_eval._native, MahjongEvalError, PyException);
 create_exception!(
@@ -207,8 +205,9 @@ fn seed_split(seed: u64) -> &'static str {
 /// Returns the frozen Encoding v2 tensor contract (vocabularies, sentinels,
 /// shapes, dtypes, field orders, and canonical padding rows) directly from Rust.
 #[pyfunction]
-fn encoding_v2_contract(py: Python<'_>) -> PyResult<Py<PyDict>> {
-    encoding_v2_contract_dict(py)
+fn encoding_v2_contract(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("json")?
+        .call_method1("loads", (encoding_v2_contract_json(),))
 }
 
 /// Compile-time source identity for the executing extension.
