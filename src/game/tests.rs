@@ -10,6 +10,7 @@
 mod contracts;
 mod fixtures;
 mod kongs;
+mod observation_visibility;
 mod responses;
 mod settlement;
 mod setup;

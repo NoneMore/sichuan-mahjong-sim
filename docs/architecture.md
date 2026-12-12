@@ -7,9 +7,24 @@ components consume its public API rather than the reverse.
 ## Simulator core
 
 [Tile, shape and scoring helpers](../src/rules.rs) compute pure facts.
+The [observation contract](../src/observation.rs) defines the simulator- and
+client-agnostic player-visible interface (`PlayerObservation`,
+`DecisionObservation`, borrowed views and v1 compatibility types) using only
+core domain types. Missing information is not a negative observation: v1
+cannot report a passed-Hu lock or distinguish post-kong discards.
+
+`Game::with_history(seed)` records one public timeline. Join the actor's
+`own_draws()` to `public_events()` by event index to recover their normal and
+replacement draws, including tiles no longer held. Their completed exchange
+is available separately via `own_exchange()`. `Game::new` skips history storage;
+its history slices are unavailable (`None`), not empty.
+
 [Game](../src/game.rs) alone decides when facts apply, advances turns and
-commits settlement. Its player-scoped Decision exposes legal actions, own
-hand and public information, never concealed opponent tiles or wall order.
+commits settlement. Its player-scoped decisions expose legal actions, actor-
+private visible state, and public table information—never concealed opponent
+tiles, wall order, RNG state, or staged simultaneous choices. Training-only
+hidden state is separated into [`TrainingHiddenView`](../src/game/hidden.rs),
+reachable only from `&Game` and never from player observations.
 Pending decisions are stable, rejected submissions leave state unchanged,
 and choices collected for joint resolution do not change later seats' offers.
 Physical tiles have single ownership; multiple Hu claims can share a virtual

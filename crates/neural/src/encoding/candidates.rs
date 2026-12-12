@@ -2,7 +2,9 @@
 
 use std::cmp::Ordering;
 
-use sichuan_mahjong_sim::{Action, Decision, Hand, LegalActions, Tile, TILE_KINDS};
+use sichuan_mahjong_sim::{
+    Action, Decision, DecisionObservation, Hand, LegalActions, Tile, TILE_KINDS,
+};
 
 use super::schema::{
     action_kind_id, action_suit_id, action_tile_parameters, scaled_counts, ActionFeatures,
@@ -58,19 +60,20 @@ impl Candidate {
     }
 }
 
-pub(super) fn candidate_actions(decision: &Decision<'_>) -> Vec<Action> {
-    match decision.legal_actions {
+pub(super) fn candidate_actions<D: DecisionObservation + ?Sized>(decision: &D) -> Vec<Action> {
+    match decision.legal_actions() {
         LegalActions::Exchange { eligible_suits } => {
-            exchange_actions(decision.observation.own_hand, eligible_suits).collect()
+            exchange_actions(decision.own_hand(), eligible_suits).collect()
         }
         LegalActions::Actions(offered) => ordinary_actions(offered),
     }
 }
 
-/// Returns the canonical action if it is the only candidate, without encoding
-/// features or allocating a candidate list.
-pub fn sole_action(decision: &Decision<'_>) -> Option<Action> {
-    match decision.legal_actions {
+/// Returns the canonical action if it is the only candidate for any decision
+/// implementing [`DecisionObservation`], without encoding features or
+/// allocating a candidate list.
+pub fn sole_action_for<D: DecisionObservation + ?Sized>(decision: &D) -> Option<Action> {
+    match decision.legal_actions() {
         LegalActions::Actions(offered) => {
             let (&first, rest) = offered.split_first()?;
             let sole = canonicalize(first);
@@ -79,11 +82,17 @@ pub fn sole_action(decision: &Decision<'_>) -> Option<Action> {
                 .then_some(sole)
         }
         LegalActions::Exchange { eligible_suits } => {
-            let mut actions = exchange_actions(decision.observation.own_hand, eligible_suits);
+            let mut actions = exchange_actions(decision.own_hand(), eligible_suits);
             let first = actions.next()?;
             actions.next().is_none().then_some(first)
         }
     }
+}
+
+/// Returns the canonical action if it is the only candidate, without encoding
+/// features or allocating a candidate list.
+pub fn sole_action(decision: &Decision<'_>) -> Option<Action> {
+    sole_action_for(decision)
 }
 
 /// Every unordered three-tile multiset of an eligible suit held by the hand,

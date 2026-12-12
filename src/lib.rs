@@ -17,15 +17,18 @@ pub mod action;
 pub mod eval;
 pub mod game;
 pub mod hand;
+pub mod observation;
 pub mod policy;
 pub mod rules;
 pub mod runner;
 pub mod seat;
 pub mod tile;
 
-pub use game::{
-    Decision, DecisionStage, DiscardInfo, EndReason, Game, GameError, GameResult, LegalActions,
-    Observation, PlayerView, ResponseView,
+pub use game::{EndReason, Game, GameError, GameResult, TrainingHiddenView};
+pub use observation::{
+    Decision, DecisionObservation, DecisionStage, DiscardInfo, LegalActions, Observation, OwnDraw,
+    OwnExchange, PlayerDecision, PlayerObservation, PlayerObservationView, PlayerView, PublicEvent,
+    ResponseContext, ResponseKind, ResponseView, TurnContext, TurnKind,
 };
 pub use policy::{
     CacheConfigError, CacheState, CacheStatus, FirstLegalPolicy, HeuristicCache, HeuristicPolicy,

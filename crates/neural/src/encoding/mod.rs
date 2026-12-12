@@ -94,7 +94,7 @@
 
 use std::fmt;
 
-use sichuan_mahjong_sim::{Action, Decision};
+use sichuan_mahjong_sim::{Action, Decision, DecisionObservation};
 
 mod candidates;
 mod schema;
@@ -103,7 +103,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use candidates::{canonicalize, sole_action};
+pub use candidates::{canonicalize, sole_action, sole_action_for};
 pub use schema::{
     ActionFeatures, Candidate, ContextFeatures, MeldSlot, PlayerFeatures, ResponseFeatures,
     StateFeatures, ACTION_WIDTH, ENCODING_VERSION, MELD_SLOTS, STATE_WIDTH,
@@ -163,6 +163,21 @@ impl EncodedDecision {
     }
 }
 
+/// Encodes any valid pending decision implementing the player-visible
+/// [`DecisionObservation`] contract.
+///
+/// V1 deliberately ignores turn details, exchange memory, passed-Hu locks and
+/// event history. It treats a post-kong discard like an ordinary discard.
+pub fn encode_decision<D: DecisionObservation + ?Sized>(decision: &D) -> EncodedDecision {
+    EncodedDecision {
+        state: encode_state(decision),
+        candidates: candidate_actions(decision)
+            .into_iter()
+            .map(Candidate::new)
+            .collect(),
+    }
+}
+
 /// Encodes one valid pending decision.
 ///
 /// # Panics
@@ -171,11 +186,5 @@ impl EncodedDecision {
 /// happen for a decision produced by [`sichuan_mahjong_sim::Game`]. Fabricated
 /// decisions with contradictory fields are outside the supported contract.
 pub fn encode(decision: &Decision<'_>) -> EncodedDecision {
-    EncodedDecision {
-        state: encode_state(decision),
-        candidates: candidate_actions(decision)
-            .into_iter()
-            .map(Candidate::new)
-            .collect(),
-    }
+    encode_decision(decision)
 }

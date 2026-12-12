@@ -10,7 +10,16 @@ fn robbed_added_kong_is_not_committed_and_pays_no_kong_income() {
     let tail_before = game.wall_tail;
     submit_specific(&mut game, seat(0), Action::AddedKong(w(5)));
 
-    assert!(matches!(game.stage, Stage::Response(_)));
+    let response = game.next_player_decision().unwrap().observation;
+    assert_eq!(response.stage, DecisionStage::AddedKongResponse);
+    assert_eq!(
+        response.response,
+        Some(ResponseContext {
+            source: S0,
+            tile: w(5),
+            kind: ResponseKind::RobbingAddedKong,
+        })
+    );
     assert_eq!(game.scores, [0, 0, 0, 0]);
     assert!(game.kong_ledger.is_empty());
     assert_eq!(game.melds[0][0].kind(), MeldKind::Peng);
@@ -49,13 +58,7 @@ fn unrobbed_added_kong_pays_then_draws_one_replacement() {
     assert_eq!(game.melds[0][0].kind(), MeldKind::AddedKong);
     assert_eq!(game.hands[0].total(), 11);
     assert_eq!(game.wall_remaining(), wall_before - 1);
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: S0,
-            kind: ActionKind::AfterDraw(DrawKind::Replacement)
-        }
-    ));
+    assert_turn(&game, S0, TurnKind::AfterReplacementDraw);
     assert!(game.pass_lock[1], "the passer did not draw");
     assert_valid(&game);
 }
@@ -68,10 +71,7 @@ fn kong_discard_setup() -> Game {
     game.melds[0] = vec![Meld::peng(w(5), seat(1))];
     game.hands[0] = added_kong_declarer_hand();
     game.hands[1] = nine_wan_waiter_hand();
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     game
 }
@@ -104,6 +104,7 @@ fn kong_discard_pays_one_more_than_the_same_plain_discard() {
     assert_valid(&plain);
 
     let mut kong = kong_discard_setup();
+    kong.history = Some(Box::default());
     put_tail_tile(&mut kong, t(9));
     submit_specific(&mut kong, seat(0), Action::AddedKong(w(5)));
     assert_eq!(
@@ -111,17 +112,44 @@ fn kong_discard_pays_one_more_than_the_same_plain_discard() {
         [3, -1, -1, -1],
         "the three active opponents pay the added kong"
     );
-    assert!(matches!(
-        kong.stage,
-        Stage::Action {
+    assert_eq!(
+        kong.observe_seat(S0).unwrap().turn,
+        Some(TurnContext {
+            kind: TurnKind::AfterReplacementDraw,
+            drawn_tile: Some(t(9)),
+        })
+    );
+    let other = kong.observe_seat(S1).unwrap();
+    assert_eq!(other.turn, None);
+    assert!(other.own_draws.unwrap().is_empty());
+    let actor = kong.observe_seat(S0).unwrap();
+    let [draw] = actor.own_draws.unwrap() else {
+        panic!("one replacement draw")
+    };
+    assert_eq!(draw.tile, t(9));
+    assert_eq!(
+        actor.public_events.unwrap()[draw.event_index],
+        PublicEvent::Draw {
             seat: S0,
-            kind: ActionKind::AfterDraw(DrawKind::Replacement)
+            replacement: true
         }
-    ));
-    assert_eq!(kong.last_draw_tile, Some(t(9)));
+    );
 
     let kong_before = kong.scores;
     submit_specific(&mut kong, seat(0), Action::Discard(w(9)));
+    let response = kong.next_player_decision().unwrap().observation;
+    assert_eq!(response.turn, None);
+    assert_eq!(
+        response.response,
+        Some(ResponseContext {
+            source: S0,
+            tile: w(9),
+            kind: ResponseKind::KongDiscard,
+        })
+    );
+    let legacy = response.as_v1_observation().response.unwrap();
+    assert!(!legacy.robbing_added_kong);
+    assert_eq!(legacy.into_context().is_kong_discard(), None);
     submit_specific(&mut kong, seat(1), Action::Hu);
     let kong_info = kong.win_info[1].expect("the waiter won the kong discard");
     assert_eq!(kong_info.method, WinMethod::KongDiscard);
@@ -163,10 +191,7 @@ fn concealed_kong_declarer_hand() -> Hand {
 fn concealed_kong_pays_active_opponents_and_draws_from_the_tail() {
     let mut game = blank_game();
     game.hands[0] = concealed_kong_declarer_hand();
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     let head_before = game.wall_head;
     let tail_before = game.wall_tail;
@@ -184,13 +209,7 @@ fn concealed_kong_pays_active_opponents_and_draws_from_the_tail() {
     );
     assert_eq!(game.wall_tail, tail_before - 1);
     assert_eq!(game.wall_remaining(), wall_before - 1);
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: S0,
-            kind: ActionKind::AfterDraw(DrawKind::Replacement)
-        }
-    ));
+    assert_turn(&game, S0, TurnKind::AfterReplacementDraw);
     assert_valid(&game);
 }
 
@@ -207,10 +226,7 @@ fn inactive_winners_do_not_pay_kong_charges() {
     game.discards.push(DiscardInfo::new(seat(0), w(5)));
     game.discards[0].winners[1] = true;
     game.hands[0] = concealed_kong_declarer_hand();
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
 
     submit_specific(&mut game, seat(0), Action::ConcealedKong(w(1)));
@@ -232,10 +248,7 @@ fn open_kong_pays_the_discarder_and_draws_one_replacement() {
     claimant.extend(tong_run());
     claimant.push(w(6));
     game.hands[1] = hand(&claimant);
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     let tail_before = game.wall_tail;
     let wall_before = game.wall_remaining();
@@ -250,13 +263,7 @@ fn open_kong_pays_the_discarder_and_draws_one_replacement() {
     assert_eq!(game.wall_tail, tail_before - 1);
     assert_eq!(game.wall_remaining(), wall_before - 1);
     assert_eq!(game.discards.last().unwrap().meld_claim, Some(seat(1)));
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: S1,
-            kind: ActionKind::AfterDraw(DrawKind::Replacement)
-        }
-    ));
+    assert_turn(&game, S1, TurnKind::AfterReplacementDraw);
     assert_valid(&game);
 }
 
@@ -281,10 +288,7 @@ fn peng_then_discard_setup() -> Game {
         t(3),
     ]);
     game.hands[2] = nine_wan_waiter_hand();
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     game
 }
@@ -297,13 +301,7 @@ fn a_discard_after_a_peng_is_a_plain_discard_win() {
     submit_specific(&mut game, seat(1), Action::Peng);
     assert_eq!(game.melds[1][0].kind(), MeldKind::Peng);
     assert_eq!(game.wall_remaining(), wall_before, "peng does not draw");
-    assert!(matches!(
-        game.stage,
-        Stage::Action {
-            seat: S1,
-            kind: ActionKind::AfterPeng
-        }
-    ));
+    assert_turn(&game, S1, TurnKind::AfterPeng);
 
     submit_specific(&mut game, seat(1), Action::Discard(w(9)));
     submit_specific(&mut game, seat(2), Action::Hu);
@@ -343,10 +341,7 @@ fn empty_wall_blocks_kongs_but_not_peng() {
         t(8),
         t(9),
     ]);
-    game.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut game, S0);
     refresh_wall(&mut game);
     drain_wall_to_discards(&mut game);
     assert_eq!(game.wall_remaining(), 0);
@@ -374,10 +369,7 @@ fn empty_wall_blocks_kongs_but_not_peng() {
         t(8),
         t(9),
     ]);
-    response.stage = Stage::Action {
-        seat: S0,
-        kind: ActionKind::AfterDraw(DrawKind::Normal),
-    };
+    set_normal_turn(&mut response, S0);
     refresh_wall(&mut response);
     drain_wall_to_discards(&mut response);
     submit_specific(&mut response, seat(0), Action::Discard(w(5)));

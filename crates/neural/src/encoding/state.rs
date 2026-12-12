@@ -1,8 +1,6 @@
-//! Player-visible state extraction from one pending decision.
+//! Player-visible state extraction from one pending decision observation.
 
-use sichuan_mahjong_sim::{
-    Decision, Meld, Observation, PlayerView, Seat, PLAYER_COUNT, TILE_KINDS,
-};
+use sichuan_mahjong_sim::{Meld, PlayerObservation, PlayerView, Seat, PLAYER_COUNT, TILE_KINDS};
 
 use super::schema::{
     discard_category_id, exchange_direction_id, meld_kind_id, meld_source_id, missing_suit_id,
@@ -12,12 +10,11 @@ use super::schema::{
     STAGE_FEATURES, TILE_FEATURES, WALL_DIVISOR,
 };
 
-pub(super) fn encode_state(decision: &Decision<'_>) -> StateFeatures {
-    let observation = &decision.observation;
-    let decider = decision.seat;
+pub(super) fn encode_state<O: PlayerObservation + ?Sized>(observation: &O) -> StateFeatures {
+    let decider = observation.actor();
 
     let mut discard_counts = [[[0u8; TILE_KINDS]; DISCARD_CATEGORIES]; PLAYER_COUNT];
-    for record in observation.discards {
+    for record in observation.discards() {
         let source = decider.clockwise_distance(record.seat) as usize;
         let category = discard_category_id(record);
         let slot = &mut discard_counts[source][category][record.tile.index() as usize];
@@ -29,10 +26,11 @@ pub(super) fn encode_state(decision: &Decision<'_>) -> StateFeatures {
         });
 
     StateFeatures {
-        own_hand: scaled_counts(observation.own_hand.counts()),
+        own_hand: scaled_counts(observation.own_hand().counts()),
         players: std::array::from_fn(|relative| {
             let seat = seat_at_relative(decider, relative);
-            player_features(player_view(observation, seat), decider)
+            let view = observation.player(seat);
+            player_features(&view, decider)
         }),
         discards,
         context: context_features(observation),
@@ -95,22 +93,25 @@ fn zero_meld_slot() -> MeldSlot {
     }
 }
 
-fn context_features(observation: &Observation<'_>) -> ContextFeatures {
+fn context_features<O: PlayerObservation + ?Sized>(observation: &O) -> ContextFeatures {
     let mut exchange_direction = [0.0f32; EXCHANGE_DIRECTION_FEATURES];
-    exchange_direction[exchange_direction_id(observation.exchange_direction)] = 1.0;
+    exchange_direction[exchange_direction_id(observation.exchange_direction())] = 1.0;
 
     let mut stage = [0.0f32; STAGE_FEATURES];
-    stage[stage_id(observation.stage)] = 1.0;
+    stage[stage_id(observation.stage())] = 1.0;
 
     ContextFeatures {
-        wall_count: observation.wall_count as f32 / WALL_DIVISOR,
+        wall_count: observation.wall_count() as f32 / WALL_DIVISOR,
         exchange_direction,
         stage,
     }
 }
 
-fn response_features(observation: &Observation<'_>, decider: Seat) -> ResponseFeatures {
-    let Some(response) = observation.response else {
+fn response_features<O: PlayerObservation + ?Sized>(
+    observation: &O,
+    decider: Seat,
+) -> ResponseFeatures {
+    let Some(response) = observation.response() else {
         return ResponseFeatures {
             present: 0.0,
             tile: [0.0; TILE_FEATURES],
@@ -139,14 +140,6 @@ fn seat_at_relative(origin: Seat, relative: usize) -> Seat {
         seat = seat.next_clockwise();
     }
     seat
-}
-
-fn player_view<'a>(observation: &'a Observation<'_>, seat: Seat) -> &'a PlayerView<'a> {
-    observation
-        .players
-        .iter()
-        .find(|view| view.seat == seat)
-        .expect("observation covers every seat")
 }
 
 fn flag(value: bool) -> f32 {

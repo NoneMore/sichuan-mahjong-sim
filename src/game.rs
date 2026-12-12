@@ -45,6 +45,12 @@ use std::fmt;
 
 use crate::action::{Action, ExchangeDirection, Meld, MeldKind};
 use crate::hand::Hand;
+pub use crate::observation::{
+    Decision, DecisionStage, DiscardInfo, LegalActions, Observation, OwnExchange, PlayerDecision,
+    PlayerObservationView, PlayerView, ResponseContext, ResponseKind, ResponseView, TurnContext,
+    TurnKind,
+};
+use crate::observation::{OwnDraw, PublicEvent};
 use crate::rules::{self, WinMethod};
 use crate::seat::{Seat, PLAYER_COUNT};
 use crate::tile::{Suit, Tile, COPIES_PER_TILE, TILE_KINDS, TOTAL_TILES};
@@ -68,145 +74,6 @@ pub struct GameResult {
     pub winners: [bool; PLAYER_COUNT],
     /// Why the hand ended.
     pub end_reason: EndReason,
-}
-
-/// Public stage of a pending decision.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DecisionStage {
-    /// Opening exchange selection.
-    Exchange,
-    /// Missing-suit declaration.
-    MissingSuit,
-    /// The current player's own turn (opening, draw, replacement, or peng).
-    Turn,
-    /// Collecting claims on a discard.
-    DiscardResponse,
-    /// Collecting Hu responses to an added kong.
-    AddedKongResponse,
-}
-
-/// Public information about one seat, safe to expose to every player.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PlayerView<'a> {
-    /// Seat represented by this view.
-    pub seat: Seat,
-    /// Physical number of concealed tiles (not their identities).
-    ///
-    /// This is the count of tiles actually owned by the seat's [`Hand`], not a
-    /// scoring-hand size. A discard or robbing winner therefore reports one
-    /// tile fewer than a self-draw winner: the winning tile stays owned by its
-    /// [`DiscardInfo`] record instead of moving into the hand, and no virtual
-    /// tile is inserted here. Consumers that need the complete 14-tile scoring
-    /// hand must pair this count with the discard history association.
-    pub concealed_count: usize,
-    /// Public declared melds.
-    pub melds: &'a [Meld],
-    /// Public missing-suit declaration, or `None` until all four are collected.
-    pub missing_suit: Option<Suit>,
-    /// Current net score.
-    pub score: i32,
-    /// Whether this seat has already won and left the hand.
-    pub has_won: bool,
-}
-
-/// Public context of a response decision.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ResponseView {
-    /// Player whose discard or added kong is being claimed.
-    pub source: Seat,
-    /// Tile under claim.
-    pub tile: Tile,
-    /// Whether this is a robbed added kong rather than an ordinary discard.
-    pub robbing_added_kong: bool,
-}
-
-/// Hidden-information-safe view for one decision.
-///
-/// `own_hand` is the only concealed hand present. Opponents appear as
-/// [`PlayerView`] values with public melds and concealed tile counts only. The
-/// wall is reduced to `wall_count`; its ordered contents are never exposed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Observation<'a> {
-    /// The deciding player's concealed hand.
-    pub own_hand: &'a Hand,
-    /// The deciding player's declared melds.
-    pub own_melds: &'a [Meld],
-    /// Public information for all four seats, including the deciding seat.
-    pub players: [PlayerView<'a>; PLAYER_COUNT],
-    /// Global ordered public discard history.
-    pub discards: &'a [DiscardInfo],
-    /// Public exchange direction, fixed for the whole hand.
-    pub exchange_direction: ExchangeDirection,
-    /// Number of tiles still in the wall.
-    pub wall_count: usize,
-    /// Stage of this decision.
-    pub stage: DecisionStage,
-    /// Response context, present only for discard or added-kong responses.
-    pub response: Option<ResponseView>,
-}
-
-/// One public discard record.
-///
-/// A record represents one physical tile. If `meld_claim` is set, the tile was
-/// physically incorporated into that claimant's peng/open kong, and the record
-/// is a public association rather than extra ownership. If one or more Hu
-/// claimants are set, the tile was consumed once by the win; every winner
-/// references the same record, and their scoring hands use a virtual copy.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct DiscardInfo {
-    /// Seat that discarded or whose added-kong tile was robbed.
-    pub seat: Seat,
-    /// The discarded or robbed tile.
-    pub tile: Tile,
-    /// Seat whose peng or open kong incorporated this physical tile.
-    pub meld_claim: Option<Seat>,
-    /// Seats that claimed Hu on this tile.
-    pub winners: [bool; PLAYER_COUNT],
-    /// Whether this record came from an added-kong tile rather than a discard.
-    pub robbed_kong: bool,
-}
-
-impl DiscardInfo {
-    fn new(seat: Seat, tile: Tile) -> Self {
-        Self {
-            seat,
-            tile,
-            meld_claim: None,
-            winners: [false; PLAYER_COUNT],
-            robbed_kong: false,
-        }
-    }
-
-    fn robbed(seat: Seat, tile: Tile) -> Self {
-        Self {
-            seat,
-            tile,
-            meld_claim: None,
-            winners: [false; PLAYER_COUNT],
-            robbed_kong: true,
-        }
-    }
-}
-
-/// Legal actions for the pending decision.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LegalActions<'a> {
-    /// Exchange constraint: only these suits have at least three legal tiles.
-    /// The game deliberately does not enumerate every triple.
-    Exchange { eligible_suits: [bool; 3] },
-    /// Compact list of ordinary semantic actions.
-    Actions(&'a [Action]),
-}
-
-/// A pending player decision.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Decision<'a> {
-    /// Seat that must choose.
-    pub seat: Seat,
-    /// Player-visible information.
-    pub observation: Observation<'a>,
-    /// Legality for this exact decision.
-    pub legal_actions: LegalActions<'a>,
 }
 
 /// A rejected submission.
@@ -263,52 +130,27 @@ enum PendingKind {
     Actions,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DrawKind {
-    Normal,
-    Replacement,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ActionKind {
-    Opening,
-    AfterDraw(DrawKind),
-    AfterPeng,
-}
-
 #[derive(Clone, Debug)]
 struct ResponseStage {
-    source: Seat,
-    tile: Tile,
-    robbing: bool,
-    method: WinMethod,
+    context: ResponseContext,
     discard_index: Option<usize>,
     hu_eligible: [bool; PLAYER_COUNT],
     can_peng: [bool; PLAYER_COUNT],
     can_open_kong: [bool; PLAYER_COUNT],
-    hu_declined: [bool; PLAYER_COUNT],
+
     pending: [bool; PLAYER_COUNT],
     choices: [Option<Action>; PLAYER_COUNT],
 }
 
 impl ResponseStage {
-    fn new(
-        source: Seat,
-        tile: Tile,
-        robbing: bool,
-        method: WinMethod,
-        discard_index: Option<usize>,
-    ) -> Self {
+    fn new(source: Seat, tile: Tile, kind: ResponseKind, discard_index: Option<usize>) -> Self {
         Self {
-            source,
-            tile,
-            robbing,
-            method,
+            context: ResponseContext { source, tile, kind },
             discard_index,
             hu_eligible: [false; PLAYER_COUNT],
             can_peng: [false; PLAYER_COUNT],
             can_open_kong: [false; PLAYER_COUNT],
-            hu_declined: [false; PLAYER_COUNT],
+
             pending: [false; PLAYER_COUNT],
             choices: [None; PLAYER_COUNT],
         }
@@ -319,7 +161,7 @@ impl ResponseStage {
 enum Stage {
     Exchange,
     Missing,
-    Action { seat: Seat, kind: ActionKind },
+    Action { seat: Seat, turn: TurnContext },
     Response(ResponseStage),
     Ended,
 }
@@ -392,6 +234,12 @@ fn seats_after(source: Seat) -> [Seat; PLAYER_COUNT - 1] {
     seats
 }
 
+#[derive(Clone, Debug, Default)]
+struct History {
+    public: Vec<PublicEvent>,
+    draws: [Vec<OwnDraw>; PLAYER_COUNT],
+}
+
 /// Full authoritative game state.
 ///
 /// `Game` implements `Clone`; the clone includes the random state, staged
@@ -407,16 +255,17 @@ pub struct Game {
     hands: [Hand; PLAYER_COUNT],
     melds: [Vec<Meld>; PLAYER_COUNT],
     discards: Vec<DiscardInfo>,
+    history: Option<Box<History>>,
     missing: [Option<Suit>; PLAYER_COUNT],
     scores: [i32; PLAYER_COUNT],
     winners: [bool; PLAYER_COUNT],
     win_info: [Option<WinInfo>; PLAYER_COUNT],
     exchange_direction: ExchangeDirection,
     exchange_choices: [Option<[Tile; 3]>; PLAYER_COUNT],
+    completed_exchanges: Option<[[Tile; 3]; PLAYER_COUNT]>,
     missing_choices: [Option<Suit>; PLAYER_COUNT],
     pass_lock: [bool; PLAYER_COUNT],
     kong_ledger: Vec<KongRecord>,
-    last_draw_tile: Option<Tile>,
 
     stage: Stage,
     pending: Option<PendingDecision>,
@@ -468,16 +317,17 @@ impl Game {
             hands,
             melds: std::array::from_fn(|_| Vec::with_capacity(4)),
             discards: Vec::with_capacity(TOTAL_TILES),
+            history: None,
             missing: [None; PLAYER_COUNT],
             scores: [0; PLAYER_COUNT],
             winners: [false; PLAYER_COUNT],
             win_info: [None; PLAYER_COUNT],
             exchange_direction: direction,
             exchange_choices: [None; PLAYER_COUNT],
+            completed_exchanges: None,
             missing_choices: [None; PLAYER_COUNT],
             pass_lock: [false; PLAYER_COUNT],
             kong_ledger: Vec::new(),
-            last_draw_tile: None,
             stage: Stage::Exchange,
             pending: None,
             legal_actions: Vec::with_capacity(24),
@@ -485,12 +335,29 @@ impl Game {
         }
     }
 
-    /// Returns the next pending decision, advancing automatic steps as needed.
+    /// Starts a hand with a shared public timeline and private draw records.
+    /// Unlike [`Self::new`], this allocates history for sequence consumers.
+    pub fn with_history(seed: u64) -> Self {
+        Self {
+            history: Some(Box::default()),
+            ..Self::new(seed)
+        }
+    }
+
+    fn record(&mut self, event: PublicEvent) {
+        if let Some(history) = &mut self.history {
+            history.public.push(event);
+        }
+    }
+
+    /// Returns the next pending decision using the full player-visible
+    /// observation contract, advancing automatic steps as needed.
     ///
-    /// Repeated calls while a decision is pending return the same seat and
-    /// legality without mutating the game. `None` means the hand is terminal;
-    /// [`Game::result`] then returns the settlement.
-    pub fn next_decision(&mut self) -> Option<Decision<'_>> {
+    /// Repeated calls while a decision is pending are idempotent and return
+    /// the same seat, observation, and legality without mutating the game.
+    /// `None` means the hand is terminal; [`Game::result`] then returns the
+    /// settlement.
+    pub fn next_player_decision(&mut self) -> Option<PlayerDecision<'_>> {
         self.advance();
         let pending = self.pending?;
         let seat = pending.seat;
@@ -502,11 +369,83 @@ impl Game {
                 LegalActions::Actions(self.legal_actions.as_slice())
             }
         };
-        let observation = self.observation(seat);
-        Some(Decision {
-            seat,
+        let observation = self
+            .observe_seat(seat)
+            .expect("pending decision always has an active stage");
+        Some(PlayerDecision {
             observation,
             legal_actions,
+        })
+    }
+
+    /// Returns the next pending decision, advancing automatic steps as needed.
+    ///
+    /// Repeated calls while a decision is pending return the same seat and
+    /// legality without mutating the game. `None` means the hand is terminal;
+    /// [`Game::result`] then returns the settlement.
+    pub fn next_decision(&mut self) -> Option<Decision<'_>> {
+        self.next_player_decision()
+            .map(PlayerDecision::as_v1_decision)
+    }
+
+    /// Returns a read-only player-visible observation for `seat` at the current
+    /// game state, or `None` once the hand has ended.
+    ///
+    /// Unlike [`Self::next_player_decision`], this does not advance automatic
+    /// transitions or require `seat` to be the pending actor. Actor-private
+    /// turn context (including any newly drawn tile) is populated only when
+    /// `seat` is the active turn player.
+    pub fn observe_seat(&self, seat: Seat) -> Option<PlayerObservationView<'_>> {
+        let (stage, response, turn) = match &self.stage {
+            Stage::Exchange => (DecisionStage::Exchange, None, None),
+            Stage::Missing => (DecisionStage::MissingSuit, None, None),
+            Stage::Action { seat: active, turn } => (
+                DecisionStage::Turn,
+                None,
+                (*active == seat).then_some(*turn),
+            ),
+            Stage::Response(response) => {
+                let stage = if response.context.is_robbing_added_kong() {
+                    DecisionStage::AddedKongResponse
+                } else {
+                    DecisionStage::DiscardResponse
+                };
+                (stage, Some(response.context), None)
+            }
+            Stage::Ended => return None,
+        };
+        let players = Seat::ALL.map(|seat| {
+            let index = seat.index();
+            PlayerView {
+                seat,
+                concealed_count: self.hands[index].total(),
+                melds: &self.melds[index],
+                missing_suit: self.missing[index],
+                score: self.scores[index],
+                has_won: self.winners[index],
+            }
+        });
+        let own_exchange = self.completed_exchanges.map(|completed| OwnExchange {
+            given: completed[seat.index()],
+            received: completed[self.exchange_direction.donor(seat).index()],
+        });
+        Some(PlayerObservationView {
+            actor: seat,
+            own_hand: &self.hands[seat.index()],
+            players,
+            discards: self.discards.as_slice(),
+            exchange_direction: self.exchange_direction,
+            wall_count: self.wall_remaining(),
+            stage,
+            response,
+            turn,
+            own_pass_locked: Some(self.pass_lock[seat.index()]),
+            own_exchange,
+            public_events: self.history.as_ref().map(|h| h.public.as_slice()),
+            own_draws: self
+                .history
+                .as_ref()
+                .map(|h| h.draws[seat.index()].as_slice()),
         })
     }
 
@@ -558,18 +497,22 @@ impl Game {
                 if !matches!(stage, Stage::Action { .. } | Stage::Response(_)) {
                     return Err(GameError::IllegalAction { seat, action });
                 }
-                // Extract the Hu offer from the validated action list before the
-                // buffer is cleared: it is exactly the state that arms the
-                // passed-Hu lock, so the win shape is not recomputed on apply.
-                let offers_hu = self.legal_actions.contains(&Action::Hu);
+                // A pass or lower claim declines Hu only if this exact offer
+                // included it. Apply the lock before a kong can draw and clear it.
+                let declined_hu = action != Action::Hu && self.legal_actions.contains(&Action::Hu);
+                if declined_hu {
+                    self.pass_lock[seat.index()] = true;
+                }
                 self.pending = None;
                 self.legal_actions.clear();
                 match stage {
                     Stage::Action {
                         seat: current,
-                        kind,
-                    } => self.apply_turn_action(current, kind, offers_hu, action),
-                    Stage::Response(response) => self.apply_response_action(response, seat, action),
+                        turn,
+                    } => self.apply_turn_action(current, turn, action),
+                    Stage::Response(response) => {
+                        self.apply_response_action(response, seat, action, declined_hu)
+                    }
                     Stage::Exchange | Stage::Missing | Stage::Ended => unreachable!(),
                 }
                 self.advance();
@@ -594,48 +537,6 @@ impl Game {
 
     fn active_count(&self) -> usize {
         self.winners.iter().filter(|&&won| !won).count()
-    }
-
-    fn observation(&self, seat: Seat) -> Observation<'_> {
-        let players = std::array::from_fn(|index| {
-            let view_seat = Seat::new(index).expect("seat index");
-            PlayerView {
-                seat: view_seat,
-                concealed_count: self.hands[index].total(),
-                melds: self.melds[index].as_slice(),
-                missing_suit: self.missing[index],
-                score: self.scores[index],
-                has_won: self.winners[index],
-            }
-        });
-        let (stage, response) = match &self.stage {
-            Stage::Exchange => (DecisionStage::Exchange, None),
-            Stage::Missing => (DecisionStage::MissingSuit, None),
-            Stage::Action { .. } => (DecisionStage::Turn, None),
-            Stage::Response(response_stage) => (
-                if response_stage.robbing {
-                    DecisionStage::AddedKongResponse
-                } else {
-                    DecisionStage::DiscardResponse
-                },
-                Some(ResponseView {
-                    source: response_stage.source,
-                    tile: response_stage.tile,
-                    robbing_added_kong: response_stage.robbing,
-                }),
-            ),
-            Stage::Ended => (DecisionStage::Turn, None),
-        };
-        Observation {
-            own_hand: &self.hands[seat.index()],
-            own_melds: self.melds[seat.index()].as_slice(),
-            players,
-            discards: self.discards.as_slice(),
-            exchange_direction: self.exchange_direction,
-            wall_count: self.wall_remaining(),
-            stage,
-            response,
-        }
     }
 
     fn advance(&mut self) {
@@ -682,8 +583,8 @@ impl Game {
                     }
                     self.apply_missing();
                 }
-                Stage::Action { seat, kind } => {
-                    self.pending_turn_action(seat, kind);
+                Stage::Action { seat, turn } => {
+                    self.pending_turn_action(seat, turn.kind);
                     return;
                 }
                 Stage::Response(response) => {
@@ -729,38 +630,47 @@ impl Game {
     }
 
     fn apply_exchange(&mut self) {
-        let choices = self.exchange_choices;
+        let completed = self.exchange_choices.map(|choice| {
+            let mut tiles = choice.expect("all exchange choices collected");
+            tiles.sort_unstable();
+            tiles
+        });
         for seat in Seat::ALL {
-            let tiles = choices[seat.index()].expect("all exchange choices collected");
+            let tiles = completed[seat.index()];
             self.hands[seat.index()]
                 .remove_tiles(&tiles)
                 .expect("validated exchange tiles");
         }
         for seat in Seat::ALL {
-            let tiles = choices[seat.index()].expect("all exchange choices collected");
+            let tiles = completed[seat.index()];
             let recipient = self.exchange_direction.recipient(seat);
             self.hands[recipient.index()]
                 .add_tiles(&tiles)
                 .expect("simultaneous exchange fits the recipient");
         }
+        self.completed_exchanges = Some(completed);
+        self.record(PublicEvent::ExchangeCompleted {
+            direction: self.exchange_direction,
+        });
         self.exchange_choices = [None; PLAYER_COUNT];
         self.stage = Stage::Missing;
     }
 
     fn apply_missing(&mut self) {
-        for seat in Seat::ALL {
-            let choice = self.missing_choices[seat.index()]
-                .take()
-                .expect("all missing-suit choices collected");
-            self.missing[seat.index()] = Some(choice);
-        }
+        let suits = std::mem::take(&mut self.missing_choices)
+            .map(|choice| choice.expect("all missing-suit choices collected"));
+        self.missing = suits.map(Some);
+        self.record(PublicEvent::MissingSuitsDeclared { suits });
         self.stage = Stage::Action {
             seat: Seat::DEALER,
-            kind: ActionKind::Opening,
+            turn: TurnContext {
+                kind: TurnKind::Opening,
+                drawn_tile: None,
+            },
         };
     }
 
-    fn pending_turn_action(&mut self, seat: Seat, kind: ActionKind) {
+    fn pending_turn_action(&mut self, seat: Seat, kind: TurnKind) {
         // The list is rebuilt in the shared decision buffer, keeping the
         // pipeline order Hu, concealed kongs, added kongs, discards, Pass.
         let can_hu = self.can_self_hu(seat, kind) && !self.pass_lock[seat.index()];
@@ -782,7 +692,7 @@ impl Game {
             legal_actions.push(Action::Hu);
         }
 
-        if kind != ActionKind::AfterPeng && wall_open {
+        if kind != TurnKind::AfterPeng && wall_open {
             for tile in Tile::ALL {
                 if rules::can_concealed_kong(&hand, melds, missing, tile) {
                     legal_actions.push(Action::ConcealedKong(tile));
@@ -816,8 +726,8 @@ impl Game {
         });
     }
 
-    fn can_self_hu(&self, seat: Seat, kind: ActionKind) -> bool {
-        if kind == ActionKind::AfterPeng {
+    fn can_self_hu(&self, seat: Seat, kind: TurnKind) -> bool {
+        if kind == TurnKind::AfterPeng {
             return false;
         }
         let Some(missing) = self.missing[seat.index()] else {
@@ -844,29 +754,28 @@ impl Game {
         rules::can_hu(&hand, &self.melds[seat.index()], missing)
     }
 
-    fn apply_turn_action(&mut self, seat: Seat, kind: ActionKind, offers_hu: bool, action: Action) {
+    fn apply_turn_action(&mut self, seat: Seat, turn: TurnContext, action: Action) {
         let index = seat.index();
-        // `offers_hu` is the Hu slot taken from the pending action list, so the
-        // passed-Hu lock is armed without recomputing the winning shape.
-        if offers_hu && action != Action::Hu {
-            self.pass_lock[index] = true;
-        }
-
         match action {
             Action::Discard(tile) => {
                 self.hands[index]
                     .remove(tile)
                     .expect("discard action lists a concealed tile");
-                let method = match kind {
-                    ActionKind::AfterDraw(DrawKind::Replacement) => WinMethod::KongDiscard,
-                    _ => WinMethod::Discard,
+                let kind = match turn.kind {
+                    TurnKind::AfterReplacementDraw => ResponseKind::KongDiscard,
+                    _ => ResponseKind::Discard,
                 };
                 let discard_index = self.discards.len();
                 self.discards.push(DiscardInfo::new(seat, tile));
-                self.begin_discard_response(seat, tile, method, discard_index);
+                self.record(PublicEvent::Discard {
+                    seat,
+                    tile,
+                    after_kong: kind == ResponseKind::KongDiscard,
+                });
+                self.begin_discard_response(seat, tile, kind, discard_index);
             }
             Action::Hu => {
-                self.settle_self_draw_win(seat, kind);
+                self.settle_self_draw_win(seat, turn);
                 if self.active_count() <= 1 {
                     self.end_hand(EndReason::ThreeWinners);
                 } else {
@@ -881,6 +790,7 @@ impl Game {
                 self.commit_concealed_kong(seat, tile);
             }
             Action::AddedKong(tile) => {
+                self.record(PublicEvent::AddedKongProposed { seat, tile });
                 self.begin_added_kong_response(seat, tile);
             }
             Action::Exchange(_) | Action::ChooseMissing(_) | Action::Peng | Action::OpenKong => {
@@ -893,10 +803,10 @@ impl Game {
         &mut self,
         source: Seat,
         tile: Tile,
-        method: WinMethod,
+        kind: ResponseKind,
         discard_index: usize,
     ) {
-        let mut response = ResponseStage::new(source, tile, false, method, Some(discard_index));
+        let mut response = ResponseStage::new(source, tile, kind, Some(discard_index));
         for seat in seats_after(source) {
             let index = seat.index();
             if self.winners[index] {
@@ -924,7 +834,7 @@ impl Game {
     }
 
     fn begin_added_kong_response(&mut self, declarer: Seat, tile: Tile) {
-        let mut response = ResponseStage::new(declarer, tile, true, WinMethod::RobbingKong, None);
+        let mut response = ResponseStage::new(declarer, tile, ResponseKind::RobbingAddedKong, None);
         for seat in seats_after(declarer) {
             let index = seat.index();
             if self.winners[index] {
@@ -943,7 +853,7 @@ impl Game {
     }
 
     fn response_next_pending(response: &ResponseStage) -> Option<Seat> {
-        seats_after(response.source)
+        seats_after(response.context.source)
             .into_iter()
             .find(|seat| response.pending[seat.index()])
     }
@@ -960,73 +870,50 @@ impl Game {
     ) {
         let index = seat.index();
         out.clear();
-        if response.hu_eligible[index] && !response.hu_declined[index] && !pass_locked {
+        if response.hu_eligible[index] && !pass_locked {
             out.push(Action::Hu);
         }
-        if !response.robbing {
-            if response.can_peng[index] {
-                out.push(Action::Peng);
-            }
-            if response.can_open_kong[index] {
-                out.push(Action::OpenKong);
-            }
+        if response.can_peng[index] {
+            out.push(Action::Peng);
+        }
+        if response.can_open_kong[index] {
+            out.push(Action::OpenKong);
         }
         if !out.is_empty() {
             out.push(Action::Pass);
         }
     }
 
-    fn apply_response_action(&mut self, mut response: ResponseStage, seat: Seat, action: Action) {
+    fn apply_response_action(
+        &mut self,
+        mut response: ResponseStage,
+        seat: Seat,
+        action: Action,
+        declined_hu: bool,
+    ) {
         let index = seat.index();
-        let was_locked = self.pass_lock[index];
-        let declining_hu = response.hu_eligible[index] && !was_locked;
-
-        if action != Action::Hu && declining_hu {
-            // Choosing a lower claim or passing both decline the win. A later
-            // draw clears this lock.
-            self.pass_lock[index] = true;
+        // On the first Pass, keep lower claims available. The passed-Hu lock
+        // removes Hu from the follow-up, so another Pass always finishes it.
+        let follow_up = action == Action::Pass
+            && declined_hu
+            && (response.can_peng[index] || response.can_open_kong[index]);
+        if !follow_up {
+            response.pending[index] = false;
+            response.choices[index] = Some(action);
         }
-
-        match action {
-            Action::Hu | Action::Peng | Action::OpenKong => {
-                response.pending[index] = false;
-                response.choices[index] = Some(action);
-                self.stage = Stage::Response(response);
-            }
-            Action::Pass => {
-                let has_lower_claim = !response.robbing
-                    && (response.can_peng[index] || response.can_open_kong[index]);
-                let follow_up = declining_hu && !response.hu_declined[index] && has_lower_claim;
-                if follow_up {
-                    // Keep the seat pending for a second, same-information
-                    // choice between its still-legal lower claims and Pass.
-                    response.hu_declined[index] = true;
-                } else {
-                    response.pending[index] = false;
-                    response.choices[index] = Some(Action::Pass);
-                }
-                self.stage = Stage::Response(response);
-            }
-            Action::Exchange(_)
-            | Action::ChooseMissing(_)
-            | Action::Discard(_)
-            | Action::ConcealedKong(_)
-            | Action::AddedKong(_) => {
-                unreachable!("response action list only contains response actions")
-            }
-        }
+        self.stage = Stage::Response(response);
     }
 
     fn resolve_response(&mut self, response: ResponseStage) {
-        let source = response.source;
-        let tile = response.tile;
+        let source = response.context.source;
+        let tile = response.context.tile;
         let hu_winners: Vec<Seat> = Seat::ALL
             .into_iter()
             .filter(|seat| response.choices[seat.index()] == Some(Action::Hu))
             .collect();
 
         if !hu_winners.is_empty() {
-            if response.robbing {
+            if response.context.is_robbing_added_kong() {
                 self.hands[source.index()]
                     .remove(tile)
                     .expect("robbed added-kong tile is still in the declarer hand");
@@ -1041,8 +928,16 @@ impl Game {
                 }
             }
 
+            let method = match response.context.kind {
+                ResponseKind::UnclassifiedDiscard => {
+                    unreachable!("the game knows how every discard arose")
+                }
+                ResponseKind::Discard => WinMethod::Discard,
+                ResponseKind::KongDiscard => WinMethod::KongDiscard,
+                ResponseKind::RobbingAddedKong => WinMethod::RobbingKong,
+            };
             for &winner in &hu_winners {
-                self.settle_discard_win(winner, tile, response.method, source);
+                self.settle_discard_win(winner, tile, method, source);
             }
             if self.active_count() <= 1 {
                 self.end_hand(EndReason::ThreeWinners);
@@ -1052,7 +947,7 @@ impl Game {
             return;
         }
 
-        if response.robbing {
+        if response.context.is_robbing_added_kong() {
             self.commit_added_kong(source, tile);
             return;
         }
@@ -1070,9 +965,14 @@ impl Game {
     }
 
     fn nearest_claimant(response: &ResponseStage, action: Action) -> Option<Seat> {
-        seats_after(response.source)
+        seats_after(response.context.source)
             .into_iter()
             .find(|seat| response.choices[seat.index()] == Some(action))
+    }
+
+    fn declare_meld(&mut self, seat: Seat, meld: Meld) {
+        self.melds[seat.index()].push(meld);
+        self.record(PublicEvent::MeldDeclared { seat, meld });
     }
 
     fn apply_peng_claim(
@@ -1086,13 +986,16 @@ impl Game {
         self.hands[index]
             .remove_tiles(&[tile, tile])
             .expect("peng claimant holds two matching tiles");
-        self.melds[index].push(Meld::peng(tile, source));
+        self.declare_meld(claimant, Meld::peng(tile, source));
         if let Some(discard_index) = discard_index {
             self.discards[discard_index].meld_claim = Some(claimant);
         }
         self.stage = Stage::Action {
             seat: claimant,
-            kind: ActionKind::AfterPeng,
+            turn: TurnContext {
+                kind: TurnKind::AfterPeng,
+                drawn_tile: None,
+            },
         };
     }
 
@@ -1107,7 +1010,7 @@ impl Game {
         self.hands[index]
             .remove_tiles(&[tile, tile, tile])
             .expect("open kong claimant holds three matching tiles");
-        self.melds[index].push(Meld::open_kong(tile, source));
+        self.declare_meld(claimant, Meld::open_kong(tile, source));
         if let Some(discard_index) = discard_index {
             self.discards[discard_index].meld_claim = Some(claimant);
         }
@@ -1133,7 +1036,7 @@ impl Game {
         self.hands[index]
             .remove_tiles(&[tile, tile, tile, tile])
             .expect("concealed kong declaration holds four matching tiles");
-        self.melds[index].push(Meld::concealed_kong(tile));
+        self.declare_meld(declarer, Meld::concealed_kong(tile));
         self.pay_kong_opponents(declarer, MeldKind::ConcealedKong);
         if !self.draw_replacement(declarer) {
             self.end_hand(EndReason::WallExhausted);
@@ -1156,7 +1059,12 @@ impl Game {
         self.hands[index]
             .remove(tile)
             .expect("added kong tile is in the declarer hand");
-        self.melds[index][peng_index] = Meld::added_kong(tile, source);
+        let meld = Meld::added_kong(tile, source);
+        self.melds[index][peng_index] = meld;
+        self.record(PublicEvent::MeldDeclared {
+            seat: declarer,
+            meld,
+        });
         self.pay_kong_opponents(declarer, MeldKind::AddedKong);
         if !self.draw_replacement(declarer) {
             self.end_hand(EndReason::WallExhausted);
@@ -1188,15 +1096,7 @@ impl Game {
         }
         let tile = Tile::from_index(self.wall[self.wall_head]).expect("wall tile");
         self.wall_head += 1;
-        self.pass_lock[seat.index()] = false;
-        self.hands[seat.index()]
-            .add(tile)
-            .expect("wall tile fits the drawing hand");
-        self.last_draw_tile = Some(tile);
-        self.stage = Stage::Action {
-            seat,
-            kind: ActionKind::AfterDraw(DrawKind::Normal),
-        };
+        self.apply_draw(seat, tile, TurnKind::AfterNormalDraw);
     }
 
     fn draw_replacement(&mut self, seat: Seat) -> bool {
@@ -1205,16 +1105,32 @@ impl Game {
         }
         self.wall_tail -= 1;
         let tile = Tile::from_index(self.wall[self.wall_tail]).expect("wall tile");
+        self.apply_draw(seat, tile, TurnKind::AfterReplacementDraw);
+        true
+    }
+
+    fn apply_draw(&mut self, seat: Seat, tile: Tile, kind: TurnKind) {
         self.pass_lock[seat.index()] = false;
         self.hands[seat.index()]
             .add(tile)
-            .expect("replacement tile fits the drawing hand");
-        self.last_draw_tile = Some(tile);
+            .expect("wall tile fits the drawing hand");
+        if let Some(history) = &mut self.history {
+            history.draws[seat.index()].push(OwnDraw {
+                event_index: history.public.len(),
+                tile,
+            });
+            history.public.push(PublicEvent::Draw {
+                seat,
+                replacement: kind == TurnKind::AfterReplacementDraw,
+            });
+        }
         self.stage = Stage::Action {
             seat,
-            kind: ActionKind::AfterDraw(DrawKind::Replacement),
+            turn: TurnContext {
+                kind,
+                drawn_tile: Some(tile),
+            },
         };
-        true
     }
 
     /// Transitions to the terminal result, settling wall exhaustion first.
@@ -1240,7 +1156,10 @@ impl Game {
 }
 
 mod diagnostics;
+mod hidden;
 mod settlement;
+
+pub use hidden::TrainingHiddenView;
 
 #[cfg(test)]
 mod tests;

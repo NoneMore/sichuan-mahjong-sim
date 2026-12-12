@@ -28,10 +28,10 @@ impl Game {
         self.scores[to.index()] += points;
     }
 
-    pub(super) fn settle_self_draw_win(&mut self, winner: Seat, kind: ActionKind) {
+    pub(super) fn settle_self_draw_win(&mut self, winner: Seat, turn: TurnContext) {
         let index = winner.index();
-        let method = match kind {
-            ActionKind::AfterDraw(DrawKind::Replacement) => WinMethod::AfterKong,
+        let method = match turn.kind {
+            TurnKind::AfterReplacementDraw => WinMethod::AfterKong,
             _ => WinMethod::SelfDraw,
         };
         let hand = self.hands[index];
@@ -43,13 +43,15 @@ impl Game {
                 self.transfer(payer, winner, payment.per_payer);
             }
         }
-        self.winners[index] = true;
-        self.win_info[index] = Some(WinInfo {
-            method,
-            fan: payment.fan,
-            winning_tile: self.last_draw_tile,
-            payer: None,
-        });
+        self.record_win(
+            winner,
+            WinInfo {
+                method,
+                fan: payment.fan,
+                winning_tile: turn.drawn_tile,
+                payer: None,
+            },
+        );
     }
 
     pub(super) fn settle_discard_win(
@@ -67,12 +69,27 @@ impl Game {
             .expect("claimable Hu tile produces a winning shape");
         let payment = rules::win_payment(fan.total, method, self.active_count() - 1);
         self.transfer(payer, winner, payment.per_payer);
-        self.winners[index] = true;
-        self.win_info[index] = Some(WinInfo {
-            method,
-            fan: payment.fan,
-            winning_tile: Some(tile),
-            payer: Some(payer),
+        self.record_win(
+            winner,
+            WinInfo {
+                method,
+                fan: payment.fan,
+                winning_tile: Some(tile),
+                payer: Some(payer),
+            },
+        );
+    }
+
+    fn record_win(&mut self, winner: Seat, info: WinInfo) {
+        self.winners[winner.index()] = true;
+        self.win_info[winner.index()] = Some(info);
+        self.record(PublicEvent::Win {
+            winner,
+            method: info.method,
+            // Self-drawn tiles stay private even when a win becomes public.
+            tile: info.payer.and(info.winning_tile),
+            payer: info.payer,
+            fan: info.fan,
         });
     }
 

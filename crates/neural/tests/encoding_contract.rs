@@ -5,21 +5,17 @@
 //! teacher-relevant decision surface from encoding output alone, and check
 //! encoded collision keys. Numeric ownership snapshots and action-feature
 //! golden fixtures belong to separate focused tests.
-//!
-//! The encoder accepts only the public [`Decision`]; an [`Observation`] carries
-//! the deciding hand and public state, so another seat's concealed hand has no
-//! interface through which it could enter the encoding.
 
 use std::collections::{HashMap, HashSet};
 
 use sichuan_mahjong_neural::encoding::{
-    canonicalize, encode, Candidate, EncodedDecision, MeldSlot, StateFeatures, TargetNotCandidate,
-    MELD_SLOTS,
+    canonicalize, encode, encode_decision, sole_action, sole_action_for, Candidate,
+    EncodedDecision, MeldSlot, StateFeatures, TargetNotCandidate, MELD_SLOTS,
 };
 use sichuan_mahjong_sim::{
-    Action, Decision, DecisionStage, DiscardInfo, ExchangeDirection, Game, Hand, HeuristicPolicy,
-    LegalActions, Meld, MeldKind, Observation, PlayerView, Policy, ResponseView, Seat, Suit, Tile,
-    PLAYER_COUNT,
+    Action, Decision, DecisionObservation, DecisionStage, DiscardInfo, ExchangeDirection, Game,
+    Hand, HeuristicPolicy, LegalActions, Meld, MeldKind, Observation, PlayerObservation,
+    PlayerView, Policy, ResponseContext, ResponseView, Seat, Suit, Tile, PLAYER_COUNT,
 };
 
 /// Seed whose aggressive claim/kong script reaches a pending AddedKongResponse
@@ -279,7 +275,6 @@ struct ProjectedPlayer {
 /// All references are relative to the deciding player, so the projected seat is
 /// always seat 0. No field is copied from the original decision.
 struct ProjectedDecision {
-    seat: Seat,
     own_hand: Hand,
     players: [ProjectedPlayer; PLAYER_COUNT],
     discards: Vec<DiscardInfo>,
@@ -311,7 +306,6 @@ impl ProjectedDecision {
         let response = decode_response(state, stage);
         let legal = decode_legal(&encoded.candidates, &own_hand, stage);
         Self {
-            seat: seat(0),
             own_hand,
             players,
             discards,
@@ -322,38 +316,50 @@ impl ProjectedDecision {
             legal,
         }
     }
+}
 
-    fn as_decision(&self) -> Decision<'_> {
-        let players: [PlayerView<'_>; PLAYER_COUNT] = std::array::from_fn(|index| {
-            let player = &self.players[index];
-            PlayerView {
-                seat: seat(index),
-                concealed_count: player.concealed_count,
-                melds: &player.melds,
-                missing_suit: player.missing_suit,
-                score: player.score,
-                has_won: player.has_won,
-            }
-        });
-        let legal_actions = match &self.legal {
+impl PlayerObservation for ProjectedDecision {
+    fn actor(&self) -> Seat {
+        Seat::DEALER
+    }
+    fn own_hand(&self) -> &Hand {
+        &self.own_hand
+    }
+    fn player(&self, seat: Seat) -> PlayerView<'_> {
+        let player = &self.players[seat.index()];
+        PlayerView {
+            seat,
+            concealed_count: player.concealed_count,
+            melds: &player.melds,
+            missing_suit: player.missing_suit,
+            score: player.score,
+            has_won: player.has_won,
+        }
+    }
+    fn discards(&self) -> &[DiscardInfo] {
+        &self.discards
+    }
+    fn exchange_direction(&self) -> ExchangeDirection {
+        self.exchange_direction
+    }
+    fn wall_count(&self) -> usize {
+        self.wall_count
+    }
+    fn stage(&self) -> DecisionStage {
+        self.stage
+    }
+    fn response_context(&self) -> Option<ResponseContext> {
+        self.response.map(ResponseView::into_context)
+    }
+}
+
+impl DecisionObservation for ProjectedDecision {
+    fn legal_actions(&self) -> LegalActions<'_> {
+        match &self.legal {
             LegalSignature::Exchange { eligible_suits } => LegalActions::Exchange {
                 eligible_suits: *eligible_suits,
             },
             LegalSignature::Actions(actions) => LegalActions::Actions(actions),
-        };
-        Decision {
-            seat: self.seat,
-            observation: Observation {
-                own_hand: &self.own_hand,
-                own_melds: &self.players[0].melds,
-                players,
-                discards: &self.discards,
-                exchange_direction: self.exchange_direction,
-                wall_count: self.wall_count,
-                stage: self.stage,
-                response: self.response,
-            },
-            legal_actions,
         }
     }
 }
@@ -829,7 +835,7 @@ fn script_choice(decision: &Decision<'_>) -> Action {
 }
 
 fn run_coverage_game(seed: u64) -> StageCoverage {
-    let mut game = Game::new(seed);
+    let mut game = Game::with_history(seed);
     let mut coverage = StageCoverage::default();
     let mut decision_index = 0;
     // Establish the first pending decision so `next_decision` is idempotent in
@@ -838,19 +844,21 @@ fn run_coverage_game(seed: u64) -> StageCoverage {
     loop {
         let debug_before = format!("{game:?}");
         let fork_source = game.clone();
-        let Some(decision) = game.next_decision() else {
+        let Some(player) = game.next_player_decision() else {
             break;
         };
+        let decision = player.as_v1_decision();
         let stage = decision.observation.stage;
         coverage.mark(stage);
         let context = format!("seed {seed} decision {decision_index} {stage:?}");
         let encoded = encode(&decision);
         coverage.mark_state(stage, &encoded);
         assert_eq!(
-            encode(&decision),
+            encode_decision(&player),
             encoded,
-            "{context}: repeated encode differs"
+            "{context}: v1 projection"
         );
+        assert_eq!(sole_action_for(&player), sole_action(&decision));
 
         assert_candidates_complete(&decision, &encoded, &context);
         assert_candidates_submit(&decision, &fork_source, &encoded, &context);
@@ -907,7 +915,14 @@ fn projected_equivalence_for_game(seed: u64, coverage: &mut StageCoverage, drive
             legal_signature(&decision.legal_actions),
             "{context}: reconstructed offered pipeline differs"
         );
-        let projected_decision = projected.as_decision();
+        let client: &dyn DecisionObservation = &projected;
+        assert_eq!(
+            encode_decision(client),
+            encoded,
+            "{context}: adapter round trip"
+        );
+        assert_eq!(sole_action_for(client), sole_action(&decision));
+        let projected_decision = client.to_v1_decision();
         let projected_choice = canonicalize(teacher.choose(&projected_decision));
         assert_eq!(
             projected_choice, original_choice,
@@ -1653,7 +1668,7 @@ fn assert_teacher_projection(decision: &Decision<'_>, expected: Action, context:
         legal_signature(&decision.legal_actions),
         "{context}: reconstructed pipeline differs"
     );
-    let projected_decision = projected.as_decision();
+    let projected_decision = projected.to_v1_decision();
     let mut teacher = HeuristicPolicy::new();
     assert_eq!(
         canonicalize(teacher.choose(decision)),
