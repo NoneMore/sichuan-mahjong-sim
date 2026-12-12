@@ -1,11 +1,12 @@
 # Sichuan Mahjong Neural
 
-Versioned v1 decision encoding and shared seed-split/wire-action helpers for
+Versioned decision encodings (frozen v1 flat `f32` and structured v2
+integer-ID) and shared seed-split/wire-action helpers for
 `sichuan-mahjong-sim`. This workspace crate consumes the simulator core through
 its public interfaces and feeds the Python environment binding in
 [`crates/python`](../python/Cargo.toml).
 
-## Decision encoding
+## Decision encoding v1 (frozen)
 
 ```rust
 use sichuan_mahjong_neural::encoding::{encode, ENCODING_VERSION};
@@ -38,6 +39,16 @@ Persist `ENCODING_VERSION` with models or encoded data, and reject incompatible
 versions even if their tensor shapes match. The
 [`encoding` rustdoc](src/encoding/mod.rs) defines the exact layout, scales,
 categories and ownership semantics.
+
+## Structured encoding v2
+
+[`encoding_v2`](src/encoding_v2/mod.rs) encodes any `PlayerObservation` or
+`DecisionObservation` into five separated groups (`tiles`, `players`, `global`,
+`history`, `candidates`) using compact `u8` discrete IDs, exact numeric types
+(`u8`, `u16`, `i32`), explicit `KnownFalse` / `NotApplicable` / `Unknown` /
+`Padding` sentinels, and an untruncated unified player-visible history
+sequence. See the [Encoding v2 contract](../../docs/encoding-v2.md) for the
+frozen vocabularies, seat conventions, and history requirements.
 
 ## Development
 

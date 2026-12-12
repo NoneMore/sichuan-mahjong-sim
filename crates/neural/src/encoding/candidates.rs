@@ -60,7 +60,7 @@ impl Candidate {
     }
 }
 
-pub(super) fn candidate_actions<D: DecisionObservation + ?Sized>(decision: &D) -> Vec<Action> {
+pub(crate) fn candidate_actions<D: DecisionObservation + ?Sized>(decision: &D) -> Vec<Action> {
     match decision.legal_actions() {
         LegalActions::Exchange { eligible_suits } => {
             exchange_actions(decision.own_hand(), eligible_suits).collect()
