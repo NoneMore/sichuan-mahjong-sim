@@ -1,7 +1,8 @@
 # mahjong-rl
 
-Fine-tune a compatible policy checkpoint through mixed Sichuan mahjong
-self-play, Critic warmup, and PPO on Encoding v1.
+Train or fine-tune Encoding v1 (`mlp`, `suit-rank-resnet`) and Encoding v2
+(`mahjong-transformer`) policy checkpoints through mixed Sichuan mahjong
+self-play, Critic warmup, and PPO, including mixed v1/v2 opponent pools.
 
 ## RL Baseline v2
 
@@ -53,10 +54,12 @@ python -m pip install -e ./rl
 
 ## Train, resume and export
 
-Pass any compatible `best` or `policy` v3 checkpoint:
+Pass any compatible Encoding v1 or v2 `best` or `policy` v3 checkpoint, or
+randomly initialize from a JSON model config (`--model-config`):
 
 ```sh
 mahjong-rl train --checkpoint checkpoints/best.pt --run-dir runs/rl --iteration-limit 1
+mahjong-rl train --model-config configs/transformer.json --run-dir runs/rl-v2 --iteration-limit 1
 mahjong-rl resume --run-dir runs/rl
 mahjong-rl resume --run-dir runs/rl --ppo-iterations 3
 mahjong-rl status --run-dir runs/rl
@@ -68,8 +71,11 @@ mahjong-eval arena --policy rl=checkpoint:checkpoints/rl-policy.pt \
 
 `--iteration-limit` counts commits made by the current invocation across both
 phases. `--ppo-iterations` on resume specifies a total and may increase an
-exhausted budget. Export writes a standalone v3 checkpoint with role `policy`
-for [Arena evaluation](../online/README.md#arena-evaluation-and-cross-run-analysis).
+exhausted budget. PPO always enforces `dropout = 0` on Transformer models so
+rollout behavior probabilities match training recomputation. Export writes a
+standalone v3 checkpoint with role `policy` (preserving `max_history_len` in
+checkpoint metrics when configured) for
+[Arena evaluation](../online/README.md#arena-evaluation-and-cross-run-analysis).
 
 ## Configuration
 
@@ -92,6 +98,9 @@ below:
 | `kl_coef`, `entropy_coef` | 0.02, 0.01 | Nonnegative coefficients for Actor KL to the frozen reference and entropy |
 | `huber_delta` | 1 | Critic Huber threshold in scaled-score units |
 | `history_capacity`, `publication_interval` | 4, 1 | Maximum active snapshots and PPO iterations between publications |
+| `max_history_len` | `null` | Optional recent-event window for Encoding v2 (persisted across recovery, snapshots, and export) |
+| `history_batch_capacity`, `candidate_batch_capacity` | `null`, `null` | Optional static padding floors for history events (v2) and candidate slots (v1/v2) |
+| `frozen_opponents` | `[]` | Optional list of external v1/v2 checkpoint paths pinned in the `2N2P` opponent pool |
 
 ## Recovery and diagnostics
 

@@ -12,14 +12,14 @@ import mahjong_eval
 import numpy as np
 import torch
 from mahjong_bc.constants import (
+    ACTION_KIND_COUNT,
     ACTION_KIND_NAMES,
-    ACTION_KIND_WIDTH,
-    CANDIDATE_WIDTH,
+    ENCODING_VERSION,
     STAGE_NAMES,
-    STATE_WIDTH,
 )
-from mahjong_bc.data import derive_target_kind, pad_decision_inputs
-from mahjong_bc.policy import CandidatePolicy
+from mahjong_bc.encoding_v2 import DecisionInputsV2
+from mahjong_bc.policy import PolicyModel, _masked_log_softmax
+from mahjong_bc.transformer import MahjongValueNetwork
 from mahjong_eval.execution import (
     AcceptedDecision,
     Choice,
@@ -33,7 +33,16 @@ from mahjong_eval.execution import (
 from torch.profiler import record_function
 
 from .config import MODES, TrainConfig
-from .model import Critic, legal_log_probs
+from .encoding import (
+    Behavior,
+    EncodingAdapter,
+    RolloutStep,
+    Step,
+    StepV2,
+    adapter_for_encoding,
+    adapter_for_model,
+)
+from .model import Critic, FiniteChecks, critic_values, score_policy
 from .planning import LEARNER, SEATS, TEACHER, PlannedGame
 
 if TYPE_CHECKING:
@@ -47,24 +56,18 @@ def decision_key(request: DecisionRequest) -> tuple[str, int, int]:
     return request.game_id, request.seat, request.decision.decision_id
 
 
-@dataclass(frozen=True, slots=True)
-class Behavior:
-    key: tuple[str, int, int]
-    version: int
-    index: int
-    log_prob: float
-    value: float
-
-
 class LearnerSelector:
     def __init__(
         self,
-        actor: CandidatePolicy,
-        critic: Critic,
+        actor: PolicyModel,
+        critic: Critic | MahjongValueNetwork,
         device: torch.device,
         generator: torch.Generator,
         version: int,
         *,
+        max_history_len: int | None = None,
+        history_batch_capacity: int | None = None,
+        candidate_batch_capacity: int | None = None,
         profiler: IterationProfile | None = None,
     ) -> None:
         self.actor = actor
@@ -73,33 +76,56 @@ class LearnerSelector:
         self.generator = generator
         self.version = version
         self.profiler = profiler
+        self.adapter = adapter_for_model(
+            actor,
+            max_history_len=max_history_len,
+            history_batch_capacity=history_batch_capacity,
+            candidate_batch_capacity=candidate_batch_capacity,
+        )
+
+    @property
+    def encoding_version(self) -> int:
+        return self.adapter.encoding_version
 
     @torch.no_grad()
     def select(self, requests: Sequence[DecisionRequest]) -> list[Choice]:
         profiler = self.profiler
         section = profiler.rollout_section if profiler is not None else nullcontext
         with section("learner_pad"):
-            inputs = pad_decision_inputs([request.decision for request in requests])
+            inputs = self.adapter.pad_decisions([request.decision for request in requests])
         if profiler is not None:
             profiler.rollout_valid_candidates += sum(
                 request.decision.candidate_count for request in requests
             )
             profiler.rollout_padded_candidates += inputs.mask.numel()
+            if isinstance(inputs, DecisionInputsV2):
+                profiler.rollout_valid_history_events += int(
+                    inputs.history_mask.sum().item()
+                )
+                profiler.rollout_padded_history_events += inputs.history_mask.numel()
         with section("learner_transfer"):
             inputs = inputs.to(self.device)
+        checks = FiniteChecks()
         with section("learner_actor"):
-            logs = legal_log_probs(self.actor, inputs)
+            logits = score_policy(self.actor, inputs, validate=False)
+            checks.add(
+                logits, "valid candidate logits must be finite", mask=inputs.mask
+            )
+            logs = _masked_log_softmax(logits, inputs.mask)
+            checks.add(
+                logs, "legal log probabilities must be finite", mask=inputs.mask
+            )
+        with section("learner_critic"):
+            values = critic_values(
+                self.critic, inputs, checks=checks, validate=False
+            )
         with section("learner_sample"):
+            checks.validate()
             indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
             selected = logs.gather(1, indices).squeeze(1)
-        with section("learner_critic"):
-            values = self.critic(inputs.states)
         with section("learner_readback"):
-            chosen, log_probs, estimates = (
-                indices.squeeze(1).tolist(),
-                selected.tolist(),
-                values.tolist(),
-            )
+            chosen = indices.squeeze(1).tolist()
+            log_probs, estimates = torch.stack((selected, values), dim=0).tolist()
         return [
             Choice(
                 index, Behavior(decision_key(request), self.version, index, log_prob, value)
@@ -111,16 +137,8 @@ class LearnerSelector:
 
 
 @dataclass(frozen=True, slots=True)
-class Step:
-    state: np.ndarray
-    candidate_features: np.ndarray
-    stage: int
-    behavior: Behavior
-
-
-@dataclass(frozen=True, slots=True)
 class Trajectory:
-    steps: tuple[Step, ...]
+    steps: tuple[RolloutStep, ...]
     terminal_reward: float
 
 
@@ -138,14 +156,19 @@ class Collector:
         version: int,
         phase: str,
         *,
+        encoding_version: int = ENCODING_VERSION,
+        max_history_len: int | None = None,
         forced_from_terminal: bool = False,
         trusted_native: bool = False,
     ) -> None:
         self.version = version
         self.phase = phase
         self._forced_from_terminal = forced_from_terminal
-        self._native_decision_type = mahjong_eval.Decision if trusted_native else None
-        self.steps: dict[tuple[str, int], list[Step]] = {}
+        self._trusted_native = trusted_native
+        self.adapter = adapter_for_encoding(
+            encoding_version, max_history_len=max_history_len
+        )
+        self.steps: dict[tuple[str, int], list[RolloutStep]] = {}
         self._forced_stages = dict.fromkeys(STAGE_NAMES, 0)
         self._forced_kinds = dict.fromkeys(ACTION_KIND_NAMES, 0)
 
@@ -155,14 +178,12 @@ class Collector:
             return
         decision = request.decision
         index = event.index
-        features = decision.candidate_features
-        stage = decision.stage
         if event.forced:
             if self._forced_from_terminal:
                 raise ValueError("unexpected forced event when using terminal counters")
-            _validate_candidates(decision, features, stage)
-            kind = derive_target_kind(features, index)
-            self._forced_stages[STAGE_NAMES[stage]] += 1
+            self.adapter.validate_forced_decision(decision)
+            kind = self.adapter.chosen_action_kind(decision, index)
+            self._forced_stages[STAGE_NAMES[decision.stage]] += 1
             self._forced_kinds[ACTION_KIND_NAMES[kind]] += 1
             return
 
@@ -179,27 +200,10 @@ class Collector:
         ):
             raise ValueError("learner metadata is invalid, misaligned or stale")
 
-        state = decision.state
-        if type(decision) is not self._native_decision_type:
-            _validate_candidates(decision, features, stage)
-            derive_target_kind(features, index)
-            if (
-                state.shape != (STATE_WIDTH,)
-                or state.dtype != np.float32
-                or features.dtype != np.float32
-            ):
-                raise ValueError(
-                    "eligible learner features must match Encoding v1 shape and dtype"
-                )
-            if not np.isfinite(state).all() or not np.isfinite(features).all():
-                raise ValueError("eligible learner features must be finite")
-            state, features = state.copy(), features.copy()
-        # The built-in learner doesn't retain or modify its owned native inputs.
-        state.setflags(write=False)
-        features.setflags(write=False)
-        self.steps.setdefault((request.game_id, request.seat), []).append(
-            Step(state, features, stage, old)
+        step = self.adapter.extract_step(
+            decision, old, trusted_native=self._trusted_native
         )
+        self.steps.setdefault((request.game_id, request.seat), []).append(step)
 
     def complete(
         self, plan: Sequence[PlannedGame], games: Sequence[GameResult]
@@ -274,7 +278,9 @@ class Collector:
         if not trajectories:
             raise ValueError("complete rollout has no eligible learner decisions")
         steps = [step for trajectory in trajectories for step in trajectory.steps]
-        stages, kinds, hu_opportunities, hu_declines = _eligible_stats(steps)
+        stages, kinds, hu_opportunities, hu_declines = _eligible_stats(
+            steps, self.adapter
+        )
         return Rollout(
             self.version,
             tuple(trajectories),
@@ -290,33 +296,24 @@ class Collector:
                 "hu_decline_rate": hu_declines / hu_opportunities if hu_opportunities else None,
                 "wall_exhausted_games": wall_exhausted,
                 "wall_exhausted_rate": wall_exhausted / len(records),
+                "history_length_distribution": self.adapter.history_length_distribution(
+                    steps
+                ),
             },
             records,
         )
 
 
-def _validate_candidates(
-    decision: mahjong_eval.Decision, features: np.ndarray, stage: int
-) -> None:
-    if features.shape != (decision.candidate_count, CANDIDATE_WIDTH) or not (
-        0 <= stage < len(STAGE_NAMES)
-    ):
-        raise ValueError("learner decision candidate shape or stage is invalid")
-
-
-def _eligible_stats(steps: list[Step]) -> tuple[dict[str, int], dict[str, int], int, int]:
-    # Compute once from the trajectories; offsets delimit each decision's rows.
-    offsets = np.empty(len(steps), dtype=np.intp)
-    offsets[0] = 0
-    np.cumsum([len(step.candidate_features) for step in steps[:-1]], out=offsets[1:])
-    rows = np.concatenate(
-        [step.candidate_features[:, :ACTION_KIND_WIDTH] for step in steps]
-    )
+def _eligible_stats(
+    steps: list[RolloutStep], adapter: EncodingAdapter
+) -> tuple[dict[str, int], dict[str, int], int, int]:
+    """Compute stage, action-kind, and Hu-decline counts over unified semantics."""
+    offsets, all_kinds = adapter.action_kinds_for_steps(steps)
     chosen = offsets + np.asarray([step.behavior.index for step in steps], dtype=np.intp)
-    kinds = (rows[chosen] == 1.0).argmax(axis=1)
-    offered_hu = np.logical_or.reduceat(rows[:, HU] == 1.0, offsets)
+    kinds = all_kinds[chosen]
+    offered_hu = np.logical_or.reduceat(all_kinds == HU, offsets)
     stage_counts = np.bincount([step.stage for step in steps], minlength=len(STAGE_NAMES))
-    kind_counts = np.bincount(kinds, minlength=ACTION_KIND_WIDTH)
+    kind_counts = np.bincount(kinds, minlength=ACTION_KIND_COUNT)
     return (
         dict(zip(STAGE_NAMES, stage_counts.tolist(), strict=True)),
         dict(zip(ACTION_KIND_NAMES, kind_counts.tolist(), strict=True)),
@@ -329,6 +326,10 @@ def _eligible_stats(steps: list[Step]) -> tuple[dict[str, int], dict[str, int], 
 class _TracedSelector:
     inner: Selector
     name: str
+
+    @property
+    def encoding_version(self) -> int:
+        return getattr(self.inner, "encoding_version", ENCODING_VERSION)
 
     def select(self, requests: Sequence[DecisionRequest]) -> Sequence[int | Choice]:
         with record_function(f"rl.rollout.{self.name}"):
@@ -348,6 +349,8 @@ def collect(
     collector = Collector(
         learner.version,
         phase,
+        encoding_version=getattr(learner, "encoding_version", ENCODING_VERSION),
+        max_history_len=config.max_history_len,
         forced_from_terminal=True,
         trusted_native=type(learner) is LearnerSelector,
     )

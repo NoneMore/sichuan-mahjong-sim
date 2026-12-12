@@ -26,6 +26,18 @@ from .planning import LEARNER, TEACHER
 from .recovery import COMMIT_NAME, SNAPSHOT_DIR
 
 
+def gpu_memory_snapshot(device: torch.device) -> dict[str, int] | None:
+    """Return CUDA allocator byte counters for ``device``, or ``None`` on CPU."""
+    if device.type != "cuda":
+        return None
+    return {
+        "allocated_bytes": int(torch.cuda.memory_allocated(device)),
+        "reserved_bytes": int(torch.cuda.memory_reserved(device)),
+        "max_allocated_bytes": int(torch.cuda.max_memory_allocated(device)),
+        "max_reserved_bytes": int(torch.cuda.max_memory_reserved(device)),
+    }
+
+
 @dataclass(frozen=True)
 class ProfileOptions:
     output: Path
@@ -111,6 +123,11 @@ class IterationProfile:
         self.padded_candidates = 0
         self.rollout_valid_candidates = 0
         self.rollout_padded_candidates = 0
+        self.valid_history_events = 0
+        self.padded_history_events = 0
+        self.rollout_valid_history_events = 0
+        self.rollout_padded_history_events = 0
+        self.gpu_memory: dict[str, int] | None = None
         self.trace = (
             profile(activities=invocation.activities) if invocation.activities else None
         )
@@ -127,11 +144,14 @@ class IterationProfile:
     @contextmanager
     def measure(self):
         self._sync()
+        if self.invocation.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(self.invocation.device)
         with self.trace if self.trace is not None else nullcontext():
             start = perf_counter()
             with self._annotation("iteration"):
                 yield
             self.seconds = perf_counter() - start
+        self.gpu_memory = gpu_memory_snapshot(self.invocation.device)
 
     def stage(self, name: str):
         return self._timed_section(name, sync=True)
@@ -184,6 +204,7 @@ class IterationProfile:
             if "." not in name
         }
         rollout_seconds = stages["rollout"]
+        optimize_seconds = stages["optimize"]
         critic_updates = len(diagnostics["critic_grad_norms"])
         history_policies = [
             stats
@@ -197,18 +218,29 @@ class IterationProfile:
                 "invocation_iteration": self.invocation_iteration,
                 "phase": diagnostics["phase"],
                 "iteration_seconds": self.seconds,
+                "rollout_seconds": rollout_seconds,
+                "optimize_seconds": optimize_seconds,
                 "stage_seconds": stages,
                 "mode_counts": modes,
                 "rollout_games_per_second": games / rollout_seconds,
                 "rollout_eligible_learner_decisions_per_second": eligible
                 / rollout_seconds,
+                "optimize_rows_per_second": eligible / optimize_seconds
+                if optimize_seconds > 0
+                else None,
                 "iteration_games_per_second": games / self.seconds,
                 "iteration_eligible_learner_decisions_per_second": eligible
                 / self.seconds,
+                "history_length_distribution": diagnostics.get(
+                    "history_length_distribution"
+                ),
+                "gpu_memory": self.gpu_memory,
                 "execution": asdict(execution),
                 "rollout": {
                     "learner_valid_candidates": self.rollout_valid_candidates,
                     "learner_padded_candidates": self.rollout_padded_candidates,
+                    "learner_valid_history_events": self.rollout_valid_history_events,
+                    "learner_padded_history_events": self.rollout_padded_history_events,
                     "history_policies": len(history_policies),
                     "history_batches": sum(
                         stats.selector_batches for stats in history_policies
@@ -241,6 +273,8 @@ class IterationProfile:
                     "critic_updates": critic_updates,
                     "valid_candidates": self.valid_candidates,
                     "padded_candidates": self.padded_candidates,
+                    "valid_history_events": self.valid_history_events,
+                    "padded_history_events": self.padded_history_events,
                     **{
                         f"{name}_seconds": self._section_seconds.get(
                             f"optimize.{name}", 0.0

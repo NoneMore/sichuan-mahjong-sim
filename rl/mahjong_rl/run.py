@@ -5,13 +5,15 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 import mahjong_eval
 import torch
 from mahjong_bc.checkpoint import save_checkpoint
+from mahjong_bc.config import AnyModelConfig
 from mahjong_bc.constants import ROLE_POLICY, SPLIT_ALGORITHM
-from mahjong_bc.policy import CandidatePolicy
+from mahjong_bc.policy import PolicyModel
 
 from ._optimize_runtime import OptimizeRuntime
 from ._rollout_runtime import RolloutRuntime
@@ -23,8 +25,8 @@ from .history import (
     restore_history,
     verify_committed_history,
 )
-from .planning import MIXED_MODES, Snapshot, build_plan
-from .profiling import InvocationProfile, ProfileOptions
+from .planning import MIXED_MODES, FrozenOpponent, Snapshot, build_plan
+from .profiling import InvocationProfile, ProfileOptions, gpu_memory_snapshot
 from .recovery import (
     COMMIT_NAME,
     KIND,
@@ -34,16 +36,21 @@ from .recovery import (
     Streams,
     build_actor,
     build_status,
+    checkpoint_max_history_len,
     compatibility,
+    create_random_actor,
     initial_identity,
+    load_frozen_opponent,
     load_snapshot,
     policy_metrics,
+    publish_frozen_opponent,
     publish_snapshot,
-    read_bc,
+    read_checkpoint,
     read_commit,
     report,
     validate_commit,
     validate_cursors,
+    validate_encoding_config,
     write_commit,
 )
 from .rollout import LearnerSelector, collect
@@ -63,6 +70,49 @@ def _phase(progress: dict, config: TrainConfig) -> str | None:
     return None
 
 
+def _iteration_performance(
+    ordinal: int,
+    phase: str,
+    diagnostics: dict,
+    *,
+    iteration_seconds: float,
+    rollout_seconds: float,
+    optimize_seconds: float,
+    device: torch.device,
+) -> dict:
+    modes = diagnostics["mode_counts"]
+    games = sum(mode["games"] for mode in modes.values())
+    eligible = sum(mode["eligible"] for mode in modes.values())
+    return {
+        "iteration": ordinal,
+        "phase": phase,
+        "iteration_seconds": iteration_seconds,
+        "rollout_seconds": rollout_seconds,
+        "optimize_seconds": optimize_seconds,
+        "throughput": {
+            "games": games,
+            "eligible_decisions": eligible,
+            "rollout_games_per_second": games / rollout_seconds
+            if rollout_seconds > 0
+            else None,
+            "rollout_decisions_per_second": eligible / rollout_seconds
+            if rollout_seconds > 0
+            else None,
+            "optimize_decisions_per_second": eligible / optimize_seconds
+            if optimize_seconds > 0
+            else None,
+            "iteration_games_per_second": games / iteration_seconds
+            if iteration_seconds > 0
+            else None,
+            "iteration_decisions_per_second": eligible / iteration_seconds
+            if iteration_seconds > 0
+            else None,
+        },
+        "history_length_distribution": diagnostics.get("history_length_distribution"),
+        "gpu_memory": gpu_memory_snapshot(device),
+    }
+
+
 def _run_iterations(
     directory: Path,
     commit: dict,
@@ -71,7 +121,8 @@ def _run_iterations(
     streams: Streams,
     iteration_limit: int | None,
     profiler: InvocationProfile | None,
-    initial_history: dict[Snapshot, CandidatePolicy],
+    initial_history: dict[Snapshot, PolicyModel],
+    initial_frozen: dict[FrozenOpponent, tuple[PolicyModel, int | None]],
     history_writer: HistoryWriter,
 ) -> dict:
     if profiler is not None:
@@ -79,7 +130,7 @@ def _run_iterations(
     progress = commit["progress"]
     phase = _phase(progress, config)
     if phase is None:
-        return report(commit)
+        return {**report(commit), "performance": []}
     cache = (
         mahjong_eval.TeacherCache(config.teacher_cache_bytes)
         if config.teacher_cache_bytes
@@ -87,6 +138,7 @@ def _run_iterations(
     )
     device = torch.device(config.device)
     completed = 0
+    performance: list[dict] = []
     with (
         torch.enable_grad(),
         torch.device("cpu"),
@@ -98,16 +150,25 @@ def _run_iterations(
             device,
             streams.sample,
             config.history_capacity,
+            max_history_len=config.max_history_len,
+            history_batch_capacity=config.history_batch_capacity,
+            candidate_batch_capacity=config.candidate_batch_capacity,
         )
         optimizer = OptimizeRuntime(models, config)
         for snapshot in tuple(initial_history):
             runtime.adopt(snapshot, initial_history.pop(snapshot))
+        for opponent in tuple(initial_frozen):
+            model, window = initial_frozen.pop(opponent)
+            runtime.adopt_frozen(opponent, model, max_history_len=window)
         while phase is not None and (
             iteration_limit is None or completed < iteration_limit
         ):
             ordinal = progress["version"] + 1
             measured = profiler.select(completed + 1) if profiler is not None else None
             stage = measured.stage if measured is not None else nullcontext
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            iter_start = perf_counter()
             with measured.measure() if measured is not None else nullcontext():
                 with stage("plan"):
                     plan, seed_cursor, placements = build_plan(
@@ -118,9 +179,11 @@ def _run_iterations(
                         progress["placements"],
                         tuple(runtime.history),
                         streams.plan,
+                        frozen_opponents=tuple(runtime.frozen),
                     )
                 with stage("history"):
                     history = runtime.history_selectors(plan)
+                rollout_start = perf_counter()
                 with stage("rollout"):
                     learner = LearnerSelector(
                         models.actor,
@@ -128,6 +191,9 @@ def _run_iterations(
                         device,
                         streams.sample,
                         ordinal,
+                        max_history_len=config.max_history_len,
+                        history_batch_capacity=config.history_batch_capacity,
+                        candidate_batch_capacity=config.candidate_batch_capacity,
                         profiler=measured,
                     )
                     rollout, execution = collect(
@@ -139,6 +205,8 @@ def _run_iterations(
                         cache,
                         profiler=measured,
                     )
+                rollout_seconds = perf_counter() - rollout_start
+                optimize_start = perf_counter()
                 with stage("optimize"):
                     metrics = optimizer.optimize(
                         rollout,
@@ -147,6 +215,7 @@ def _run_iterations(
                         profiler=measured,
                         ppo_step=progress["ppo"] if phase == "ppo" else None,
                     )
+                optimize_seconds = perf_counter() - optimize_start
 
                 progress = {
                     **progress,
@@ -171,30 +240,47 @@ def _run_iterations(
                 with stage("commit"):
                     diagnostics = {**rollout.diagnostics, **metrics}
                     commit["last_diagnostics"] = diagnostics
-                    commit["history"] = history_writer.append(ordinal, diagnostics, rollout.games)
+                    commit["history"] = history_writer.append(
+                        ordinal, diagnostics, rollout.games
+                    )
                     del rollout
                     models.capture(commit)
                     commit["rng"] = streams.state()
                     write_commit(directory, commit)
+            iteration_seconds = perf_counter() - iter_start
+            performance.append(
+                _iteration_performance(
+                    ordinal,
+                    phase,
+                    diagnostics,
+                    iteration_seconds=iteration_seconds,
+                    rollout_seconds=rollout_seconds,
+                    optimize_seconds=optimize_seconds,
+                    device=device,
+                )
+            )
             if measured is not None:
                 assert execution is not None
                 measured.publish(diagnostics, execution)
             completed += 1
             phase = _phase(progress, config)
-    return report(commit)
+    return {**report(commit), "performance": performance}
 
 
 @torch.inference_mode(False)
 def train(
-    checkpoint: Path | str,
+    checkpoint: Path | str | None,
     directory: Path | str,
     *,
     config: TrainConfig | None = None,
+    model_config: AnyModelConfig | None = None,
     iteration_limit: int | None = None,
     profiling: ProfileOptions | None = None,
 ) -> dict:
     """Publish the initial commit and execute an optional bounded invocation."""
     _iteration_limit(iteration_limit)
+    if (checkpoint is None) == (model_config is None):
+        raise ValueError("specify exactly one of checkpoint or model_config")
     config = TrainConfig() if config is None else config
     if not isinstance(config, TrainConfig):
         raise TypeError("config must be a resolved TrainConfig")
@@ -202,9 +288,21 @@ def train(
     if (directory / COMMIT_NAME).exists():
         raise ValueError("run already has an RL commit; use resume")
     runtime = compatibility(config)
-    loaded, identity = read_bc(Path(checkpoint))
-    models = Models.create(loaded.model, config)
-    del loaded
+    if checkpoint is not None:
+        loaded, identity = read_checkpoint(Path(checkpoint))
+        validate_encoding_config(
+            loaded.encoding_version,
+            config,
+            checkpoint_window=checkpoint_max_history_len(loaded),
+        )
+        initial_actor = loaded.model
+        del loaded
+    else:
+        assert model_config is not None
+        initial_actor, identity = create_random_actor(model_config, config)
+
+    models = Models.create(initial_actor, config)
+    del initial_actor
     finite_state(models.critic.state_dict(), "initial Critic")
     streams = Streams.create(config)
     commit = {
@@ -223,6 +321,7 @@ def train(
             "seed_cursor": config.train_seed_start,
             "placements": dict.fromkeys(MIXED_MODES, 0),
         },
+        "frozen_opponents": [],
         "last_diagnostics": None,
         "budget_extensions": [],
         "rng": streams.state(),
@@ -232,6 +331,16 @@ def train(
         if profiling is not None
         else None
     )
+    initial_frozen: dict[FrozenOpponent, tuple[PolicyModel, int | None]] = {}
+    frozen_entries: list[dict] = []
+    for index, source_path in enumerate(config.frozen_opponents):
+        opponent, model, window = publish_frozen_opponent(
+            directory, Path(source_path), commit, index
+        )
+        initial_frozen[opponent] = (model, window)
+        frozen_entries.append(asdict(opponent))
+    commit["frozen_opponents"] = frozen_entries
+
     history_writer = HistoryWriter.initialize(directory)
     commit["history"] = history_writer.anchor
     models.capture(commit)
@@ -247,6 +356,7 @@ def train(
         iteration_limit,
         profiler,
         {p0: models.actor},
+        initial_frozen,
         history_writer,
     )
 
@@ -271,13 +381,17 @@ def resume(
         ) from exc
     extended = config if ppo_iterations is None else config.extend(ppo_iterations)
     try:
-        pool = validate_commit(commit, config)
+        pool, frozen_opponents = validate_commit(commit, config)
         history_writer, last_seed = restore_history(directory, commit)
         validate_cursors(commit, config, last_seed)
         models = Models.restore(commit, config)
         initial_history = {
             snapshot: load_snapshot(directory, snapshot, commit, config).model
             for snapshot in pool
+        }
+        initial_frozen = {
+            opponent: load_frozen_opponent(directory, opponent)
+            for opponent in frozen_opponents
         }
         streams = Streams.create(config)
         streams.restore(commit["rng"])
@@ -311,6 +425,7 @@ def resume(
         iteration_limit,
         profiler,
         initial_history,
+        initial_frozen,
         history_writer,
     )
 

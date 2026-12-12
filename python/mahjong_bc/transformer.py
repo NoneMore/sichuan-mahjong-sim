@@ -42,7 +42,19 @@ _TOKEN_TYPE_COUNT = 4
 _SCORE_SCALE = 16.0
 _HISTORY_LEN_LOG_NORM = math.log(513.0)
 
-_TILE_COUNT_COLS = [
+def _cols_slice(cols: list[int]) -> slice:
+    """Convert a uniformly spaced column list into a zero-copy slice view."""
+    if not cols:
+        return slice(0, 0)
+    if len(cols) == 1:
+        return slice(cols[0], cols[0] + 1)
+    step = cols[1] - cols[0]
+    if step <= 0 or any(b - a != step for a, b in zip(cols, cols[1:])):
+        raise ValueError(f"column indices must be uniformly spaced: {cols}")
+    return slice(cols[0], cols[-1] + step, step)
+
+
+_TILE_COUNT_COLS_LIST = [
     TILE_FIELDS["own_hand_count"],
     TILE_FIELDS["public_visible_count"],
     TILE_FIELDS["actor_known_count"],
@@ -52,39 +64,45 @@ _TILE_COUNT_COLS = [
         for seat in range(PLAYER_TOKEN_COUNT)
     ),
 ]
-_TILE_MELD_SEAT_COLS = [
-    TILE_FIELDS[f"meld_kind_seat_{i}"] for i in range(PLAYER_TOKEN_COUNT)
-]
-_TILE_BOOL_COLS = [
-    TILE_FIELDS["is_drawn_tile"],
-    TILE_FIELDS["is_response_tile"],
-    TILE_FIELDS["is_own_missing_suit"],
-]
-_PLAYER_MELD_KIND_COLS = [
-    PLAYER_FIELDS[f"meld_{i}_kind"] for i in range(MELD_SLOT_COUNT)
-]
-_PLAYER_MELD_TILE_COLS = [
-    PLAYER_FIELDS[f"meld_{i}_tile"] for i in range(MELD_SLOT_COUNT)
-]
-_PLAYER_MELD_SRC_COLS = [
-    PLAYER_FIELDS[f"meld_{i}_source"] for i in range(MELD_SLOT_COUNT)
-]
-_GLOBAL_EX_GIVEN_COLS = [
-    GLOBAL_FIELDS[f"own_exchange_given_{i}"] for i in range(MAX_ACTION_TILES)
-]
-_GLOBAL_EX_RECV_COLS = [
-    GLOBAL_FIELDS[f"own_exchange_received_{i}"] for i in range(MAX_ACTION_TILES)
-]
-_HIST_EX_GIVEN_COLS = [
-    HISTORY_FIELDS[f"exchange_given_{i}"] for i in range(MAX_ACTION_TILES)
-]
-_HIST_EX_RECV_COLS = [
-    HISTORY_FIELDS[f"exchange_received_{i}"] for i in range(MAX_ACTION_TILES)
-]
-_HIST_MISSING_COLS = [
-    HISTORY_FIELDS[f"missing_suit_seat_{i}"] for i in range(PLAYER_TOKEN_COUNT)
-]
-_CAND_TILE_COLS = [CANDIDATE_FIELDS[f"tile_{i}"] for i in range(MAX_ACTION_TILES)]
+_TILE_COUNT_WIDTH = len(_TILE_COUNT_COLS_LIST)
+_TILE_COUNT_COLS = _cols_slice(_TILE_COUNT_COLS_LIST)
+_TILE_MELD_SEAT_COLS = _cols_slice(
+    [TILE_FIELDS[f"meld_kind_seat_{i}"] for i in range(PLAYER_TOKEN_COUNT)]
+)
+_TILE_BOOL_COLS = _cols_slice(
+    [
+        TILE_FIELDS["is_drawn_tile"],
+        TILE_FIELDS["is_response_tile"],
+        TILE_FIELDS["is_own_missing_suit"],
+    ]
+)
+_PLAYER_MELD_KIND_COLS = _cols_slice(
+    [PLAYER_FIELDS[f"meld_{i}_kind"] for i in range(MELD_SLOT_COUNT)]
+)
+_PLAYER_MELD_TILE_COLS = _cols_slice(
+    [PLAYER_FIELDS[f"meld_{i}_tile"] for i in range(MELD_SLOT_COUNT)]
+)
+_PLAYER_MELD_SRC_COLS = _cols_slice(
+    [PLAYER_FIELDS[f"meld_{i}_source"] for i in range(MELD_SLOT_COUNT)]
+)
+_GLOBAL_EX_GIVEN_COLS = _cols_slice(
+    [GLOBAL_FIELDS[f"own_exchange_given_{i}"] for i in range(MAX_ACTION_TILES)]
+)
+_GLOBAL_EX_RECV_COLS = _cols_slice(
+    [GLOBAL_FIELDS[f"own_exchange_received_{i}"] for i in range(MAX_ACTION_TILES)]
+)
+_HIST_EX_GIVEN_COLS = _cols_slice(
+    [HISTORY_FIELDS[f"exchange_given_{i}"] for i in range(MAX_ACTION_TILES)]
+)
+_HIST_EX_RECV_COLS = _cols_slice(
+    [HISTORY_FIELDS[f"exchange_received_{i}"] for i in range(MAX_ACTION_TILES)]
+)
+_HIST_MISSING_COLS = _cols_slice(
+    [HISTORY_FIELDS[f"missing_suit_seat_{i}"] for i in range(PLAYER_TOKEN_COUNT)]
+)
+_CAND_TILE_COLS = _cols_slice(
+    [CANDIDATE_FIELDS[f"tile_{i}"] for i in range(MAX_ACTION_TILES)]
+)
 
 
 def _embedding(name: str, dim: int) -> nn.Embedding:
@@ -286,7 +304,7 @@ class _TileTokenEncoder(nn.Module):
         self.exchange_count_emb = _embedding("exchange_tile_count", d_sem)
         self.seat_meld_proj = nn.Linear(2 * d_sem, d_sem)
         # tile + suit + rank + seat_melds_agg + 3 bools + 2 exchange counts + 15 scaled counts
-        in_dim = 9 * d_sem + len(_TILE_COUNT_COLS)
+        in_dim = 9 * d_sem + _TILE_COUNT_WIDTH
         self.proj = nn.Linear(in_dim, d_model)
 
     def forward(self, tiles: Tensor, embeddings: SharedDomainEmbeddings) -> Tensor:
@@ -731,8 +749,10 @@ class MahjongValueNetwork(nn.Module):
     def encoding_version(self) -> int:
         return ENCODING_V2_VERSION
 
-    def forward(self, inputs: DecisionInputsV2) -> Tensor:
-        validate_decision_inputs_v2(inputs)
+    def forward(
+        self, inputs: DecisionInputsV2, *, validate: bool = True
+    ) -> Tensor:
+        validate_decision_inputs_v2(inputs, check_values=validate)
         encoded = self.state_encoder(inputs)
         return self.value_head(encoded)
 
@@ -751,10 +771,12 @@ class MahjongTransformerPolicy(nn.Module):
     def encoding_version(self) -> int:
         return self.config.encoding_version
 
-    def encode_state(self, inputs: DecisionInputsV2) -> EncodedState:
+    def encode_state(
+        self, inputs: DecisionInputsV2, *, validate: bool = True
+    ) -> EncodedState:
         """Encode the player-visible observation once for policy and/or value heads."""
 
-        validate_decision_inputs_v2(inputs)
+        validate_decision_inputs_v2(inputs, check_values=validate)
         return self.state_encoder(inputs)
 
     def score_encoded(
@@ -781,14 +803,18 @@ class MahjongTransformerPolicy(nn.Module):
             self.state_encoder.embeddings,
         )
 
-    def score(self, inputs: DecisionInputsV2) -> Tensor:
+    def score(
+        self, inputs: DecisionInputsV2, *, validate: bool = True
+    ) -> Tensor:
         """Return one logit per candidate position ``[B, C]``."""
 
-        encoded = self.encode_state(inputs)
+        encoded = self.encode_state(inputs, validate=validate)
         return self.score_encoded(encoded, inputs.candidates, inputs.candidate_mask)
 
-    def forward(self, inputs: DecisionInputsV2) -> Tensor:
-        return self.score(inputs)
+    def forward(
+        self, inputs: DecisionInputsV2, *, validate: bool = True
+    ) -> Tensor:
+        return self.score(inputs, validate=validate)
 
 
 def _init_transformer_module(module: nn.Module, *, residual_scale: float) -> None:

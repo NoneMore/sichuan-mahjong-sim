@@ -363,13 +363,32 @@ def test_rejects_incompatible_checkpoints_and_execution_failure_is_uncommitted(
     bc_io.save_checkpoint(directory / COMMIT_NAME, build_policy(seed=1), role="policy")
     with pytest.raises(ValueError, match="not a supported RL"):
         run.resume(directory)
-    transformer = tmp_path / "transformer.pt"
-    bc_io.save_checkpoint(transformer, build_policy(TransformerConfig(layers=1), seed=5))
-    with pytest.raises(ValueError, match="Encoding v1"):
-        run.train(transformer, tmp_path / "v2", config=small_run)
-    assert not (tmp_path / "v2" / COMMIT_NAME).exists()
+    last_ckpt = tmp_path / "last.pt"
+    bc_io.save_checkpoint(last_ckpt, build_policy(seed=5), role="last")
+    with pytest.raises(ValueError, match="best or policy"):
+        run.train(last_ckpt, tmp_path / "bad-role", config=small_run)
+    assert not (tmp_path / "bad-role" / COMMIT_NAME).exists()
+    with pytest.raises(ValueError, match="Encoding v2"):
+        run.train(
+            bc_checkpoint,
+            tmp_path / "v1-window",
+            config=replace(small_run, max_history_len=16),
+        )
+    assert not (tmp_path / "v1-window" / COMMIT_NAME).exists()
 
-    # Both v1 architectures remain valid starting points.
+    # v1 MLP and v2 Transformer checkpoints are both valid starting points.
+    transformer = tmp_path / "transformer.pt"
+    bc_io.save_checkpoint(
+        transformer, build_policy(TransformerConfig(d_model=16, layers=1, heads=4, ffn_hidden=32), seed=5)
+    )
+    v2_dir = tmp_path / "v2"
+    run.train(
+        transformer,
+        v2_dir,
+        config=replace(small_run, warmup_iterations=1, ppo_iterations=1),
+        iteration_limit=1,
+    )
+    assert run.status(v2_dir)["progress"]["version"] == 1
     mlp_dir = tmp_path / "mlp"
     run.train(
         directory / COMMIT_NAME,

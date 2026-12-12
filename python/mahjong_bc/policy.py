@@ -182,10 +182,14 @@ class CandidatePolicy(nn.Module):
         states: Tensor,
         candidates: Tensor,
         mask: Tensor,
+        *,
+        validate: bool = True,
     ) -> Tensor:
         """Return one logit per padded candidate."""
 
-        _validate_policy_inputs(self, states, candidates, mask)
+        _validate_policy_inputs(
+            self, states, candidates, mask, check_values=validate
+        )
         return self._score_encoded(self.state_representation(states), candidates, mask)
 
     def _score_encoded(self, hidden: Tensor, candidates: Tensor, mask: Tensor) -> Tensor:
@@ -199,8 +203,10 @@ class CandidatePolicy(nn.Module):
         states: Tensor,
         candidates: Tensor,
         mask: Tensor,
+        *,
+        validate: bool = True,
     ) -> Tensor:
-        return self.score(states, candidates, mask)
+        return self.score(states, candidates, mask, validate=validate)
 
 
 PolicyModel = Union[CandidatePolicy, MahjongTransformerPolicy]
@@ -234,6 +240,8 @@ def _validate_policy_inputs(
     states: Tensor,
     candidates: Tensor,
     mask: Tensor,
+    *,
+    check_values: bool = True,
 ) -> None:
     config = model.config
     if not isinstance(states, Tensor) or not isinstance(candidates, Tensor):
@@ -265,7 +273,7 @@ def _validate_policy_inputs(
             f"mask must have shape {tuple(candidates.shape[:2])}, "
             f"got {tuple(mask.shape)}"
         )
-    if not bool(mask.any(dim=1).all()):
+    if check_values and not bool(mask.any(dim=1).all()):
         raise DataError("every decision must have at least one valid candidate")
     if states.device != candidates.device or states.device != mask.device:
         raise DataError("states, candidates, and mask must be on the same device")

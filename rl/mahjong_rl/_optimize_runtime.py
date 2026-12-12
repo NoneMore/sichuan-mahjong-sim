@@ -1,4 +1,4 @@
-"""Architecture-agnostic eager PPO and Critic warmup optimization."""
+"""Encoding-agnostic eager PPO and Critic warmup optimization."""
 
 from __future__ import annotations
 
@@ -8,12 +8,15 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
+from mahjong_bc.constants import ENCODING_V2_VERSION
+from mahjong_bc.encoding_v2 import DecisionInputsV2
 from torch import Tensor
 from torch.nn import functional as F
 
 from . import training
 from ._optimize_batches import OptimizeBatches, PolicyBatch
-from .model import FiniteChecks, legal_log_probs
+from .encoding import adapter_for_model
+from .model import FiniteChecks, critic_values, legal_log_probs
 
 if TYPE_CHECKING:
     from .config import TrainConfig
@@ -28,6 +31,12 @@ class OptimizeRuntime:
     def __init__(self, models: Models, config: TrainConfig) -> None:
         self.models = models
         self.config = config
+        self.adapter = adapter_for_model(
+            models.actor,
+            max_history_len=config.max_history_len,
+            history_batch_capacity=config.history_batch_capacity,
+            candidate_batch_capacity=config.candidate_batch_capacity,
+        )
 
     @contextmanager
     def _learning_rates(
@@ -59,11 +68,13 @@ class OptimizeRuntime:
         section,
     ) -> Tensor:
         with section("forward"):
-            logs = legal_log_probs(self.models.actor, policy.inputs, checks=checks)
+            logs = legal_log_probs(
+                self.models.actor, policy.inputs, checks=checks, validate=False
+            )
         with section("reference"):
             with torch.no_grad():
                 reference = legal_log_probs(
-                    self.models.reference, policy.inputs, checks=checks
+                    self.models.reference, policy.inputs, checks=checks, validate=False
                 )
         with section("terms"):
             ratio, _, kl, entropy = training.policy_terms(
@@ -78,9 +89,16 @@ class OptimizeRuntime:
                 ratio, policy.advantages, kl, entropy, self.config, entropy_coef
             )
 
-    def _critic_loss(self, states: Tensor, targets: Tensor, checks: FiniteChecks) -> Tensor:
+    def _critic_loss(
+        self,
+        critic_inputs: Tensor | DecisionInputsV2,
+        targets: Tensor,
+        checks: FiniteChecks,
+    ) -> Tensor:
         return F.huber_loss(
-            self.models.critic(states, checks=checks),
+            critic_values(
+                self.models.critic, critic_inputs, checks=checks, validate=False
+            ),
             targets,
             delta=self.config.huber_delta,
         )
@@ -93,14 +111,23 @@ class OptimizeRuntime:
         size = self.config.minibatch_size
         for start in range(0, rows, size):
             batch = batches.batch(slice(start, start + size), training=False)
-            values = self.models.critic(batch.states, checks=checks)
+            values = critic_values(
+                self.models.critic, batch.critic_inputs, checks=checks, validate=False
+            )
             if batch.policy is not None:
                 policy = batch.policy
                 values = training.evaluation_rows(
                     values,
                     policy,
-                    legal_log_probs(self.models.actor, policy.inputs, checks=checks),
-                    legal_log_probs(self.models.reference, policy.inputs, checks=checks),
+                    legal_log_probs(
+                        self.models.actor, policy.inputs, checks=checks, validate=False
+                    ),
+                    legal_log_probs(
+                        self.models.reference,
+                        policy.inputs,
+                        checks=checks,
+                        validate=False,
+                    ),
                     self.config,
                     checks,
                 )
@@ -146,12 +173,16 @@ class OptimizeRuntime:
         with section("prepare_targets"):
             targets = training.prepare_targets(rollout, version, config)
         rows = len(targets.rows)
-        batches = OptimizeBatches(targets, config.device, ppo=ppo)
-        if profiler is not None and ppo:
-            profiler.valid_candidates = (
-                sum(len(step.candidate_features) for step in targets.rows)
-                * config.epochs
-            )
+        batches = OptimizeBatches(targets, config.device, ppo=ppo, adapter=self.adapter)
+        if profiler is not None:
+            if ppo:
+                profiler.valid_candidates = (
+                    sum(step.candidate_count for step in targets.rows) * config.epochs
+                )
+            if self.adapter.encoding_version == ENCODING_V2_VERSION:
+                profiler.valid_history_events = (
+                    sum(len(step.history) for step in targets.rows) * config.epochs
+                )
 
         actor_updates, critic_updates = [], []
         models = self.models
@@ -162,6 +193,12 @@ class OptimizeRuntime:
                     size = len(positions)
                     with section("collate"):
                         batch = batches.batch(positions, training=True)
+                    if profiler is not None and isinstance(
+                        batch.critic_inputs, DecisionInputsV2
+                    ):
+                        profiler.padded_history_events += (
+                            batch.critic_inputs.history_mask.numel()
+                        )
                     if batch.policy is not None:
                         if profiler is not None:
                             profiler.padded_candidates += batch.policy.inputs.mask.numel()
@@ -184,7 +221,7 @@ class OptimizeRuntime:
                         checks = FiniteChecks()
                         with critic_section("forward"):
                             loss = self._critic_loss(
-                                batch.states, batch.critic_targets, checks
+                                batch.critic_inputs, batch.critic_targets, checks
                             )
                         norm = training.update(
                             models.critic,

@@ -189,8 +189,15 @@ def _check_history(global_features: Tensor, lengths: Tensor, counts: Tensor) -> 
         )
 
 
-def validate_decision_inputs_v2(inputs: DecisionInputsV2) -> None:
-    """Validate the batched contract, including manually constructed batches."""
+def validate_decision_inputs_v2(
+    inputs: DecisionInputsV2, *, check_values: bool = True
+) -> None:
+    """Validate the batched contract, including manually constructed batches.
+
+    Set ``check_values=False`` on hot paths whose tensors were already
+    validated on CPU before device transfer so no data-dependent device
+    synchronization occurs during forward execution.
+    """
 
     if not isinstance(inputs, DecisionInputsV2):
         raise DataError("inputs must be a DecisionInputsV2 instance")
@@ -213,11 +220,12 @@ def validate_decision_inputs_v2(inputs: DecisionInputsV2) -> None:
         raise DataError(
             "candidate_mask must match the candidate batch and count dimensions"
         )
-    if not inputs.candidate_mask.any(dim=1).all():
-        raise DataError("every decision must have at least one valid candidate")
-    _check_history(
-        inputs.global_features, inputs.history_lengths, inputs.history_mask.sum(1)
-    )
+    if check_values:
+        if not inputs.candidate_mask.any(dim=1).all():
+            raise DataError("every decision must have at least one valid candidate")
+        _check_history(
+            inputs.global_features, inputs.history_lengths, inputs.history_mask.sum(1)
+        )
 
 
 def _decision_tensor(decision: object, name: str) -> Tensor:
@@ -233,13 +241,18 @@ def _decision_tensor(decision: object, name: str) -> Tensor:
             raise DataError(
                 f"{name} must have dtype {_TENSORS[name]['dtype']}, got {array.dtype}"
             )
-        tensor = torch.from_numpy(np.ascontiguousarray(array))
+        contiguous = np.ascontiguousarray(array)
+        if not contiguous.flags.writeable:
+            contiguous = contiguous.copy()
+        tensor = torch.from_numpy(contiguous)
     _check_layout(name, tensor)
     return tensor
 
 
-def _pad_rows(rows: list[Tensor], padding: Tensor) -> tuple[Tensor, Tensor]:
-    width = max(len(row) for row in rows)
+def _pad_rows(
+    rows: list[Tensor], padding: Tensor, *, min_width: int = 0
+) -> tuple[Tensor, Tensor]:
+    width = max(min_width, max(len(row) for row in rows))
     padded = padding.expand(len(rows), width, -1).clone()
     mask = torch.zeros((len(rows), width), dtype=torch.bool)
     for i, row in enumerate(rows):
@@ -248,10 +261,22 @@ def _pad_rows(rows: list[Tensor], padding: Tensor) -> tuple[Tensor, Tensor]:
     return padded, mask
 
 
+def _require_optional_capacity(
+    value: int | None, name: str, *, minimum: int
+) -> int:
+    if value is None:
+        return 0
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        raise DataError(f"{name} must be an integer >= {minimum} or None")
+    return value
+
+
 def pad_decision_inputs_v2(
     decisions: Sequence[object],
     *,
     max_history_len: int | None = None,
+    history_capacity: int | None = None,
+    candidate_capacity: int | None = None,
 ) -> DecisionInputsV2:
     """Pad legal candidates and the most recent history window with canonical rows."""
 
@@ -263,6 +288,12 @@ def pad_decision_inputs_v2(
         or max_history_len < 0
     ):
         raise DataError("max_history_len must be a nonnegative integer or None")
+    min_history = _require_optional_capacity(
+        history_capacity, "history_capacity", minimum=0
+    )
+    min_candidates = _require_optional_capacity(
+        candidate_capacity, "candidate_capacity", minimum=1
+    )
 
     histories = []
     candidates = []
@@ -301,8 +332,12 @@ def pad_decision_inputs_v2(
     )
     if max_history_len is not None:
         histories = [h[max(0, len(h) - max_history_len) :] for h in histories]
-    history, history_mask = _pad_rows(histories, _HISTORY_PADDING_TENSOR)
-    actions, candidate_mask = _pad_rows(candidates, _CANDIDATE_PADDING_TENSOR)
+    history, history_mask = _pad_rows(
+        histories, _HISTORY_PADDING_TENSOR, min_width=min_history
+    )
+    actions, candidate_mask = _pad_rows(
+        candidates, _CANDIDATE_PADDING_TENSOR, min_width=min_candidates
+    )
     return DecisionInputsV2(
         tiles=stack("tiles"),
         players=stack("players"),
