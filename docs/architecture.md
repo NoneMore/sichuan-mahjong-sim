@@ -40,7 +40,9 @@ without interpreting rules.
 ## Neural, evaluation and RL stack
 
 The [neural crate](../crates/neural/README.md) consumes the core to encode
-player-visible v1 decisions and provide seed-split and wire-action helpers.
+player-visible decisions (frozen v1 flat `f32` and structured v2 integer-ID;
+see the [Encoding v2 contract](encoding-v2.md)) and provide seed-split and
+wire-action helpers.
 The [shared policy package](../python/README.md) defines candidate-scoring
 policies, masked selection primitives, and v3 checkpoint I/O.
 
@@ -63,7 +65,8 @@ checkpoint contract consumed by Arena.
 
 | Boundary | Owner / consumer | Compatibility constraint |
 | --- | --- | --- |
-| Decision encoding | [Rust schema](../crates/neural/src/encoding/schema.rs) → Python model, native binding | Feature meanings, scales and canonical candidate order, not just dimensions |
+| Decision encoding (v1) | [Rust schema](../crates/neural/src/encoding/schema.rs) → Python model, native binding | Feature meanings, scales and canonical candidate order, not just dimensions |
+| Decision encoding (v2) | [Rust schema v2](../crates/neural/src/encoding_v2/schema.rs) → future Transformer consumers | Frozen integer ID vocabularies, sentinel semantics, seat relativization, and untruncated history |
 | Policy checkpoint | [Checkpoint I/O](../python/mahjong_bc/checkpoint.py) → online and RL | Model/encoding compatibility; v3 frozen policy payload |
 | Native snapshot | [PyO3](../crates/python/src/lib.rs) → online execution | Owned player-visible snapshot; decision IDs reject stale actions within a handle |
 | Arena records | [Arena](../online/mahjong_eval/arena.py) → finalize/analyze | Loaded policy identities, seating plan, terminal records and completion state |

@@ -109,10 +109,11 @@ pub use schema::{
     StateFeatures, ACTION_WIDTH, ENCODING_VERSION, MELD_SLOTS, STATE_WIDTH,
 };
 
-/// Crate-internal v1 mappings shared with the wire-action helpers.
+/// Crate-internal v1 mappings and candidate ordering shared with wire helpers
+/// and Encoding v2.
+pub(crate) use candidates::candidate_actions;
 pub(crate) use schema::{action_kind_code, stage_code};
 
-use candidates::candidate_actions;
 use state::encode_state;
 
 /// Encoded state and legal candidates of one pending decision.
