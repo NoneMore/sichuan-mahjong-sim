@@ -109,7 +109,11 @@ def _decision_arrays(decision: object) -> tuple[Tensor, Tensor]:
     return state_tensor, candidates_tensor
 
 
-def pad_decision_inputs(decisions: Sequence[object]) -> DecisionInputs:
+def pad_decision_inputs(
+    decisions: Sequence[object],
+    *,
+    candidate_capacity: int | None = None,
+) -> DecisionInputs:
     """Pad decision states and candidate features to the batch maximum.
 
     Accepts any objects exposing ``state`` and ``candidate_features`` arrays.
@@ -119,9 +123,18 @@ def pad_decision_inputs(decisions: Sequence[object]) -> DecisionInputs:
 
     if not decisions:
         raise DataError("cannot pad an empty batch of decisions")
+    if candidate_capacity is not None and (
+        not isinstance(candidate_capacity, int)
+        or isinstance(candidate_capacity, bool)
+        or candidate_capacity < 1
+    ):
+        raise DataError("candidate_capacity must be a positive integer or None")
     arrays = [_decision_arrays(decision) for decision in decisions]
     batch_size = len(arrays)
-    max_candidates = max(int(features.shape[0]) for _, features in arrays)
+    max_candidates = max(
+        candidate_capacity or 0,
+        max(int(features.shape[0]) for _, features in arrays),
+    )
     states = torch.empty((batch_size, STATE_WIDTH), dtype=torch.float32)
     candidates = torch.zeros(
         (batch_size, max_candidates, CANDIDATE_WIDTH), dtype=torch.float32

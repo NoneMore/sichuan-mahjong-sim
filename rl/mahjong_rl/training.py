@@ -17,7 +17,8 @@ from .model import FiniteChecks, require_finite
 if TYPE_CHECKING:
     from ._optimize_batches import PolicyBatch
     from .config import TrainConfig
-    from .rollout import Rollout, Step
+    from .encoding import RolloutStep
+    from .rollout import Rollout
 
 
 type _Section = Callable[[str], AbstractContextManager[object]]
@@ -47,7 +48,7 @@ def normalize(advantages: Tensor) -> Tensor:
 
 @dataclass(frozen=True)
 class Targets:
-    rows: tuple[Step, ...]
+    rows: tuple[RolloutStep, ...]
     indices: Tensor
     old_logs: Tensor
     advantages: Tensor

@@ -54,6 +54,12 @@ from mahjong_rl.planning import (
         ("actor_lr_schedule", {"kind": "linear", "end_factor": 1e44, "horizon": 2}),
         ("entropy_schedule", {"kind": "cosine", "end_factor": 0.0, "horizon": 0}),
         ("entropy_schedule", "linear"),
+        ("max_history_len", -1),
+        ("max_history_len", True),
+        ("history_batch_capacity", -1),
+        ("candidate_batch_capacity", 0),
+        ("frozen_opponents", "path.pt"),
+        ("frozen_opponents", [""]),
         ("unexpected", 1),
     ],
 )
@@ -69,6 +75,10 @@ def test_resolved_config_round_trips():
             "actor_lr_schedule": {"kind": "cosine", "end_factor": 0.1, "horizon": 100},
             "critic_lr_schedule": {"kind": "linear", "end_factor": 0.25, "horizon": 50},
             "entropy_schedule": {"kind": "linear", "end_factor": 0.0, "horizon": 80},
+            "max_history_len": 64,
+            "history_batch_capacity": 64,
+            "candidate_batch_capacity": 32,
+            "frozen_opponents": ["opp_v1.pt"],
             "device": "cpu:0",
         }
     )
@@ -77,6 +87,10 @@ def test_resolved_config_round_trips():
     assert config.actor_lr_schedule == ScheduleConfig("cosine", 0.1, 100)
     assert config.critic_lr_schedule == ScheduleConfig("linear", 0.25, 50)
     assert config.entropy_schedule == ScheduleConfig("linear", 0.0, 80)
+    assert config.max_history_len == 64
+    assert config.history_batch_capacity == 64
+    assert config.candidate_batch_capacity == 32
+    assert config.frozen_opponents == ("opp_v1.pt",)
     assert TrainConfig.from_dict(config.to_dict()).to_dict() == config.to_dict()
 
 

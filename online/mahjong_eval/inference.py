@@ -27,7 +27,7 @@ from mahjong_bc.constants import (
 from mahjong_bc.data import DecisionInputs, pad_decision_inputs
 from mahjong_bc.encoding_v2 import DecisionInputsV2, pad_decision_inputs_v2
 from mahjong_bc.errors import CheckpointError, ConfigurationError, DataError
-from mahjong_bc.policy import greedy_indices, sample_indices
+from mahjong_bc.policy import greedy_indices, sample_indices, score_policy
 from torch import Tensor
 
 from .execution import DecisionRequest
@@ -51,16 +51,22 @@ class FrozenPolicy:
         self,
         checkpoint: str | Path,
         device: str | torch.device = "cpu",
+        *,
+        max_history_len: int | None = None,
     ) -> None:
         target = resolve_device(device)
         loaded = load_policy_checkpoint(checkpoint, device=target)
-        self._adopt(loaded, target, clone_model=False)
+        self._adopt(
+            loaded, target, clone_model=False, max_history_len=max_history_len
+        )
 
     @classmethod
     def from_loaded(
         cls,
         loaded: LoadedCheckpoint,
         device: str | torch.device = "cpu",
+        *,
+        max_history_len: int | None = None,
     ) -> FrozenPolicy:
         """Build a frozen policy from an already loaded checkpoint.
 
@@ -74,7 +80,9 @@ class FrozenPolicy:
             raise ConfigurationError("loaded must be a LoadedCheckpoint")
         target = resolve_device(device)
         policy = cls.__new__(cls)
-        policy._adopt(loaded, target, clone_model=True)
+        policy._adopt(
+            loaded, target, clone_model=True, max_history_len=max_history_len
+        )
         return policy
 
     def _adopt(
@@ -83,12 +91,35 @@ class FrozenPolicy:
         target: torch.device,
         *,
         clone_model: bool,
+        max_history_len: int | None = None,
     ) -> None:
         if loaded.role not in _SUPPORTED_ROLES:
             raise CheckpointError(
                 f"{loaded.path} has checkpoint role {loaded.role!r}. Frozen "
                 "inference requires a 'best' or 'policy' checkpoint."
             )
+        recorded_window = loaded.max_history_len
+        if max_history_len is not None:
+            if (
+                not isinstance(max_history_len, int)
+                or isinstance(max_history_len, bool)
+                or max_history_len < 0
+            ):
+                raise ConfigurationError(
+                    "max_history_len must be a nonnegative integer or None"
+                )
+            if loaded.encoding_version != ENCODING_V2_VERSION:
+                raise ConfigurationError(
+                    "max_history_len is only supported for Encoding v2 checkpoints"
+                )
+            if recorded_window is not None and recorded_window != max_history_len:
+                raise ConfigurationError(
+                    f"{loaded.path} was trained with max_history_len={recorded_window}, "
+                    f"cannot override with {max_history_len}"
+                )
+        resolved_window = (
+            recorded_window if max_history_len is None else max_history_len
+        )
         model = copy.deepcopy(loaded.model) if clone_model else loaded.model
         model.to(target)
         model.eval().requires_grad_(False)
@@ -111,6 +142,7 @@ class FrozenPolicy:
         self._device = actual
         self._loaded = replace(loaded, model=model) if clone_model else loaded
         self._model = model
+        self._max_history_len = resolved_window
 
     @property
     def checkpoint(self) -> Path:
@@ -127,6 +159,10 @@ class FrozenPolicy:
     @property
     def encoding_version(self) -> int:
         return self._loaded.encoding_version
+
+    @property
+    def max_history_len(self) -> int | None:
+        return self._max_history_len
 
     @property
     def model_config(self) -> AnyModelConfig:
@@ -173,7 +209,9 @@ class FrozenPolicy:
             return []
 
         if self.encoding_version == ENCODING_V2_VERSION:
-            inputs = pad_decision_inputs_v2(items)
+            inputs = pad_decision_inputs_v2(
+                items, max_history_len=self._max_history_len
+            )
         else:
             for item in items:
                 version = getattr(item, "encoding_version", ENCODING_VERSION)
@@ -201,9 +239,7 @@ class FrozenPolicy:
         """Score one batch already placed on the policy device."""
 
         with torch.no_grad():
-            if isinstance(inputs, DecisionInputsV2):
-                return self._model(inputs)
-            return self._model(inputs.states, inputs.candidates, inputs.mask)
+            return score_policy(self._model, inputs, validate=False)
 
     def _select(
         self,
@@ -239,6 +275,10 @@ class SamplingSelector:
     @property
     def encoding_version(self) -> int:
         return self._policy.encoding_version
+
+    @property
+    def max_history_len(self) -> int | None:
+        return self._policy.max_history_len
 
     def select(self, requests: Sequence[DecisionRequest]) -> list[int]:
         """Sample one local canonical index per request."""

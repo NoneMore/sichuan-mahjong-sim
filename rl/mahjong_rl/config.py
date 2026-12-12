@@ -135,6 +135,10 @@ class TrainConfig:
     huber_delta: float = 1.0
     history_capacity: int = 4
     publication_interval: int = 1
+    max_history_len: int | None = None
+    history_batch_capacity: int | None = None
+    candidate_batch_capacity: int | None = None
+    frozen_opponents: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("run_seed", "train_seed_start"):
@@ -155,6 +159,23 @@ class TrainConfig:
             "publication_interval",
         ):
             integer(getattr(self, name), name)
+
+        if self.max_history_len is not None:
+            integer(self.max_history_len, "max_history_len", 0)
+        if self.history_batch_capacity is not None:
+            integer(self.history_batch_capacity, "history_batch_capacity", 0)
+        if self.candidate_batch_capacity is not None:
+            integer(self.candidate_batch_capacity, "candidate_batch_capacity", 1)
+        if isinstance(self.frozen_opponents, (str, bytes)) or not isinstance(
+            self.frozen_opponents, (list, tuple)
+        ):
+            raise ValueError(
+                "frozen_opponents must be a sequence of checkpoint path strings"
+            )
+        opponents = tuple(self.frozen_opponents)
+        if any(not isinstance(path, str) or not path for path in opponents):
+            raise ValueError("frozen_opponents entries must be nonempty path strings")
+        object.__setattr__(self, "frozen_opponents", opponents)
 
         if not isinstance(self.mode_weights, (list, tuple)) or len(
             self.mode_weights
@@ -247,6 +268,7 @@ class TrainConfig:
         result = asdict(self)
         for name in ("actor_optimizer", "critic_optimizer"):
             result[name] = asdict(self.resolved_optimizer(name))
+        result["frozen_opponents"] = list(self.frozen_opponents)
         return result
 
     def extend(self, total: int) -> TrainConfig:

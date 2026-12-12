@@ -1,20 +1,29 @@
-"""Independent value model and the shared T=1 legal distribution."""
+"""Independent value models and the shared T=1 legal distribution for v1 and v2."""
 
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import torch
+from mahjong_bc.config import AnyModelConfig, TransformerConfig
 from mahjong_bc.data import DecisionInputs
+from mahjong_bc.encoding_v2 import DecisionInputsV2
 from mahjong_bc.policy import (
     CandidatePolicy,
+    PolicyModel,
     _masked_log_softmax,
     masked_log_probs,
+    score_policy,
+)
+from mahjong_bc.transformer import (
+    MahjongTransformerPolicy,
+    MahjongValueNetwork,
 )
 from torch import Tensor, nn
 
 from .config import AdamWConfig
+from .encoding import BatchInputs
 
 
 def require_finite(values: Tensor, name: str) -> None:
@@ -59,26 +68,62 @@ class Critic(nn.Module):
         return values
 
 
-def frozen(actor: CandidatePolicy) -> CandidatePolicy:
+def rl_model_config(config: AnyModelConfig) -> AnyModelConfig:
+    """Resolve the active RL model configuration (PPO always uses dropout=0)."""
+    if isinstance(config, TransformerConfig) and config.dropout != 0.0:
+        return replace(config, dropout=0.0)
+    return config
+
+
+def build_critic(actor: PolicyModel) -> Critic | MahjongValueNetwork:
+    """Build an independent value network matching the actor architecture."""
+    if isinstance(actor, MahjongTransformerPolicy):
+        return MahjongValueNetwork.from_policy(actor, share_encoder=False)
+    if isinstance(actor, CandidatePolicy):
+        return Critic(actor)
+    raise TypeError(f"unsupported actor model type {type(actor).__name__}")
+
+
+def frozen(actor: PolicyModel) -> PolicyModel:
     return deepcopy(actor).eval().requires_grad_(False)
 
 
 def legal_log_probs(
-    actor: CandidatePolicy,
-    inputs: DecisionInputs,
+    actor: nn.Module,
+    inputs: BatchInputs,
     *,
     checks: FiniteChecks | None = None,
+    validate: bool = True,
 ) -> Tensor:
-    logits = actor(inputs.states, inputs.candidates, inputs.mask)
+    logits = score_policy(actor, inputs, validate=validate)
     if checks is None:
         logs = masked_log_probs(logits, inputs.mask)
         require_finite(logs.masked_fill(~inputs.mask, 0), "legal log probabilities")
         return logs
-    # CandidatePolicy already validates the mask. Nonfinite legal logits
-    # necessarily leave nonfinite legal log probabilities.
+    # Nonfinite legal logits necessarily leave nonfinite legal log probabilities.
     logs = _masked_log_softmax(logits, inputs.mask)
     checks.add(logs, "legal log probabilities must be finite", mask=inputs.mask)
     return logs
+
+
+def critic_values(
+    critic: nn.Module,
+    inputs: Tensor | DecisionInputs | DecisionInputsV2,
+    *,
+    checks: FiniteChecks | None = None,
+    validate: bool = True,
+) -> Tensor:
+    """Evaluate v1 or v2 critic values and register/enforce finiteness."""
+    if isinstance(critic, MahjongValueNetwork):
+        assert isinstance(inputs, DecisionInputsV2)
+        values = critic(inputs, validate=validate)
+        if checks is None:
+            require_finite(values, "Critic values")
+        else:
+            checks.add(values, "Critic values must be finite")
+        return values
+    states = inputs.states if isinstance(inputs, DecisionInputs) else inputs
+    return critic(states, checks=checks)
 
 
 def make_optimizer(model: nn.Module, config: AdamWConfig) -> torch.optim.AdamW:

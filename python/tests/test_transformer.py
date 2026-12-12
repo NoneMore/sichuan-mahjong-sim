@@ -171,6 +171,18 @@ def test_history_availability_and_recent_window(snapshots):
     missing.global_features[0, draws] = 255
     with pytest.raises(DataError, match="own_draws_availability"):
         policy(missing)
+    # Static batch capacity pads inertly while preserving outputs.
+    valid = snapshots[1]
+    padded = pad_decision_inputs_v2(
+        [valid], history_capacity=len(valid.history) + 4, candidate_capacity=16
+    )
+    assert padded.history_capacity == len(valid.history) + 4
+    assert padded.candidate_count >= 16
+    base = pad_decision_inputs_v2([valid])
+    torch.testing.assert_close(
+        policy(padded, validate=False)[0, : base.candidate_count],
+        policy(base)[0],
+    )
 
 
 def test_policy_and_value_training_on_all_stages(snapshots):

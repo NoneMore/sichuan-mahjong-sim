@@ -1,4 +1,4 @@
-"""Canonical game allocation, seed selection and historical opponents."""
+"""Canonical game allocation, seed selection and historical/frozen opponents."""
 
 from __future__ import annotations
 
@@ -34,10 +34,31 @@ class Snapshot:
 
 
 @dataclass(frozen=True)
+class FrozenOpponent:
+    """Immutable external checkpoint opponent (v1 or v2) pinned in the run."""
+
+    run_id: str
+    index: int
+    sha256: str
+    encoding_version: int
+
+    @property
+    def policy_id(self) -> str:
+        return f"{self.run_id}:F{self.index}"
+
+    @property
+    def filename(self) -> str:
+        return f"f{self.index}-{self.sha256}.pt"
+
+
+Opponent = Snapshot | FrozenOpponent
+
+
+@dataclass(frozen=True)
 class PlannedGame:
     spec: GameSpec
     mode: str
-    opponent: Snapshot | None
+    opponent: Opponent | None
 
 
 def next_train_seed(cursor: int | None) -> tuple[int, int | None]:
@@ -57,8 +78,11 @@ def build_plan(
     placements: dict[str, int],
     pool: tuple[Snapshot, ...],
     rng: random.Random,
+    *,
+    frozen_opponents: tuple[FrozenOpponent, ...] = (),
 ) -> tuple[list[PlannedGame], int | None, dict[str, int]]:
     placement = dict(placements)
+    opponents: tuple[Opponent, ...] = (*pool, *frozen_opponents)
     plan = []
     for mode, count in allocate_games(
         config.games_per_iteration, config.mode_weights
@@ -71,7 +95,7 @@ def build_plan(
             else:
                 pair = PAIRS[placement[mode]]
                 placement[mode] = (placement[mode] + 1) % len(PAIRS)
-                opponent = rng.choice(pool) if mode == "2N2P" else None
+                opponent = rng.choice(opponents) if mode == "2N2P" else None
                 other = TEACHER if opponent is None else opponent.policy_id
                 seats = tuple(LEARNER if seat in pair else other for seat in SEATS)
             game_id = f"{run_id}:{version}:{len(plan)}"

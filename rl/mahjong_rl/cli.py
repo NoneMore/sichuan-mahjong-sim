@@ -7,6 +7,7 @@ import json
 import sys
 from pathlib import Path
 
+from mahjong_bc.config import model_config_from_dict
 from mahjong_bc.errors import MahjongBCError
 from mahjong_eval.execution import ExecutionError
 
@@ -36,9 +37,20 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mahjong-rl")
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser(
-        "train", help="initialize from a BC checkpoint and train"
+        "train",
+        help="initialize from a checkpoint or model config and train with PPO",
     )
-    start.add_argument("--checkpoint", type=Path, required=True)
+    init_source = start.add_mutually_exclusive_group(required=True)
+    init_source.add_argument(
+        "--checkpoint",
+        type=Path,
+        help="pretrained v1 or v2 best/policy checkpoint",
+    )
+    init_source.add_argument(
+        "--model-config",
+        type=Path,
+        help="JSON model config for random initialization (v1 or v2 Transformer)",
+    )
     start.add_argument(
         "--config", type=Path, help="JSON overrides for the training defaults"
     )
@@ -114,10 +126,18 @@ def main(argv: list[str] | None = None) -> int:
                 if args.config is None
                 else json.loads(args.config.read_text(encoding="utf-8"))
             )
+            model_cfg = (
+                None
+                if args.model_config is None
+                else model_config_from_dict(
+                    json.loads(args.model_config.read_text(encoding="utf-8"))
+                )
+            )
             result = train(
                 args.checkpoint,
                 args.run_dir,
                 config=TrainConfig.from_dict(overrides),
+                model_config=model_cfg,
                 iteration_limit=args.iteration_limit,
                 profiling=_profile_options(args),
             )
@@ -143,11 +163,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         if args.command in ("train", "resume"):
             last_iteration = result["last_diagnostics"]
+            performance = result.get("performance", [])
             result = {
                 name: result[name]
                 for name in ("run_id", "progress", "budget_extensions")
             }
             result["last_iteration"] = last_iteration
+            result["performance"] = performance[-1] if performance else None
         print(json.dumps(result, indent=2, allow_nan=False))
     except (
         MahjongBCError,

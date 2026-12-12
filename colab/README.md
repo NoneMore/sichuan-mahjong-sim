@@ -59,3 +59,17 @@ colab exec -s new --timeout 1800 -f colab/rl_train_arena.py \
 
 For longer Drive-persisted PPO scaling runs and milestone evaluations, see the
 [RL scaling workflow](scaling/README.md).
+
+## Encoding v2 Transformer GPU smoke test
+
+Run an end-to-end Encoding v2 Mahjong Transformer PPO smoke test (random init
+or uploaded checkpoint, Critic warmup, PPO resume, profiling, export, and 2v2
+Arena vs Teacher) on a bootstrapped Colab T4 VM:
+
+```sh
+colab exec -s mahjong --timeout 900 -f colab/v2_gpu_smoke.py
+```
+
+Override defaults with `--env` variables such as `MAHJONG_V2_CHECKPOINT`,
+`MAHJONG_V1_OPPONENT`, `MAHJONG_RL_GAMES_PER_ITER`, `MAHJONG_RL_MAX_HISTORY_LEN`,
+`MAHJONG_RL_HISTORY_BATCH_CAPACITY`, or `MAHJONG_RL_CANDIDATE_BATCH_CAPACITY`.

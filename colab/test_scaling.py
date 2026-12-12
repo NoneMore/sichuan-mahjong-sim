@@ -155,6 +155,19 @@ class ScalingPublicationTest(unittest.TestCase):
             archived_diag = archive.extractfile(scaling.DIAGNOSTICS).read()
             self.assertEqual(archived_diag, expected_diag)
 
+    def test_restore_includes_frozen_opponents_but_milestones_do_not(self):
+        state = self.commit(0)
+        data = b"external opponent"
+        digest = hashlib.sha256(data).hexdigest()
+        state["frozen_opponents"] = [{"index": 0, "sha256": digest}]
+        name = f"f0-{digest}.pt"
+        (self.run / "snapshots" / name).write_bytes(data)
+        report = scaling.publish_run(self.run, self.drive, state, [], None)
+        self.assertNotIn(name, report["snapshots"])
+        restored = self.run.with_name("fresh-vm")
+        scaling.restore_run(restored, self.drive)
+        self.assertEqual((restored / "snapshots" / name).read_bytes(), data)
+
     def test_divergent_local_history_cannot_replace_published_boundary(self):
         prior = scaling.publish_run(self.run, self.drive, self.commit(0, variant="other"), [], None)
         archive = self.drive / scaling.RECOVERY

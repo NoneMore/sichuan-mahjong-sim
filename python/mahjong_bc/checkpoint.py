@@ -22,6 +22,7 @@ from .config import AnyModelConfig, model_config_from_dict
 from .constants import (
     CHECKPOINT_FORMAT_VERSION,
     CHECKPOINT_KIND,
+    ENCODING_V2_VERSION,
     MODEL_FORMAT_VERSION,
     PACKAGE_VERSION,
     ROLE_POLICY,
@@ -77,6 +78,18 @@ class LoadedCheckpoint:
     @property
     def encoding_version(self) -> int:
         return self.model_config.encoding_version
+
+    @property
+    def max_history_len(self) -> int | None:
+        """Recent-event window shared by inference and PPO checkpoint consumers."""
+        window = (self.metrics or {}).get("max_history_len")
+        if window is None:
+            return None
+        if type(window) is not int or window < 0:
+            raise CheckpointError(f"{self.path} has invalid metrics.max_history_len {window!r}")
+        if self.encoding_version != ENCODING_V2_VERSION:
+            raise CheckpointError(f"{self.path} records max_history_len on non-v2 encoding")
+        return window
 
     def metadata(self) -> dict[str, Any]:
         return {

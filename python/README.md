@@ -4,8 +4,8 @@ Shared candidate-scoring policy models (Encoding v1 `mlp` and
 `suit-rank-resnet`, and the unified Encoding v2 `mahjong-transformer` with
 reusable state encoder and value head), masked log-softmax/selection
 primitives, decision input padding, and versioned v3 checkpoint I/O.
-[Online evaluation](../online/README.md) accepts both encodings, including
-mixed tables. [PPO](../rl/README.md) still requires a v1 checkpoint.
+[Online evaluation](../online/README.md) and [PPO](../rl/README.md) accept
+both encodings, including mixed v1/v2 tables.
 
 For [structured decisions](../docs/encoding-v2.md), use
 `batch = pad_decision_inputs_v2(decisions)` and `policy(batch)`. Pass

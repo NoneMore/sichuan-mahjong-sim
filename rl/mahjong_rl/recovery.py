@@ -1,10 +1,9 @@
-"""Iteration commits and immutable policy snapshots."""
+"""Iteration commits, immutable policy snapshots, and frozen opponents."""
 
 from __future__ import annotations
 
 import hashlib
 import io
-import os
 import random
 import re
 from dataclasses import dataclass
@@ -14,30 +13,54 @@ from pathlib import Path
 import mahjong_bc
 import mahjong_eval
 import torch
-from mahjong_bc.checkpoint import atomic_torch_save, atomic_write_bytes, build_payload
-from mahjong_bc.config import ModelConfig, collect_dependency_versions
+from mahjong_bc.checkpoint import (
+    LoadedCheckpoint,
+    atomic_torch_save,
+    atomic_write_bytes,
+    build_payload,
+    load_checkpoint_bytes,
+)
+from mahjong_bc.config import (
+    AnyModelConfig,
+    ModelConfig,
+    TransformerConfig,
+    collect_dependency_versions,
+    model_config_from_dict,
+)
 from mahjong_bc.constants import (
     CANDIDATE_WIDTH,
+    CHECKPOINT_FORMAT_VERSION,
     ENCODING_VERSION,
+    PACKAGE_VERSION,
     ROLE_BEST,
     ROLE_POLICY,
     SPLIT_ALGORITHM,
     STATE_WIDTH,
+    SUPPORTED_ENCODING_VERSIONS,
 )
-from mahjong_bc.policy import CandidatePolicy
+from mahjong_bc.encoding_v2 import encoding_v2_contract
+from mahjong_bc.policy import PolicyModel, build_policy
+from mahjong_bc.transformer import MahjongTransformerPolicy, MahjongValueNetwork
 from mahjong_eval.records import hash_source_directory, load_checkpoint_with_identity
 from torch import nn
 
 from .config import U64_MAX, TrainConfig, allocate_games, integer
 from .history import read_committed_entries, read_iteration_games
-from .model import Critic, frozen, make_optimizer
-from .planning import MIXED_MODES, PAIRS, Snapshot
+from .model import (
+    Critic,
+    build_critic,
+    frozen,
+    make_optimizer,
+    rl_model_config,
+)
+from .planning import MIXED_MODES, PAIRS, FrozenOpponent, Snapshot
 from .training import finite_state
 
 COMMIT_NAME = "rl_last.pt"
 SNAPSHOT_DIR = "snapshots"
 KIND = "mahjong-rl-recovery"
 SCHEMA_VERSION = 2
+RANDOM_INIT_PATH = "<random-init>"
 
 COMMIT_FIELDS = {
     "kind",
@@ -49,6 +72,7 @@ COMMIT_FIELDS = {
     "seed_split",
     "progress",
     "pool",
+    "frozen_opponents",
     "last_diagnostics",
     "history",
     "budget_extensions",
@@ -95,14 +119,18 @@ def source_identity() -> dict:
     extension = native["extension"]
     if (
         native["encoding_version"] != ENCODING_VERSION
+        or native.get("supported_encoding_versions") != list(SUPPORTED_ENCODING_VERSIONS)
         or extension["source_complete"] is not True
         or not is_sha256(extension["source_sha256"])
         or not extension["source_identity"]
         or not extension["source_scope"]
         or mahjong_eval.STATE_WIDTH != STATE_WIDTH
         or mahjong_eval.CANDIDATE_WIDTH != CANDIDATE_WIDTH
+        or mahjong_eval.encoding_v2_contract() != encoding_v2_contract()
     ):
-        raise ValueError("native build requires a complete Encoding v1 source identity")
+        raise ValueError(
+            "native build requires complete Encoding v1/v2 source identity and contract"
+        )
     sources["native"] = {
         "format": native["format"],
         "scheme": extension["source_identity"],
@@ -163,24 +191,35 @@ class Streams:
         self.shuffle.set_state(rng["shuffle"])
 
 
+def _normalize_actor_for_rl(actor: PolicyModel) -> PolicyModel:
+    if isinstance(actor, MahjongTransformerPolicy) and actor.config.dropout != 0.0:
+        with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+            clean = MahjongTransformerPolicy(rl_model_config(actor.config)).eval()
+        clean.load_state_dict(actor.state_dict())
+        return clean
+    return actor
+
+
 @dataclass
 class Models:
-    actor: CandidatePolicy
-    critic: Critic
-    reference: CandidatePolicy
+    actor: PolicyModel
+    critic: Critic | MahjongValueNetwork
+    reference: PolicyModel
     actor_optimizer: torch.optim.AdamW
     critic_optimizer: torch.optim.AdamW
 
     @classmethod
-    def create(cls, actor: CandidatePolicy, config: TrainConfig) -> Models:
+    def create(cls, actor: PolicyModel, config: TrainConfig) -> Models:
+        actor = _normalize_actor_for_rl(actor)
         with torch.random.fork_rng(devices=[]), torch.device("cpu"):
             torch.random.default_generator.manual_seed(config.run_seed)
-            critic = Critic(actor).to(config.device)
+            critic = build_critic(actor).to(config.device)
         actor.to(config.device).eval().requires_grad_(True)
+        critic.eval().requires_grad_(True)
         reference = frozen(actor)
         return cls(
             actor,
-            critic.eval(),
+            critic,
             reference,
             make_optimizer(actor, config.resolved_optimizer("actor_optimizer")),
             make_optimizer(critic, config.resolved_optimizer("critic_optimizer")),
@@ -277,29 +316,78 @@ def load_model_state(model: nn.Module, state: dict, label: str) -> None:
     model.load_state_dict(state, strict=True)
 
 
-def read_bc(path: Path):
+def validate_encoding_config(
+    encoding_version: int,
+    config: TrainConfig,
+    *,
+    checkpoint_window: int | None = None,
+) -> None:
+    """Validate encoding-specific training options and history window consistency."""
+    if encoding_version not in SUPPORTED_ENCODING_VERSIONS:
+        raise ValueError(f"unsupported RL encoding version {encoding_version!r}")
+    if encoding_version == ENCODING_VERSION:
+        if config.max_history_len is not None or config.history_batch_capacity is not None:
+            raise ValueError(
+                "max_history_len and history_batch_capacity require Encoding v2"
+            )
+        return
+    if checkpoint_window is not None and config.max_history_len != checkpoint_window:
+        raise ValueError(
+            f"checkpoint requires max_history_len={checkpoint_window}, "
+            f"got {config.max_history_len!r}"
+        )
+
+
+def read_checkpoint(path: Path) -> tuple[LoadedCheckpoint, dict]:
+    """Load and validate a v1 or v2 best/policy checkpoint."""
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
         loaded, identity = load_checkpoint_with_identity(path)
     if loaded.role not in (ROLE_BEST, ROLE_POLICY):
         raise ValueError("RL requires a best or policy checkpoint")
-    if loaded.encoding_version != ENCODING_VERSION:
-        raise ValueError(
-            f"v1 RL requires an Encoding v{ENCODING_VERSION} checkpoint, "
-            f"got Encoding v{loaded.encoding_version}"
-        )
-    finite_state(loaded.model.state_dict(), "BC weights")
+    finite_state(loaded.model.state_dict(), "checkpoint weights")
     return loaded, identity
+
+
+def create_random_actor(
+    model_config: AnyModelConfig, config: TrainConfig
+) -> tuple[PolicyModel, dict]:
+    """Create a deterministically seeded randomly initialized actor and identity."""
+    if not isinstance(model_config, (ModelConfig, TransformerConfig)):
+        raise TypeError("model_config must be a ModelConfig or TransformerConfig")
+    if isinstance(model_config, TransformerConfig) and model_config.dropout != 0.0:
+        raise ValueError("random initialization for PPO requires dropout=0.0")
+    validate_encoding_config(model_config.encoding_version, config)
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        torch.random.default_generator.manual_seed(config.run_seed)
+        actor = build_policy(model_config).eval()
+    finite_state(actor.state_dict(), "initial Actor")
+    payload = build_payload(actor, role=ROLE_POLICY)
+    buffer = io.BytesIO()
+    torch.save(payload, buffer)
+    data = buffer.getvalue()
+    identity = {
+        "path": RANDOM_INIT_PATH,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+        "role": ROLE_POLICY,
+        "package_version": PACKAGE_VERSION,
+        "checkpoint_format_version": CHECKPOINT_FORMAT_VERSION,
+        "model_format_version": model_config.model_format_version,
+        "encoding_version": model_config.encoding_version,
+        "model_config": model_config.to_dict(),
+    }
+    return actor, identity
 
 
 def initial_identity(identity: dict) -> dict:
     return {name: identity[name] for name in sorted(INITIAL_FIELDS)}
 
 
-def build_actor(commit: dict) -> CandidatePolicy:
+def _initial_model_config(commit: dict) -> AnyModelConfig:
     initial = commit["initial_checkpoint"]
-    require_keys(initial, INITIAL_FIELDS, "BC initialization identity")
+    require_keys(initial, INITIAL_FIELDS, "initial checkpoint identity")
     integer(initial["size_bytes"], "initial checkpoint size")
-    config = ModelConfig.from_dict(initial["model_config"])
+    config = model_config_from_dict(initial["model_config"])
     if (
         not is_sha256(initial["sha256"])
         or initial["role"] not in (ROLE_BEST, ROLE_POLICY)
@@ -311,25 +399,34 @@ def build_actor(commit: dict) -> CandidatePolicy:
         or not initial["path"]
     ):
         raise ValueError("incompatible initial checkpoint identity")
+    return config
+
+
+def build_actor(commit: dict) -> PolicyModel:
+    config = rl_model_config(_initial_model_config(commit))
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
-        actor = CandidatePolicy(config).eval()
+        actor = build_policy(config).eval()
     load_model_state(actor, commit["models"]["actor"], "Actor")
     return actor
 
 
 def policy_metrics(commit: dict) -> dict:
     progress = commit["progress"]
-    return {
+    metrics = {
         "run_id": commit["run_id"],
         "iteration": progress["version"],
         "warmup_iterations": progress["warmup"],
         "ppo_iterations": progress["ppo"],
         "initial_checkpoint_sha256": commit["initial_checkpoint"]["sha256"],
     }
+    window = commit["config"].get("max_history_len")
+    if window is not None:
+        metrics["max_history_len"] = window
+    return metrics
 
 
 def publish_snapshot(
-    directory: Path, actor: CandidatePolicy, commit: dict, index: int
+    directory: Path, actor: PolicyModel, commit: dict, index: int
 ) -> Snapshot:
     payload = build_payload(
         actor,
@@ -357,8 +454,8 @@ def publish_snapshot(
 
 def load_snapshot(
     directory: Path, snapshot: Snapshot, commit: dict, config: TrainConfig
-):
-    loaded, identity = read_bc(directory / SNAPSHOT_DIR / snapshot.filename)
+) -> LoadedCheckpoint:
+    loaded, identity = read_checkpoint(directory / SNAPSHOT_DIR / snapshot.filename)
     count = snapshot.publication_index * config.publication_interval
     warmup = config.warmup_iterations if count else 0
     expected_metrics = {
@@ -369,16 +466,64 @@ def load_snapshot(
         "ppo_iterations": count,
         "initial_checkpoint_sha256": commit["initial_checkpoint"]["sha256"],
     }
+    if config.max_history_len is not None:
+        expected_metrics["max_history_len"] = config.max_history_len
+    expected_model_config = rl_model_config(_initial_model_config(commit)).to_dict()
     if (
         identity["sha256"] != snapshot.sha256
         or loaded.role != ROLE_POLICY
         or loaded.metrics != expected_metrics
-        or loaded.model_config.to_dict() != commit["initial_checkpoint"]["model_config"]
+        or loaded.model_config.to_dict() != expected_model_config
     ):
         raise ValueError(
             f"snapshot integrity or identity check failed for {snapshot.filename}"
         )
     return loaded
+
+
+def publish_frozen_opponent(
+    directory: Path, source: Path, commit: dict, index: int
+) -> tuple[FrozenOpponent, PolicyModel, int | None]:
+    """Validate and copy an external v1/v2 frozen opponent into run snapshots."""
+    resolved = Path(source).resolve()
+    try:
+        data = resolved.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"cannot read frozen opponent {resolved}: {exc}") from exc
+    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
+        loaded = load_checkpoint_bytes(data, path=resolved)
+    if loaded.role not in (ROLE_BEST, ROLE_POLICY):
+        raise ValueError(
+            f"frozen opponent {resolved} requires a best or policy checkpoint"
+        )
+    window = loaded.max_history_len
+    finite_state(loaded.model.state_dict(), "frozen opponent weights")
+    digest = hashlib.sha256(data).hexdigest()
+    opponent = FrozenOpponent(
+        commit["run_id"], index, digest, loaded.encoding_version
+    )
+    destination = directory / SNAPSHOT_DIR / opponent.filename
+    if destination.exists():
+        if destination.read_bytes() != data:
+            raise ValueError(f"existing frozen opponent differs at {destination}")
+    else:
+        atomic_write_bytes(destination, data)
+    return opponent, loaded.model, window
+
+
+def load_frozen_opponent(
+    directory: Path, opponent: FrozenOpponent
+) -> tuple[PolicyModel, int | None]:
+    """Reload and verify a persisted frozen opponent from run snapshots."""
+    loaded, identity = read_checkpoint(directory / SNAPSHOT_DIR / opponent.filename)
+    if (
+        identity["sha256"] != opponent.sha256
+        or loaded.encoding_version != opponent.encoding_version
+    ):
+        raise ValueError(
+            f"frozen opponent integrity or identity check failed for {opponent.filename}"
+        )
+    return loaded.model, loaded.max_history_len
 
 
 def write_commit(directory: Path, commit: dict) -> None:
@@ -397,17 +542,25 @@ def read_commit(directory: Path) -> dict:
         or commit.get("schema_version") != SCHEMA_VERSION
     ):
         raise ValueError(f"{path} is not a supported RL recovery checkpoint")
+    # Earlier schema-v2 runs predate frozen opponents. Keep status, history
+    # verification and export available without weakening new manifest checks.
+    if isinstance(commit.get("config"), dict) and "frozen_opponents" not in commit["config"]:
+        commit.setdefault("frozen_opponents", [])
     require_keys(commit, COMMIT_FIELDS, "commit")
     if not isinstance(commit["budget_extensions"], list):
         raise TypeError("invalid PPO budget extension history")
     return commit
 
 
-def validate_commit(commit: dict, config: TrainConfig) -> tuple[Snapshot, ...]:
+def validate_commit(
+    commit: dict, config: TrainConfig
+) -> tuple[tuple[Snapshot, ...], tuple[FrozenOpponent, ...]]:
     if commit["config"] != config.to_dict() or commit["seed_split"] != SPLIT_ALGORITHM:
         raise ValueError(
             "RL recovery requires the resolved configuration and native seed split"
         )
+    initial_model = _initial_model_config(commit)
+    validate_encoding_config(initial_model.encoding_version, config)
     saved_compat = commit["compatibility"]
     require_keys(saved_compat, {"source", "dependencies", "runtime"}, "compatibility")
     if saved_compat["runtime"].get("device") != config.device:
@@ -456,7 +609,20 @@ def validate_commit(commit: dict, config: TrainConfig) -> tuple[Snapshot, ...]:
             raise ValueError("invalid RL active pool order")
         if entry.run_id != run_id or not is_sha256(entry.sha256):
             raise ValueError("invalid history snapshot identity")
-    return pool
+    raw_frozen = commit["frozen_opponents"]
+    if not isinstance(raw_frozen, list) or len(raw_frozen) != len(config.frozen_opponents):
+        raise ValueError("invalid RL frozen opponent list")
+    frozen_opponents = tuple(FrozenOpponent(**entry) for entry in raw_frozen)
+    for index, entry in enumerate(frozen_opponents):
+        if (
+            type(entry.index) is not int
+            or entry.index != index
+            or entry.run_id != run_id
+            or not is_sha256(entry.sha256)
+            or entry.encoding_version not in SUPPORTED_ENCODING_VERSIONS
+        ):
+            raise ValueError("invalid frozen opponent identity")
+    return pool, frozen_opponents
 
 
 def validate_cursors(commit: dict, config: TrainConfig, boundary_seed: str | None) -> None:
@@ -489,6 +655,7 @@ def report(commit: dict) -> dict:
         "seed_split": commit["seed_split"],
         "progress": commit["progress"],
         "pool": commit["pool"],
+        "frozen_opponents": commit["frozen_opponents"],
         "last_diagnostics": commit["last_diagnostics"],
         "history": commit["history"],
         "budget_extensions": commit["budget_extensions"],

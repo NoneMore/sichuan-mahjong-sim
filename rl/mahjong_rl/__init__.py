@@ -1,1 +1,1 @@
-"""Mixed self-play and PPO fine-tuning on Encoding v1."""
+"""Encoding-agnostic mixed self-play and PPO training (Encoding v1 and v2)."""
