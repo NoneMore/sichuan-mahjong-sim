@@ -64,6 +64,13 @@ class DecisionInputs:
             mask=self.mask.to(target, non_blocking=non_blocking),
         )
 
+    def index_select(self, indices: Tensor) -> DecisionInputs:
+        return DecisionInputs(
+            states=self.states.index_select(0, indices),
+            candidates=self.candidates.index_select(0, indices),
+            mask=self.mask.index_select(0, indices),
+        )
+
 
 def _as_float32_tensor(value: object) -> Tensor:
     if isinstance(value, Tensor):

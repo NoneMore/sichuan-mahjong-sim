@@ -7,7 +7,12 @@ use sichuan_mahjong_neural::collection::{
 use sichuan_mahjong_neural::encoding::{
     encode, Candidate, EncodedDecision, StateFeatures, ACTION_WIDTH, STATE_WIDTH,
 };
-use sichuan_mahjong_sim::{Action, Decision as GameDecision, EndReason, GameResult};
+use sichuan_mahjong_neural::encoding_v2::{
+    encode_decision as encode_decision_v2, PackedDecisionV2, CANDIDATE_FEATURE_WIDTH,
+    ENCODING_V2_VERSION, HISTORY_FEATURE_WIDTH, PLAYER_FEATURE_WIDTH, PLAYER_TOKEN_COUNT,
+    TILE_FEATURE_WIDTH, TILE_TOKEN_COUNT,
+};
+use sichuan_mahjong_sim::{Action, EndReason, GameResult, PlayerDecision, PlayerObservation};
 
 const STAGE_COUNT: usize = 5;
 const ACTION_KIND_COUNT: usize = ACTION_KIND_NAMES.len();
@@ -54,44 +59,105 @@ pub(super) struct PendingDecision {
     pub(super) candidate_actions: Vec<Action>,
 }
 
+#[allow(clippy::large_enum_variant)]
+enum EncodedPayload {
+    V1(EncodedDecision),
+    V2(PackedDecisionV2),
+}
+
 /// Pure-Rust encoded snapshot built without holding the GIL, then materialized
 /// directly into owned NumPy arrays under the GIL.
 pub(super) struct EncodedSnapshot {
     pending: PendingDecision,
-    encoded: EncodedDecision,
+    payload: EncodedPayload,
 }
 
 impl EncodedSnapshot {
-    pub(super) fn capture(decision: &GameDecision<'_>, decision_id: u64) -> Self {
-        let encoded = encode(decision);
-        let candidate_actions = encoded
-            .candidates
-            .iter()
-            .map(|candidate| candidate.action)
-            .collect();
-        let pending = PendingDecision {
-            decision_id,
-            actor_seat: decision.seat.index() as u8,
-            stage: stage_id(decision.observation.stage),
-            candidate_actions,
+    pub(super) fn capture(
+        decision: &PlayerDecision<'_>,
+        decision_id: u64,
+        seat_encodings: [u32; 4],
+    ) -> Self {
+        let actor = decision.actor().index();
+        let (payload, candidate_actions) = if seat_encodings[actor] == ENCODING_V2_VERSION {
+            let encoded = encode_decision_v2(decision);
+            let packed = PackedDecisionV2::from_encoded(&encoded);
+            let actions = encoded.candidates.into_iter().map(|c| c.action).collect();
+            (EncodedPayload::V2(packed), actions)
+        } else {
+            let encoded = encode(&decision.as_v1_decision());
+            let actions = encoded.candidates.iter().map(|c| c.action).collect();
+            (EncodedPayload::V1(encoded), actions)
         };
-        Self { pending, encoded }
+        Self {
+            pending: PendingDecision {
+                decision_id,
+                actor_seat: actor as u8,
+                stage: stage_id(decision.stage()),
+                candidate_actions,
+            },
+            payload,
+        }
     }
 
-    pub(super) fn into_python(self, py: Python<'_>) -> (PendingDecision, Decision) {
-        let decision = Decision {
-            decision_id: self.pending.decision_id,
-            actor_seat: self.pending.actor_seat,
-            stage: self.pending.stage,
-            candidate_count: self.pending.candidate_actions.len(),
-            state: state_array(py, &self.encoded.state),
-            candidate_features: candidate_array(py, &self.encoded.candidates),
+    pub(super) fn into_python(self, py: Python<'_>) -> PyResult<(PendingDecision, Py<PyAny>)> {
+        let object = match self.payload {
+            EncodedPayload::V1(encoded) => {
+                let decision = Decision {
+                    decision_id: self.pending.decision_id,
+                    actor_seat: self.pending.actor_seat,
+                    stage: self.pending.stage,
+                    candidate_count: self.pending.candidate_actions.len(),
+                    state: state_array(py, &encoded.state),
+                    candidate_features: candidate_array(py, &encoded.candidates),
+                };
+                Py::new(py, decision)?.into_any()
+            }
+            EncodedPayload::V2(packed) => {
+                let decision = DecisionV2 {
+                    decision_id: self.pending.decision_id,
+                    actor_seat: self.pending.actor_seat,
+                    stage: self.pending.stage,
+                    candidate_count: packed.candidate_count,
+                    history_len: packed.observation.history_len,
+                    tiles: u8_2d_array(
+                        py,
+                        TILE_TOKEN_COUNT,
+                        TILE_FEATURE_WIDTH,
+                        &packed.observation.tiles,
+                    ),
+                    players: u8_2d_array(
+                        py,
+                        PLAYER_TOKEN_COUNT,
+                        PLAYER_FEATURE_WIDTH,
+                        &packed.observation.players,
+                    ),
+                    player_scores: PyArray1::from_slice(py, &packed.observation.player_scores)
+                        .unbind(),
+                    global_features: PyArray1::from_slice(py, &packed.observation.global_features)
+                        .unbind(),
+                    history: u8_2d_array(
+                        py,
+                        packed.observation.history_len as usize,
+                        HISTORY_FEATURE_WIDTH,
+                        &packed.observation.history,
+                    ),
+                    candidates: u8_2d_array(
+                        py,
+                        packed.candidate_count,
+                        CANDIDATE_FEATURE_WIDTH,
+                        &packed.candidates,
+                    ),
+                };
+                Py::new(py, decision)?.into_any()
+            }
         };
-        (self.pending, decision)
+        Ok((self.pending, object))
     }
 }
 
-/// One pending decision with an owned, player-visible numeric snapshot.
+/// One pending Encoding v1 decision with an owned, player-visible numeric
+/// snapshot.
 ///
 /// `state` is a C-contiguous `float32` array of width `STATE_WIDTH`.
 /// `candidate_features` is a C-contiguous `float32` array with one row per
@@ -134,6 +200,62 @@ impl Decision {
         format!(
             "Decision(decision_id={}, actor_seat={}, stage={}, candidate_count={})",
             self.decision_id, self.actor_seat, self.stage, self.candidate_count
+        )
+    }
+}
+
+/// One pending Encoding v2 decision with owned, player-visible structured
+/// integer NumPy arrays.
+///
+/// Every array is C-contiguous and owns its memory independently of the game;
+/// mutating any array cannot change authoritative simulator state.
+#[pyclass(module = "mahjong_eval._native", frozen)]
+pub(super) struct DecisionV2 {
+    /// Reset generation and decision sequence, packed into one nonnegative ID.
+    #[pyo3(get)]
+    decision_id: u64,
+    /// Deciding seat in `0..=3`.
+    #[pyo3(get)]
+    actor_seat: u8,
+    /// Frozen stage code in `0..=4`.
+    #[pyo3(get)]
+    stage: u8,
+    /// Number of canonical candidate rows.
+    #[pyo3(get)]
+    candidate_count: usize,
+    /// Number of chronological history event rows (`history.shape[0]`).
+    #[pyo3(get)]
+    history_len: i32,
+    #[pyo3(get)]
+    tiles: Py<PyArray2<u8>>,
+    #[pyo3(get)]
+    players: Py<PyArray2<u8>>,
+    #[pyo3(get)]
+    player_scores: Py<PyArray1<i32>>,
+    #[pyo3(get)]
+    global_features: Py<PyArray1<u8>>,
+    #[pyo3(get)]
+    history: Py<PyArray2<u8>>,
+    #[pyo3(get)]
+    candidates: Py<PyArray2<u8>>,
+}
+
+#[pymethods]
+impl DecisionV2 {
+    /// Encoding contract version (`2`).
+    #[getter]
+    fn encoding_version(&self) -> u32 {
+        ENCODING_V2_VERSION
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DecisionV2(decision_id={}, actor_seat={}, stage={}, candidate_count={}, history_len={})",
+            self.decision_id,
+            self.actor_seat,
+            self.stage,
+            self.candidate_count,
+            self.history_len
         )
     }
 }
@@ -347,6 +469,19 @@ fn candidate_array(py: Python<'_>, candidates: &[Candidate]) -> Py<PyArray2<f32>
         for (row, candidate) in slice.chunks_exact_mut(ACTION_WIDTH).zip(candidates.iter()) {
             row.copy_from_slice(&candidate.features.flatten());
         }
+    }
+    array.unbind()
+}
+
+fn u8_2d_array(py: Python<'_>, rows: usize, cols: usize, data: &[u8]) -> Py<PyArray2<u8>> {
+    debug_assert_eq!(rows * cols, data.len());
+    let array = PyArray2::<u8>::zeros(py, [rows, cols], false);
+    if !data.is_empty() {
+        let mut writable = array.readwrite();
+        writable
+            .as_slice_mut()
+            .expect("new 2d u8 array is contiguous")
+            .copy_from_slice(data);
     }
     array.unbind()
 }

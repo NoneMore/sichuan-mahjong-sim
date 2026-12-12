@@ -4,18 +4,29 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use sichuan_mahjong_neural::collection::stage_id;
-use sichuan_mahjong_neural::encoding::{canonicalize, sole_action};
+use sichuan_mahjong_neural::encoding::{canonicalize, ENCODING_VERSION};
+use sichuan_mahjong_neural::encoding_v2::{sole_action_for, ENCODING_V2_VERSION};
 use sichuan_mahjong_sim::policy::{HeuristicCache, HeuristicPolicy, Policy};
 use sichuan_mahjong_sim::runner::DEFAULT_DECISION_LIMIT;
-use sichuan_mahjong_sim::{Action, Game, GameResult, Seat};
+use sichuan_mahjong_sim::{Action, Game, GameResult, PlayerObservation, Seat};
 
-use crate::snapshot::{terminal_object, Decision, EncodedSnapshot, GameCounters, PendingDecision};
+use crate::snapshot::{terminal_object, EncodedSnapshot, GameCounters, PendingDecision};
 use crate::{
     CandidateIndexError, DecisionLimitError, EnvironmentStateError, GameRuleError,
     StaleDecisionError, TeacherCache, DECISION_ID_FIRST_SEQUENCE,
 };
 
 const MAX_TEACHER_MASK: u8 = 0b1111;
+
+fn validate_encoding_version(version: u32) -> PyResult<u32> {
+    if version == ENCODING_VERSION || version == ENCODING_V2_VERSION {
+        Ok(version)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "unsupported encoding_version {version}; supported versions are {ENCODING_VERSION} and {ENCODING_V2_VERSION}"
+        )))
+    }
+}
 
 enum NativeError {
     MissingOpeningDecision,
@@ -69,10 +80,14 @@ enum NextOutcome {
 
 /// One environment handle owning one game.
 ///
-/// `reset(seed)` returns the first pending decision. `step(decision_id, index)`
-/// commits exactly one cached canonical action and returns either the next
-/// pending decision or a [`Terminal`](crate::snapshot::Terminal). Every rejection is raised
-/// before authoritative game state changes.
+/// `reset(seed)` returns the first pending decision (`Decision` for Encoding v1,
+/// `DecisionV2` for Encoding v2). `step(decision_id, index)` commits exactly
+/// one cached canonical action and returns either the next pending decision or
+/// a [`Terminal`](crate::snapshot::Terminal). Every rejection is raised before
+/// authoritative game state changes.
+///
+/// Only games with v2 seats allocate history. Legacy seats and the Teacher
+/// receive the same v1 projection as `Game::next_decision()`.
 ///
 /// Fast-forward callers may separate commit and progression with `reset_fast`,
 /// `commit`, and `advance` so forced single-candidate turns and native Teacher
@@ -81,6 +96,7 @@ enum NextOutcome {
 pub(super) struct Env {
     game: Option<Game>,
     decision_limit: u64,
+    seat_encodings: [u32; 4],
     generation: u32,
     seed: u64,
     sequence: u32,
@@ -185,10 +201,9 @@ impl Env {
                 terminal_object(py, self.seed, self.accepted(), &result, self.counters)
             }
             NextOutcome::Decision(snapshot) => {
-                let (pending, decision) = snapshot.into_python(py);
-                let decision = Py::new(py, decision)?;
+                let (pending, decision) = snapshot.into_python(py)?;
                 self.pending = Some(pending);
-                Ok(decision.into_any())
+                Ok(decision)
             }
             NextOutcome::Unexposed => Ok(py.None()),
         }
@@ -199,7 +214,7 @@ impl Env {
         py: Python<'_>,
         seed: u64,
         expose_first: bool,
-    ) -> PyResult<Option<Decision>> {
+    ) -> PyResult<Option<Py<PyAny>>> {
         if self.decision_limit == 0 {
             return Err(limit_error(seed, self.decision_limit, 0, None));
         }
@@ -207,16 +222,23 @@ impl Env {
             .generation
             .checked_add(1)
             .ok_or_else(|| PyRuntimeError::new_err("environment reset generation exhausted"))?;
+        let seat_encodings = self.seat_encodings;
         let (game, opening) = py
             .allow_threads(|| {
-                let mut game = Game::new(seed);
+                let mut game = if seat_encodings.contains(&ENCODING_V2_VERSION) {
+                    Game::with_history(seed)
+                } else {
+                    Game::new(seed)
+                };
                 let opening = if expose_first {
+                    let decision_id = make_decision_id(generation, DECISION_ID_FIRST_SEQUENCE);
                     let decision = game
-                        .next_decision()
+                        .next_player_decision()
                         .ok_or(NativeError::MissingOpeningDecision)?;
                     Some(EncodedSnapshot::capture(
                         &decision,
-                        make_decision_id(generation, DECISION_ID_FIRST_SEQUENCE),
+                        decision_id,
+                        seat_encodings,
                     ))
                 } else {
                     None
@@ -224,10 +246,13 @@ impl Env {
                 Ok::<_, NativeError>((game, opening))
             })
             .map_err(NativeError::into_py_err)?;
-        let (pending, decision) = opening.map_or((None, None), |opening| {
-            let (pending, decision) = opening.into_python(py);
-            (Some(pending), Some(decision))
-        });
+        let (pending, decision) = match opening {
+            Some(opening) => {
+                let (pending, decision) = opening.into_python(py)?;
+                (Some(pending), Some(decision))
+            }
+            None => (None, None),
+        };
         self.game = Some(game);
         self.generation = generation;
         self.seed = seed;
@@ -248,14 +273,12 @@ impl Env {
         let outcome = py
             .allow_threads(|| {
                 self.submit(seat, stage, action, forced)?;
+                let next_id = make_decision_id(self.generation, self.sequence);
                 let game = self.game.as_mut().expect("game is present");
-                match game.next_decision() {
-                    Some(next) if expose_next => {
-                        Ok(NextOutcome::Decision(EncodedSnapshot::capture(
-                            &next,
-                            make_decision_id(self.generation, self.sequence),
-                        )))
-                    }
+                match game.next_player_decision() {
+                    Some(next) if expose_next => Ok(NextOutcome::Decision(
+                        EncodedSnapshot::capture(&next, next_id, self.seat_encodings),
+                    )),
                     Some(_) => Ok(NextOutcome::Unexposed),
                     None => game
                         .result()
@@ -271,20 +294,40 @@ impl Env {
 
 #[pymethods]
 impl Env {
-    /// Creates a handle with a per-game decision safety bound.
+    /// Creates a handle with a per-game decision safety bound and explicit
+    /// encoding version (`1` or `2`, or per-seat `seat_encoding_versions`).
     #[new]
-    #[pyo3(signature = (decision_limit = DEFAULT_DECISION_LIMIT))]
-    fn new(decision_limit: u64) -> Self {
-        Self {
+    #[pyo3(signature = (
+        decision_limit = DEFAULT_DECISION_LIMIT,
+        encoding_version = ENCODING_VERSION,
+        seat_encoding_versions = None,
+    ))]
+    fn new(
+        decision_limit: u64,
+        encoding_version: u32,
+        seat_encoding_versions: Option<[u32; 4]>,
+    ) -> PyResult<Self> {
+        let version = validate_encoding_version(encoding_version)?;
+        let seat_encodings = match seat_encoding_versions {
+            Some(seats) => {
+                for seat_version in seats {
+                    validate_encoding_version(seat_version)?;
+                }
+                seats
+            }
+            None => [version; 4],
+        };
+        Ok(Self {
             game: None,
             decision_limit,
+            seat_encodings,
             generation: 0,
             seed: 0,
             sequence: DECISION_ID_FIRST_SEQUENCE,
             pending: None,
             counters: GameCounters::default(),
             teacher_cache: HeuristicCache::default(),
-        }
+        })
     }
 
     /// Per-game decision safety bound, counting accepted decisions.
@@ -293,13 +336,34 @@ impl Env {
         self.decision_limit
     }
 
+    /// Uniform encoding version (`1` or `2`), or `None` when seats mix versions.
+    #[getter]
+    fn encoding_version(&self) -> Option<u32> {
+        let first = self.seat_encodings[0];
+        self.seat_encodings
+            .iter()
+            .all(|&v| v == first)
+            .then_some(first)
+    }
+
+    /// Per-seat encoding versions in seat order `(seat0, seat1, seat2, seat3)`.
+    #[getter]
+    fn seat_encoding_versions(&self) -> (u32, u32, u32, u32) {
+        (
+            self.seat_encodings[0],
+            self.seat_encodings[1],
+            self.seat_encodings[2],
+            self.seat_encodings[3],
+        )
+    }
+
     /// Starts a fresh seeded game, discarding any previous game, and returns its
-    /// first pending decision.
+    /// first pending decision (`Decision` for v1, `DecisionV2` for v2).
     ///
     /// The reset generation advances so every identity from an earlier game
     /// becomes stale. A failed reset leaves the previous game untouched.
     #[pyo3(signature = (seed))]
-    fn reset(&mut self, py: Python<'_>, seed: u64) -> PyResult<Decision> {
+    fn reset(&mut self, py: Python<'_>, seed: u64) -> PyResult<Py<PyAny>> {
         Ok(self
             .reset_game(py, seed, true)?
             .expect("opening snapshot requested"))
@@ -377,21 +441,20 @@ impl Env {
             Some(cache) => cache.borrow(py).inner.clone(),
             None => self.teacher_cache.clone(),
         };
-
         let outcome = py
             .allow_threads(|| {
                 let mut teacher = HeuristicPolicy::with_cache(cache);
                 loop {
                     let accepted = self.accepted();
+                    let decision_id = make_decision_id(self.generation, self.sequence);
                     let game = self.game.as_mut().expect("game is present");
-                    let Some(decision) = game.next_decision() else {
+                    let Some(decision) = game.next_player_decision() else {
                         return game
                             .result()
                             .copied()
                             .map(NextOutcome::Terminal)
                             .ok_or(NativeError::MissingTerminalResult);
                     };
-                    let decision_id = make_decision_id(self.generation, self.sequence);
                     if accepted >= self.decision_limit {
                         return Err(NativeError::Limit {
                             seed: self.seed,
@@ -400,15 +463,16 @@ impl Env {
                             decision_id,
                         });
                     }
-                    let seat = decision.seat;
-                    let stage = stage_id(decision.observation.stage);
-                    if let Some(sole) = sole_action(&decision) {
+                    let seat = decision.actor();
+                    let stage = stage_id(decision.stage());
+                    if let Some(sole) = sole_action_for(&decision) {
                         self.submit(seat, stage, sole, true)?;
                         continue;
                     }
                     if (teacher_mask & (1 << seat.index())) != 0 {
                         let started = measure_teacher.then(Instant::now);
-                        let action = canonicalize(teacher.choose(&decision));
+                        let legacy = decision.as_v1_decision();
+                        let action = canonicalize(teacher.choose(&legacy));
                         let elapsed = started.map_or(0.0, |start| start.elapsed().as_secs_f64());
                         self.submit(seat, stage, action, false)?;
                         self.counters.record_teacher(seat.index(), elapsed);
@@ -417,6 +481,7 @@ impl Env {
                     return Ok(NextOutcome::Decision(EncodedSnapshot::capture(
                         &decision,
                         decision_id,
+                        self.seat_encodings,
                     )));
                 }
             })
@@ -474,9 +539,10 @@ impl Env {
 
     fn __repr__(&self) -> String {
         format!(
-            "Env(started={}, decision_limit={}, seed={}, accepted={})",
+            "Env(started={}, decision_limit={}, encoding_version={:?}, seed={}, accepted={})",
             self.game.is_some(),
             self.decision_limit,
+            self.encoding_version(),
             self.seed,
             self.accepted()
         )

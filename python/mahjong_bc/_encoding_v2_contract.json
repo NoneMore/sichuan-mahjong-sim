@@ -1,0 +1,398 @@
+{
+  "contract_version": 1,
+  "encoding_version": 2,
+  "counts": {
+    "tile_tokens": 27,
+    "player_tokens": 4,
+    "meld_slots": 4,
+    "max_action_tiles": 3,
+    "ranks": 9,
+    "max_tile_copies": 4,
+    "max_concealed_tiles": 14,
+    "max_wall_tiles": 108,
+    "max_discards": 108
+  },
+  "tensors": {
+    "tiles": {
+      "dtype": "uint8",
+      "shape": [27, 27],
+      "fields": [
+        "tile_id",
+        "suit",
+        "rank",
+        "own_hand_count",
+        "public_visible_count",
+        "actor_known_count",
+        "discard_unclaimed_seat_0",
+        "discard_unclaimed_seat_1",
+        "discard_unclaimed_seat_2",
+        "discard_unclaimed_seat_3",
+        "discard_meld_claimed_seat_0",
+        "discard_meld_claimed_seat_1",
+        "discard_meld_claimed_seat_2",
+        "discard_meld_claimed_seat_3",
+        "discard_hu_claimed_seat_0",
+        "discard_hu_claimed_seat_1",
+        "discard_hu_claimed_seat_2",
+        "discard_hu_claimed_seat_3",
+        "meld_kind_seat_0",
+        "meld_kind_seat_1",
+        "meld_kind_seat_2",
+        "meld_kind_seat_3",
+        "is_drawn_tile",
+        "is_response_tile",
+        "is_own_missing_suit",
+        "own_exchange_given_count",
+        "own_exchange_received_count"
+      ]
+    },
+    "players": {
+      "dtype": "uint8",
+      "shape": [4, 21],
+      "fields": [
+        "relative_seat",
+        "concealed_count",
+        "missing_suit",
+        "has_won",
+        "pass_locked",
+        "is_response_source",
+        "meld_count",
+        "kong_count",
+        "discard_count",
+        "meld_0_kind",
+        "meld_0_tile",
+        "meld_0_source",
+        "meld_1_kind",
+        "meld_1_tile",
+        "meld_1_source",
+        "meld_2_kind",
+        "meld_2_tile",
+        "meld_2_source",
+        "meld_3_kind",
+        "meld_3_tile",
+        "meld_3_source"
+      ]
+    },
+    "player_scores": {
+      "dtype": "int32",
+      "shape": [4]
+    },
+    "global_features": {
+      "dtype": "uint8",
+      "shape": [20],
+      "fields": [
+        "wall_count",
+        "active_player_count",
+        "total_discard_records",
+        "exchange_direction",
+        "stage",
+        "turn_kind",
+        "drawn_tile",
+        "response_kind",
+        "response_tile",
+        "response_source",
+        "own_pass_locked",
+        "own_exchange_status",
+        "own_exchange_given_0",
+        "own_exchange_given_1",
+        "own_exchange_given_2",
+        "own_exchange_received_0",
+        "own_exchange_received_1",
+        "own_exchange_received_2",
+        "history_availability",
+        "own_draws_availability"
+      ]
+    },
+    "history_len": {
+      "dtype": "int32",
+      "shape": []
+    },
+    "history": {
+      "dtype": "uint8",
+      "shape": [null, 20],
+      "fields": [
+        "kind",
+        "actor_seat",
+        "target_seat",
+        "tile",
+        "is_replacement_draw",
+        "after_kong",
+        "meld_kind",
+        "win_method",
+        "win_fan",
+        "exchange_direction",
+        "exchange_given_0",
+        "exchange_given_1",
+        "exchange_given_2",
+        "exchange_received_0",
+        "exchange_received_1",
+        "exchange_received_2",
+        "missing_suit_seat_0",
+        "missing_suit_seat_1",
+        "missing_suit_seat_2",
+        "missing_suit_seat_3"
+      ],
+      "padding_row": [8, 6, 6, 29, 4, 4, 6, 7, 8, 5, 29, 29, 29, 29, 29, 29, 5, 5, 5, 5]
+    },
+    "history_mask": {
+      "dtype": "bool",
+      "shape": [null]
+    },
+    "candidates": {
+      "dtype": "uint8",
+      "shape": [null, 6],
+      "fields": [
+        "kind",
+        "tile_0",
+        "tile_1",
+        "tile_2",
+        "tile_count",
+        "suit"
+      ],
+      "padding_row": [9, 29, 29, 29, 0, 5]
+    },
+    "candidate_mask": {
+      "dtype": "bool",
+      "shape": [null]
+    }
+  },
+  "vocabularies": {
+    "bool": {
+      "size": 5,
+      "real_count": 2,
+      "not_applicable": 2,
+      "unknown": 3,
+      "padding": 4,
+      "values": {
+        "known_false": 0,
+        "known_true": 1,
+        "not_applicable": 2,
+        "unknown": 3,
+        "padding": 4
+      }
+    },
+    "tile": {
+      "size": 30,
+      "real_count": 27,
+      "not_applicable": 27,
+      "unknown": 28,
+      "padding": 29,
+      "values": {
+        "not_applicable": 27,
+        "unknown": 28,
+        "padding": 29
+      }
+    },
+    "suit": {
+      "size": 6,
+      "real_count": 3,
+      "not_applicable": 3,
+      "unknown": 4,
+      "padding": 5,
+      "values": {
+        "wan": 0,
+        "tong": 1,
+        "tiao": 2,
+        "not_applicable": 3,
+        "unknown": 4,
+        "padding": 5
+      }
+    },
+    "relative_seat": {
+      "size": 7,
+      "real_count": 4,
+      "not_applicable": 4,
+      "unknown": 5,
+      "padding": 6,
+      "values": {
+        "self": 0,
+        "next_clockwise": 1,
+        "opposite": 2,
+        "previous_clockwise": 3,
+        "not_applicable": 4,
+        "unknown": 5,
+        "padding": 6
+      }
+    },
+    "exchange_direction": {
+      "size": 6,
+      "real_count": 3,
+      "not_applicable": 3,
+      "unknown": 4,
+      "padding": 5,
+      "values": {
+        "clockwise": 0,
+        "counter_clockwise": 1,
+        "opposite": 2,
+        "not_applicable": 3,
+        "unknown": 4,
+        "padding": 5
+      }
+    },
+    "stage": {
+      "size": 6,
+      "real_count": 5,
+      "not_applicable": null,
+      "unknown": null,
+      "padding": 5,
+      "values": {
+        "exchange": 0,
+        "missing_suit": 1,
+        "turn": 2,
+        "discard_response": 3,
+        "added_kong_response": 4,
+        "padding": 5
+      }
+    },
+    "turn_kind": {
+      "size": 7,
+      "real_count": 4,
+      "not_applicable": 4,
+      "unknown": 5,
+      "padding": 6,
+      "values": {
+        "opening": 0,
+        "after_normal_draw": 1,
+        "after_replacement_draw": 2,
+        "after_peng": 3,
+        "not_applicable": 4,
+        "unknown": 5,
+        "padding": 6
+      }
+    },
+    "response_kind": {
+      "size": 7,
+      "real_count": 4,
+      "not_applicable": 4,
+      "unknown": 5,
+      "padding": 6,
+      "values": {
+        "discard": 0,
+        "kong_discard": 1,
+        "robbing_added_kong": 2,
+        "unclassified_discard": 3,
+        "not_applicable": 4,
+        "unknown": 5,
+        "padding": 6
+      }
+    },
+    "meld_kind": {
+      "size": 7,
+      "real_count": 4,
+      "not_applicable": 4,
+      "unknown": 5,
+      "padding": 6,
+      "values": {
+        "peng": 0,
+        "open_kong": 1,
+        "added_kong": 2,
+        "concealed_kong": 3,
+        "not_applicable": 4,
+        "unknown": 5,
+        "padding": 6
+      }
+    },
+    "win_method": {
+      "size": 8,
+      "real_count": 5,
+      "not_applicable": 5,
+      "unknown": 6,
+      "padding": 7,
+      "values": {
+        "discard": 0,
+        "self_draw": 1,
+        "after_kong": 2,
+        "kong_discard": 3,
+        "robbing_kong": 4,
+        "not_applicable": 5,
+        "unknown": 6,
+        "padding": 7
+      }
+    },
+    "history_event_kind": {
+      "size": 9,
+      "real_count": 7,
+      "not_applicable": null,
+      "unknown": 7,
+      "padding": 8,
+      "values": {
+        "exchange_completed": 0,
+        "missing_suits_declared": 1,
+        "draw": 2,
+        "discard": 3,
+        "added_kong_proposed": 4,
+        "meld_declared": 5,
+        "win": 6,
+        "unknown": 7,
+        "padding": 8
+      }
+    },
+    "action_kind": {
+      "size": 10,
+      "real_count": 9,
+      "not_applicable": null,
+      "unknown": null,
+      "padding": 9,
+      "values": {
+        "exchange": 0,
+        "choose_missing": 1,
+        "discard": 2,
+        "peng": 3,
+        "open_kong": 4,
+        "concealed_kong": 5,
+        "added_kong": 6,
+        "hu": 7,
+        "pass": 8,
+        "padding": 9
+      }
+    },
+    "fan": {
+      "size": 9,
+      "real_count": 6,
+      "not_applicable": 6,
+      "unknown": 7,
+      "padding": 8,
+      "values": {
+        "not_applicable": 6,
+        "unknown": 7,
+        "padding": 8
+      }
+    },
+    "exchange_tile_count": {
+      "size": 7,
+      "real_count": 4,
+      "not_applicable": 4,
+      "unknown": 5,
+      "padding": 6,
+      "values": {
+        "not_applicable": 4,
+        "unknown": 5,
+        "padding": 6
+      }
+    },
+    "history_availability": {
+      "size": 2,
+      "real_count": 2,
+      "not_applicable": null,
+      "unknown": null,
+      "padding": null,
+      "values": {
+        "unavailable": 0,
+        "present": 1
+      }
+    },
+    "exchange_memory_status": {
+      "size": 4,
+      "real_count": 3,
+      "not_applicable": 0,
+      "unknown": 1,
+      "padding": 3,
+      "values": {
+        "not_applicable": 0,
+        "unknown": 1,
+        "known": 2,
+        "padding": 3
+      }
+    }
+  }
+}

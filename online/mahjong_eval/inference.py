@@ -2,8 +2,7 @@
 
 A :class:`FrozenPolicy` owns one eval-mode candidate policy loaded from an
 offline checkpoint, or adopted from an already loaded ``LoadedCheckpoint``.
-Pending decisions need only expose ``state`` and ``candidate_features`` arrays;
-batching, padding, masking and greedy selection reuse the offline package. No
+The checkpoint selects v1 flat or v2 structured decision inputs. No
 native extension, training data, or run directory is required.
 """
 
@@ -15,17 +14,20 @@ from dataclasses import replace
 from pathlib import Path
 
 import torch
+from mahjong_bc import resolve_device
 from mahjong_bc.checkpoint import LoadedCheckpoint, load_policy_checkpoint
-from mahjong_bc.config import ModelConfig
+from mahjong_bc.config import AnyModelConfig
 from mahjong_bc.constants import (
+    ENCODING_V2_VERSION,
+    ENCODING_VERSION,
     FORCED_CANDIDATE_COUNT,
     ROLE_BEST,
     ROLE_POLICY,
 )
 from mahjong_bc.data import DecisionInputs, pad_decision_inputs
+from mahjong_bc.encoding_v2 import DecisionInputsV2, pad_decision_inputs_v2
 from mahjong_bc.errors import CheckpointError, ConfigurationError, DataError
 from mahjong_bc.policy import greedy_indices, sample_indices
-from mahjong_bc import resolve_device
 from torch import Tensor
 
 from .execution import DecisionRequest
@@ -127,7 +129,7 @@ class FrozenPolicy:
         return self._loaded.encoding_version
 
     @property
-    def model_config(self) -> ModelConfig:
+    def model_config(self) -> AnyModelConfig:
         return self._loaded.model_config
 
     @property
@@ -142,7 +144,7 @@ class FrozenPolicy:
     def select_indices(self, decisions: Iterable[object]) -> list[int]:
         """Return one greedy local candidate index per decision, in input order.
 
-        Every decision must expose ``state`` and ``candidate_features`` arrays.
+        Each decision must match the checkpoint encoding.
         Multi-candidate decisions are padded to the batch maximum and scored
         together; ties choose the lowest local index, which is canonical order.
         Valid non-finite logits raise :class:`~mahjong_bc.errors.DataError`
@@ -170,7 +172,15 @@ class FrozenPolicy:
         if not items:
             return []
 
-        inputs = pad_decision_inputs(items)
+        if self.encoding_version == ENCODING_V2_VERSION:
+            inputs = pad_decision_inputs_v2(items)
+        else:
+            for item in items:
+                version = getattr(item, "encoding_version", ENCODING_VERSION)
+                if version != ENCODING_VERSION:
+                    raise DataError(f"expected Encoding v{ENCODING_VERSION}, got {version!r}")
+            inputs = pad_decision_inputs(items)
+
         selected = [0] * len(items)
         active = [
             row
@@ -179,24 +189,27 @@ class FrozenPolicy:
         ]
         if not active:
             return selected
+        if len(active) == len(items):
+            return self._select(inputs, generator=generator)
         rows = torch.tensor(active, dtype=torch.int64)
-        active_inputs = DecisionInputs(
-            states=inputs.states.index_select(0, rows),
-            candidates=inputs.candidates.index_select(0, rows),
-            mask=inputs.mask.index_select(0, rows),
-        )
-        for row, index in zip(active, self._select(active_inputs, generator=generator)):
+        indices = self._select(inputs.index_select(rows), generator=generator)
+        for row, index in zip(active, indices, strict=True):
             selected[row] = index
         return selected
 
-    def _score(self, inputs: DecisionInputs) -> Tensor:
+    def _score(self, inputs: DecisionInputs | DecisionInputsV2) -> Tensor:
         """Score one batch already placed on the policy device."""
 
         with torch.no_grad():
+            if isinstance(inputs, DecisionInputsV2):
+                return self._model(inputs)
             return self._model(inputs.states, inputs.candidates, inputs.mask)
 
     def _select(
-        self, inputs: DecisionInputs, *, generator: torch.Generator | None
+        self,
+        inputs: DecisionInputs | DecisionInputsV2,
+        *,
+        generator: torch.Generator | None,
     ) -> list[int]:
         moved = inputs.to(self._device)
         logits = self._score(moved)
@@ -222,6 +235,10 @@ class SamplingSelector:
             )
         self._policy = policy
         self._generator = generator
+
+    @property
+    def encoding_version(self) -> int:
+        return self._policy.encoding_version
 
     def select(self, requests: Sequence[DecisionRequest]) -> list[int]:
         """Sample one local canonical index per request."""

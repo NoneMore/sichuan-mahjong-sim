@@ -3,12 +3,13 @@
 //! for Structured Encoding v2.
 
 use sichuan_mahjong_neural::encoding_v2::{
-    encode_decision, encode_observation, BoolCode, CandidateFeaturesV2, EncodedDecisionV2,
-    ExchangeDirectionCode, ExchangeMemoryStatus, ExchangeTileCountCode, FanCode,
-    HistoryAvailability, HistoryEventKindCode, HistoryEventV2, MeldKindCode, MeldSlotV2,
+    encode_decision, encode_observation, encoding_v2_contract_json, pack_candidate_padding,
+    pack_history_padding, BoolCode, CandidateFeaturesV2, EncodedDecisionV2, ExchangeDirectionCode,
+    ExchangeMemoryStatus, ExchangeTileCountCode, FanCode, HistoryAvailability,
+    HistoryEventKindCode, HistoryEventV2, MeldKindCode, MeldSlotV2, PackedDecisionV2,
     RelativeSeatCode, ResponseKindCode, StageCode, SuitCode, TargetNotCandidate, TileCode,
-    TurnKindCode, WinMethodCode, ENCODING_V2_VERSION, MELD_SLOT_COUNT, PLAYER_TOKEN_COUNT,
-    TILE_TOKEN_COUNT,
+    TurnKindCode, WinMethodCode, CANDIDATE_FEATURE_WIDTH, ENCODING_V2_VERSION,
+    HISTORY_FEATURE_WIDTH, MELD_SLOT_COUNT, PLAYER_TOKEN_COUNT, TILE_TOKEN_COUNT,
 };
 use sichuan_mahjong_sim::{
     Action, DecisionObservation, DecisionStage, DiscardInfo, ExchangeDirection, Game, Hand,
@@ -1116,4 +1117,70 @@ fn passing_self_draw_hu_updates_pass_lock_and_candidates_without_mutating_histor
         }
     }
     panic!("expected a self-draw Hu opportunity within seeds 1..=30");
+}
+
+#[test]
+fn packed_v2_buffers_match_structured_fields_and_padding() {
+    let mut game = Game::with_history(ADDED_KONG_SEED);
+    let mut saw_history = false;
+    while let Some(decision) = game.next_player_decision() {
+        let encoded = encode_decision(&decision);
+        let packed = PackedDecisionV2::from_encoded(&encoded);
+        assert_eq!(
+            packed.observation.history_len as usize,
+            encoded.observation.history.events.len()
+        );
+        assert_eq!(
+            packed.observation.history.len(),
+            encoded.observation.history.events.len() * HISTORY_FEATURE_WIDTH
+        );
+        assert_eq!(packed.candidate_count, encoded.candidates.len());
+        assert_eq!(
+            packed.candidates.len(),
+            encoded.candidates.len() * CANDIDATE_FEATURE_WIDTH
+        );
+        for (idx, player) in encoded.observation.players.iter().enumerate() {
+            assert_eq!(packed.observation.player_scores[idx], player.score);
+        }
+        if !encoded.observation.history.events.is_empty() {
+            saw_history = true;
+        }
+        let seat = decision.actor();
+        let chosen = aggressive_choice(&decision);
+        game.submit(seat, chosen).unwrap();
+    }
+    assert!(saw_history);
+
+    let hist_pad = pack_history_padding();
+    assert_eq!(hist_pad[0], HistoryEventKindCode::Padding.id());
+    assert_eq!(hist_pad[3], TileCode::PADDING.id());
+    let cand_pad = pack_candidate_padding();
+    assert_eq!(
+        cand_pad[0],
+        sichuan_mahjong_neural::encoding_v2::ActionKindCode::Padding.id()
+    );
+    assert_eq!(cand_pad[1], TileCode::PADDING.id());
+    assert_eq!(cand_pad[4], 0);
+    assert_eq!(cand_pad[5], SuitCode::Padding.id());
+}
+
+#[test]
+fn python_encoding_v2_contract_json_matches_rust_source_of_truth() {
+    let expected = encoding_v2_contract_json();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python/mahjong_bc/_encoding_v2_contract.json");
+    if std::env::var_os("UPDATE_ENCODING_V2_CONTRACT").is_some() {
+        std::fs::write(&path, &expected).expect("write Python v2 contract JSON");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "read {}: {error}; regenerate with UPDATE_ENCODING_V2_CONTRACT=1",
+            path.display()
+        )
+    });
+    assert_eq!(
+        actual.replace("\r\n", "\n"),
+        expected,
+        "Python Encoding v2 contract JSON drifted from Rust; regenerate deliberately with UPDATE_ENCODING_V2_CONTRACT=1"
+    );
 }

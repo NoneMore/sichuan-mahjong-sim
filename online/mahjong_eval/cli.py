@@ -471,6 +471,10 @@ def _cmd_arena(args: argparse.Namespace) -> int:
         raise arena.ArenaError(
             f"native extension reported invalid encoding_version {runtime_encoding!r}"
         )
+    supported_encodings = tuple(
+        int(v)
+        for v in compiled.get("supported_encoding_versions", (runtime_encoding,))
+    )
 
     import mahjong_eval
 
@@ -488,8 +492,16 @@ def _cmd_arena(args: argparse.Namespace) -> int:
     registry, policy_metadata, resolved_device = arena.load_arena_policies(
         policy_specs,
         device=device_arg,
-        runtime_encoding=runtime_encoding,
+        supported_encodings=supported_encodings,
     )
+    used_encodings = sorted(
+        {
+            int(entry["checkpoint"]["encoding_version"])
+            for entry in policy_metadata.values()
+            if entry["kind"] == arena.POLICY_KIND_CHECKPOINT
+        }
+    )
+    plan_encoding = used_encodings[0] if len(used_encodings) == 1 else runtime_encoding
     teacher_cache = (
         mahjong_eval.TeacherCache(budget_bytes=teacher_cache_bytes)
         if has_teacher
@@ -513,11 +525,13 @@ def _cmd_arena(args: argparse.Namespace) -> int:
             "budget_bytes": teacher_cache_bytes if has_teacher else 0,
             "disabled": not has_teacher or teacher_cache_bytes == 0,
         },
-        "encoding_version": runtime_encoding,
+        "encoding_version": plan_encoding,
         "rust_runtime": compiled,
         "python_source": records.collect_python_source(include_offline=has_checkpoint),
         "dependencies": _arena_dependency_record(has_checkpoint=has_checkpoint),
     }
+    if len(used_encodings) > 1:
+        metadata["supported_encoding_versions"] = used_encodings
     plan = arena.ArenaPlan(
         policies=policy_metadata,
         seeds=tuple(seeds),

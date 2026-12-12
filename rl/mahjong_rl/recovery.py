@@ -282,6 +282,11 @@ def read_bc(path: Path):
         loaded, identity = load_checkpoint_with_identity(path)
     if loaded.role not in (ROLE_BEST, ROLE_POLICY):
         raise ValueError("RL requires a best or policy checkpoint")
+    if loaded.encoding_version != ENCODING_VERSION:
+        raise ValueError(
+            f"v1 RL requires an Encoding v{ENCODING_VERSION} checkpoint, "
+            f"got Encoding v{loaded.encoding_version}"
+        )
     finite_state(loaded.model.state_dict(), "BC weights")
     return loaded, identity
 

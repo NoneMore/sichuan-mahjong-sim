@@ -7,13 +7,14 @@ semantic decision.
 
 from __future__ import annotations
 
-from typing import Callable
+from typing import Callable, Union
 
 import torch
 from torch import Tensor, nn
 
-from .config import ModelConfig
+from .config import AnyModelConfig, ModelConfig, TransformerConfig
 from .errors import ConfigurationError, DataError
+from .transformer import MahjongTransformerPolicy
 
 _ACTIVATION_FACTORIES: dict[str, Callable[[], nn.Module]] = {
     "relu": nn.ReLU,
@@ -202,9 +203,12 @@ class CandidatePolicy(nn.Module):
         return self.score(states, candidates, mask)
 
 
+PolicyModel = Union[CandidatePolicy, MahjongTransformerPolicy]
+
+
 def build_policy(
-    config: ModelConfig | None = None, *, seed: int | None = None
-) -> CandidatePolicy:
+    config: AnyModelConfig | None = None, *, seed: int | None = None
+) -> PolicyModel:
     """Create a float32 policy, optionally reseeding global torch RNG first."""
 
     if seed is not None:
@@ -216,7 +220,13 @@ def build_policy(
         ):
             raise ConfigurationError("seed must fit in an unsigned 64-bit integer")
         torch.manual_seed(seed)
-    return CandidatePolicy(config).float()
+    if isinstance(config, TransformerConfig):
+        return MahjongTransformerPolicy(config)
+    if config is not None and not isinstance(config, ModelConfig):
+        raise ConfigurationError(
+            "config must be a ModelConfig, TransformerConfig, or None"
+        )
+    return CandidatePolicy(config)
 
 
 def _validate_policy_inputs(

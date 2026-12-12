@@ -78,7 +78,10 @@ print(pending.scores)
 `execute_games` uses fast-forward scheduling: forced and native Teacher turns
 advance inside Rust when neither `on_decision` nor `trace=True` is enabled.
 Ordinary selectors implement `select(requests)` and return one local candidate
-index or `Choice(index, metadata)` per request.
+index or `Choice(index, metadata)` per request. Native games default to Encoding
+v1. Selectors declaring `encoding_version = 2` receive [structured snapshots](../docs/encoding-v2.md)
+with player-visible history, even when other seats use v1. Checkpoint selectors
+choose the encoding automatically.
 
 `inference.FrozenPolicy` loads a compatible `best` or `policy` checkpoint and
 runs greedy selection in eval mode without gradients.

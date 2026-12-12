@@ -1,7 +1,12 @@
 """Frozen encoding, policy, and checkpoint constants."""
 
-#: Decision encoding version implemented by ``sichuan-mahjong-neural``.
+from .encoding_v2 import ENCODING_V2_VERSION
+
+#: Frozen Encoding v1 version.
 ENCODING_VERSION = 1
+
+#: All supported decision encoding versions.
+SUPPORTED_ENCODING_VERSIONS = (ENCODING_VERSION, ENCODING_V2_VERSION)
 
 #: Width of the flattened v1 decision state.
 STATE_WIDTH = 1013
@@ -54,6 +59,9 @@ MODEL_FORMAT_VERSION = 1
 
 #: Suit/rank residual candidate-scoring serialization format.
 SUIT_RANK_RESNET_MODEL_FORMAT_VERSION = 2
+
+#: Unified Encoding v2 Mahjong Transformer serialization format.
+TRANSFORMER_MODEL_FORMAT_VERSION = 3
 
 #: Split names accepted by evaluation and training.
 SPLIT_NAMES = ("train", "validation", "test")

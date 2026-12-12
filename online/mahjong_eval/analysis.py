@@ -269,6 +269,7 @@ def load_run_series(
         if isinstance(digest, str) and records._SHA256_RE.fullmatch(digest):
             source_sha = digest
     identity = identities[policy_id]
+    checkpoint = plan.policies[policy_id].get("checkpoint")
     return DealSeries(
         label=root.name if label is None else label,
         seeds=tuple(counts),
@@ -285,7 +286,9 @@ def load_run_series(
             "checkpoint_sha256": None if identity == arena.POLICY_KIND_TEACHER else identity,
             "split": plan.metadata["split"],
             "split_algorithm": plan.metadata["split_algorithm"],
-            "encoding_version": plan.metadata["encoding_version"],
+            "encoding_version": (
+                checkpoint["encoding_version"] if checkpoint else plan.metadata["encoding_version"]
+            ),
             "rust_source_sha256": source_sha,
             "decision_limit": plan.decision_limit,
             "schedule": plan.metadata["schedule"],

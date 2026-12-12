@@ -1,0 +1,241 @@
+"""Transformer behavior on player-visible snapshots from the Rust trace."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from mahjong_bc import (
+    CANDIDATE_FIELDS,
+    CANDIDATE_PADDING_ROW,
+    GLOBAL_FIELDS,
+    HISTORY_FIELDS,
+    HISTORY_PADDING_ROW,
+    ROLE_BEST,
+    VOCABS,
+    CheckpointError,
+    ConfigurationError,
+    DataError,
+    MahjongValueHead,
+    MahjongValueNetwork,
+    TransformerConfig,
+    build_policy,
+    encoding_v2_contract,
+    load_policy_checkpoint,
+    masked_log_probs,
+    pad_decision_inputs_v2,
+    save_checkpoint,
+)
+
+TRACE = (
+    Path(__file__).resolve().parents[2]
+    / "crates/python/tests/fixtures/v2_trace_seed_61.json"
+)
+SMALL = TransformerConfig(d_model=32, layers=2, heads=4, ffn_hidden=64)
+
+
+@dataclass
+class Snapshot:
+    tiles: np.ndarray
+    players: np.ndarray
+    player_scores: np.ndarray
+    global_features: np.ndarray
+    history: np.ndarray
+    candidates: np.ndarray
+    history_len: int
+    encoding_version: int
+
+
+@pytest.fixture
+def snapshots() -> list[Snapshot]:
+    trace = json.loads(TRACE.read_text(encoding="utf-8"))
+    tensors = encoding_v2_contract()["tensors"]
+    result = []
+    for item in trace["full_snapshots"]:
+        arrays = {}
+        for name in ("tiles", "players", "global_features", "history", "candidates"):
+            shape = tuple(-1 if n is None else n for n in tensors[name]["shape"])
+            data = bytearray.fromhex(item[f"{name}_hex"])
+            arrays[name] = np.frombuffer(data, dtype=np.uint8).reshape(shape)
+        scores = bytes.fromhex(item["player_scores_le_i32_hex"])
+        result.append(
+            Snapshot(
+                **arrays,
+                player_scores=np.frombuffer(scores, dtype="<i4").astype(np.int32),
+                history_len=item["history_len"],
+                encoding_version=trace["encoding_version"],
+            )
+        )
+    return result
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"encoding_version": 1},
+        {"architecture": "mlp"},
+        {"d_model": 95},
+        {"layers": 0},
+        {"decoder_layers": 0},
+        {"dropout": 1.0},
+        {"norm_eps": float("nan")},
+    ],
+)
+def test_invalid_transformer_config(invalid):
+    with pytest.raises(ConfigurationError):
+        TransformerConfig(**invalid)
+
+
+@torch.no_grad()
+def test_candidate_permutation_and_exchange_multiplicity(snapshots):
+    policy = build_policy(SMALL, seed=17).eval()
+    batch = pad_decision_inputs_v2(snapshots)
+    logits = policy(batch)
+    perm = torch.randperm(batch.candidate_count)
+    shuffled = replace(
+        batch, candidates=batch.candidates[:, perm], candidate_mask=batch.mask[:, perm]
+    )
+    torch.testing.assert_close(
+        policy(shuffled)[shuffled.mask], logits[:, perm][shuffled.mask]
+    )
+
+    exchange = snapshots[0]
+    triples = [CANDIDATE_FIELDS[f"tile_{i}"] for i in range(3)]
+    exchange.candidates[:3, triples] = [[1, 1, 4], [4, 1, 1], [1, 4, 4]]
+    scores = policy(pad_decision_inputs_v2([exchange]))[0]
+    torch.testing.assert_close(scores[0], scores[1])
+    assert not torch.isclose(scores[0], scores[2])
+
+
+@torch.no_grad()
+def test_padding_is_inert_but_history_order_matters(snapshots):
+    policy = build_policy(SMALL, seed=23).eval()
+    critic = MahjongValueNetwork.from_policy(policy, share_encoder=True).eval()
+    short = next(s for s in snapshots if len(s.candidates) == 1)
+    solo = pad_decision_inputs_v2([short])
+    batch = pad_decision_inputs_v2([short, snapshots[0], snapshots[-1]])
+    assert batch.history[0, -1].tolist() == list(HISTORY_PADDING_ROW)
+    assert batch.candidates[0, -1].tolist() == list(CANDIDATE_PADDING_ROW)
+    torch.testing.assert_close(policy(solo)[0], policy(batch)[0, :1])
+    torch.testing.assert_close(critic(solo)[0], critic(batch)[0])
+    # Masked positions must be inert even when filled with other in-vocabulary IDs.
+    batch.history[~batch.history_mask] = 0
+    batch.candidates[~batch.mask] = 0
+    torch.testing.assert_close(policy(solo)[0], policy(batch)[0, :1])
+    torch.testing.assert_close(critic(solo)[0], critic(batch)[0])
+    reversed_events = replace(solo, history=solo.history.flip(1))
+    assert not torch.allclose(
+        policy.encode_state(solo).pooled, policy.encode_state(reversed_events).pooled
+    )
+
+
+@torch.no_grad()
+def test_history_availability_and_recent_window(snapshots):
+    policy = build_policy(SMALL, seed=31).eval()
+    public = GLOBAL_FIELDS["history_availability"]
+    draws = GLOBAL_FIELDS["own_draws_availability"]
+    unavailable = VOCABS["history_availability"].values["unavailable"]
+    opening = snapshots[0]
+    empty = pad_decision_inputs_v2([opening])
+    opening.global_features[[public, draws]] = unavailable
+    missing = pad_decision_inputs_v2([opening])
+    assert not torch.allclose(
+        policy.encode_state(empty).pooled, policy.encode_state(missing).pooled
+    )
+
+    sample = snapshots[-1]
+    sample.global_features[draws] = unavailable
+    is_draw = (
+        sample.history[:, HISTORY_FIELDS["kind"]]
+        == VOCABS["history_event_kind"].values["draw"]
+    )
+    sample.history[is_draw, HISTORY_FIELDS["tile"]] = VOCABS["tile"].unknown
+    for size in (0, 3):
+        window = pad_decision_inputs_v2([sample], max_history_len=size)
+        assert window.history_lengths.item() == len(sample.history)
+        torch.testing.assert_close(
+            window.history[0],
+            torch.from_numpy(sample.history[len(sample.history) - size :]),
+        )
+        assert torch.isfinite(policy(window)).all()
+
+    with pytest.raises(DataError, match="history_len"):
+        pad_decision_inputs_v2([replace(sample, history_len=1)], max_history_len=0)
+    sample.global_features[public] = unavailable
+    with pytest.raises(DataError, match="Unavailable"):
+        pad_decision_inputs_v2([sample], max_history_len=0)
+    missing.global_features[0, draws] = 255
+    with pytest.raises(DataError, match="own_draws_availability"):
+        policy(missing)
+
+
+def test_policy_and_value_training_on_all_stages(snapshots):
+    policy = build_policy(TransformerConfig(), seed=42)
+    head = MahjongValueHead(policy.config)
+    critic = MahjongValueNetwork.from_policy(policy)
+    batch = pad_decision_inputs_v2(snapshots)
+    encoded = policy.encode_state(batch)
+    logits = policy.score_encoded(encoded, batch.candidates, batch.mask)
+    log_probs = masked_log_probs(logits, batch.mask)
+    torch.testing.assert_close(log_probs.exp().sum(1), torch.ones(batch.batch_size))
+    loss = (
+        -log_probs[:, 0].mean()
+        + head(encoded).square().mean()
+        + critic(batch).square().mean()
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    for model in (policy, head, critic):
+        for name, parameter in model.named_parameters():
+            assert (
+                parameter.grad is not None and torch.isfinite(parameter.grad).all()
+            ), name
+
+
+def test_transformer_checkpoint_roundtrip_and_version_isolation(tmp_path, snapshots):
+    config = replace(SMALL, decoder_layers=2, dropout=0.1, norm_eps=1e-5)
+    policy = build_policy(config, seed=19).eval()
+    batch = pad_decision_inputs_v2(snapshots)
+    path = tmp_path / "policy.pt"
+    save_checkpoint(path, policy, role=ROLE_BEST, training={"completed_epochs": 3})
+    loaded = load_policy_checkpoint(path)
+    assert loaded.model_config == config
+    with torch.no_grad():
+        torch.testing.assert_close(loaded.model(batch), policy(batch))
+
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    for key, version in (("encoding_version", 1), ("model_format_version", 2)):
+        torch.save({**payload, key: version}, path)
+        with pytest.raises(CheckpointError):
+            load_policy_checkpoint(path)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+def test_cuda_fp16_and_sdpa_compatibility(snapshots):
+    policy = build_policy(TransformerConfig(), seed=77).cuda()
+    critic = MahjongValueNetwork.from_policy(policy, share_encoder=True)
+    batch = pad_decision_inputs_v2(snapshots).to("cuda")
+    optimizer = torch.optim.AdamW(
+        [*policy.parameters(), *critic.value_head.parameters()]
+    )
+    scaler = torch.amp.GradScaler("cuda")
+    with torch.autocast(device_type="cuda", dtype=torch.float16):
+        logits = policy(batch)
+        values = critic(batch)
+        assert logits.dtype == torch.float16
+        log_probs = masked_log_probs(logits.float(), batch.mask)
+        loss = -log_probs[:, 0].mean() + values.float().square().mean()
+    scaler.scale(loss).backward()
+    scaler.unscale_(optimizer)
+    for param in optimizer.param_groups[0]["params"]:
+        assert param.grad is not None and torch.isfinite(param.grad).all()
+    scaler.step(optimizer)
+    with torch.no_grad():
+        policy.half().eval()
+        values = MahjongValueNetwork.from_policy(policy).eval()(batch)
+        assert torch.isfinite(values).all()
+        assert torch.isfinite(policy(batch)[batch.mask]).all()
