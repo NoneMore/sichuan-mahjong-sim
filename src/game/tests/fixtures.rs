@@ -54,6 +54,7 @@ pub(super) fn blank_game() -> Game {
     game.winners = [false; PLAYER_COUNT];
     game.win_info = [None; PLAYER_COUNT];
     game.exchange_choices = [None; PLAYER_COUNT];
+    game.completed_exchanges = None;
     game.missing_choices = [None; PLAYER_COUNT];
     game.pass_lock = [false; PLAYER_COUNT];
     game.kong_ledger.clear();

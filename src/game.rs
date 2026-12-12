@@ -45,6 +45,11 @@ use std::fmt;
 
 use crate::action::{Action, ExchangeDirection, Meld, MeldKind};
 use crate::hand::Hand;
+pub use crate::observation::{
+    Decision, DecisionStage, DiscardInfo, LegalActions, Observation, OwnExchange, PlayerDecision,
+    PlayerObservationView, PlayerView, ResponseContext, ResponseKind, ResponseView, TurnContext,
+    TurnKind,
+};
 use crate::rules::{self, WinMethod};
 use crate::seat::{Seat, PLAYER_COUNT};
 use crate::tile::{Suit, Tile, COPIES_PER_TILE, TILE_KINDS, TOTAL_TILES};
@@ -68,145 +73,6 @@ pub struct GameResult {
     pub winners: [bool; PLAYER_COUNT],
     /// Why the hand ended.
     pub end_reason: EndReason,
-}
-
-/// Public stage of a pending decision.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum DecisionStage {
-    /// Opening exchange selection.
-    Exchange,
-    /// Missing-suit declaration.
-    MissingSuit,
-    /// The current player's own turn (opening, draw, replacement, or peng).
-    Turn,
-    /// Collecting claims on a discard.
-    DiscardResponse,
-    /// Collecting Hu responses to an added kong.
-    AddedKongResponse,
-}
-
-/// Public information about one seat, safe to expose to every player.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct PlayerView<'a> {
-    /// Seat represented by this view.
-    pub seat: Seat,
-    /// Physical number of concealed tiles (not their identities).
-    ///
-    /// This is the count of tiles actually owned by the seat's [`Hand`], not a
-    /// scoring-hand size. A discard or robbing winner therefore reports one
-    /// tile fewer than a self-draw winner: the winning tile stays owned by its
-    /// [`DiscardInfo`] record instead of moving into the hand, and no virtual
-    /// tile is inserted here. Consumers that need the complete 14-tile scoring
-    /// hand must pair this count with the discard history association.
-    pub concealed_count: usize,
-    /// Public declared melds.
-    pub melds: &'a [Meld],
-    /// Public missing-suit declaration, or `None` until all four are collected.
-    pub missing_suit: Option<Suit>,
-    /// Current net score.
-    pub score: i32,
-    /// Whether this seat has already won and left the hand.
-    pub has_won: bool,
-}
-
-/// Public context of a response decision.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ResponseView {
-    /// Player whose discard or added kong is being claimed.
-    pub source: Seat,
-    /// Tile under claim.
-    pub tile: Tile,
-    /// Whether this is a robbed added kong rather than an ordinary discard.
-    pub robbing_added_kong: bool,
-}
-
-/// Hidden-information-safe view for one decision.
-///
-/// `own_hand` is the only concealed hand present. Opponents appear as
-/// [`PlayerView`] values with public melds and concealed tile counts only. The
-/// wall is reduced to `wall_count`; its ordered contents are never exposed.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Observation<'a> {
-    /// The deciding player's concealed hand.
-    pub own_hand: &'a Hand,
-    /// The deciding player's declared melds.
-    pub own_melds: &'a [Meld],
-    /// Public information for all four seats, including the deciding seat.
-    pub players: [PlayerView<'a>; PLAYER_COUNT],
-    /// Global ordered public discard history.
-    pub discards: &'a [DiscardInfo],
-    /// Public exchange direction, fixed for the whole hand.
-    pub exchange_direction: ExchangeDirection,
-    /// Number of tiles still in the wall.
-    pub wall_count: usize,
-    /// Stage of this decision.
-    pub stage: DecisionStage,
-    /// Response context, present only for discard or added-kong responses.
-    pub response: Option<ResponseView>,
-}
-
-/// One public discard record.
-///
-/// A record represents one physical tile. If `meld_claim` is set, the tile was
-/// physically incorporated into that claimant's peng/open kong, and the record
-/// is a public association rather than extra ownership. If one or more Hu
-/// claimants are set, the tile was consumed once by the win; every winner
-/// references the same record, and their scoring hands use a virtual copy.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct DiscardInfo {
-    /// Seat that discarded or whose added-kong tile was robbed.
-    pub seat: Seat,
-    /// The discarded or robbed tile.
-    pub tile: Tile,
-    /// Seat whose peng or open kong incorporated this physical tile.
-    pub meld_claim: Option<Seat>,
-    /// Seats that claimed Hu on this tile.
-    pub winners: [bool; PLAYER_COUNT],
-    /// Whether this record came from an added-kong tile rather than a discard.
-    pub robbed_kong: bool,
-}
-
-impl DiscardInfo {
-    fn new(seat: Seat, tile: Tile) -> Self {
-        Self {
-            seat,
-            tile,
-            meld_claim: None,
-            winners: [false; PLAYER_COUNT],
-            robbed_kong: false,
-        }
-    }
-
-    fn robbed(seat: Seat, tile: Tile) -> Self {
-        Self {
-            seat,
-            tile,
-            meld_claim: None,
-            winners: [false; PLAYER_COUNT],
-            robbed_kong: true,
-        }
-    }
-}
-
-/// Legal actions for the pending decision.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LegalActions<'a> {
-    /// Exchange constraint: only these suits have at least three legal tiles.
-    /// The game deliberately does not enumerate every triple.
-    Exchange { eligible_suits: [bool; 3] },
-    /// Compact list of ordinary semantic actions.
-    Actions(&'a [Action]),
-}
-
-/// A pending player decision.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Decision<'a> {
-    /// Seat that must choose.
-    pub seat: Seat,
-    /// Player-visible information.
-    pub observation: Observation<'a>,
-    /// Legality for this exact decision.
-    pub legal_actions: LegalActions<'a>,
 }
 
 /// A rejected submission.
@@ -413,6 +279,7 @@ pub struct Game {
     win_info: [Option<WinInfo>; PLAYER_COUNT],
     exchange_direction: ExchangeDirection,
     exchange_choices: [Option<[Tile; 3]>; PLAYER_COUNT],
+    completed_exchanges: Option<[[Tile; 3]; PLAYER_COUNT]>,
     missing_choices: [Option<Suit>; PLAYER_COUNT],
     pass_lock: [bool; PLAYER_COUNT],
     kong_ledger: Vec<KongRecord>,
@@ -474,6 +341,7 @@ impl Game {
             win_info: [None; PLAYER_COUNT],
             exchange_direction: direction,
             exchange_choices: [None; PLAYER_COUNT],
+            completed_exchanges: None,
             missing_choices: [None; PLAYER_COUNT],
             pass_lock: [false; PLAYER_COUNT],
             kong_ledger: Vec::new(),
@@ -485,12 +353,14 @@ impl Game {
         }
     }
 
-    /// Returns the next pending decision, advancing automatic steps as needed.
+    /// Returns the next pending decision using the full player-visible
+    /// observation contract, advancing automatic steps as needed.
     ///
-    /// Repeated calls while a decision is pending return the same seat and
-    /// legality without mutating the game. `None` means the hand is terminal;
-    /// [`Game::result`] then returns the settlement.
-    pub fn next_decision(&mut self) -> Option<Decision<'_>> {
+    /// Repeated calls while a decision is pending are idempotent and return
+    /// the same seat, observation, and legality without mutating the game.
+    /// `None` means the hand is terminal; [`Game::result`] then returns the
+    /// settlement.
+    pub fn next_player_decision(&mut self) -> Option<PlayerDecision<'_>> {
         self.advance();
         let pending = self.pending?;
         let seat = pending.seat;
@@ -502,11 +372,112 @@ impl Game {
                 LegalActions::Actions(self.legal_actions.as_slice())
             }
         };
-        let observation = self.observation(seat);
-        Some(Decision {
-            seat,
+        let observation = self
+            .observe_seat(seat)
+            .expect("pending decision always has an active stage");
+        Some(PlayerDecision {
             observation,
             legal_actions,
+        })
+    }
+
+    /// Returns the next pending decision, advancing automatic steps as needed.
+    ///
+    /// Repeated calls while a decision is pending return the same seat and
+    /// legality without mutating the game. `None` means the hand is terminal;
+    /// [`Game::result`] then returns the settlement.
+    pub fn next_decision(&mut self) -> Option<Decision<'_>> {
+        self.next_player_decision()
+            .map(PlayerDecision::as_v1_decision)
+    }
+
+    /// Returns a read-only player-visible observation for `seat` at the current
+    /// game state, or `None` once the hand has ended.
+    ///
+    /// Unlike [`Self::next_player_decision`], this does not advance automatic
+    /// transitions or require `seat` to be the pending actor. Actor-private
+    /// turn context (including any newly drawn tile) is populated only when
+    /// `seat` is the active turn player.
+    pub fn observe_seat(&self, seat: Seat) -> Option<PlayerObservationView<'_>> {
+        if self.result.is_some() || matches!(self.stage, Stage::Ended) {
+            return None;
+        }
+        let players = std::array::from_fn(|index| {
+            let view_seat = Seat::new(index).expect("seat index");
+            PlayerView {
+                seat: view_seat,
+                concealed_count: self.hands[index].total(),
+                melds: self.melds[index].as_slice(),
+                missing_suit: self.missing[index],
+                score: self.scores[index],
+                has_won: self.winners[index],
+            }
+        });
+        let (stage, response, turn) = match &self.stage {
+            Stage::Exchange => (DecisionStage::Exchange, None, None),
+            Stage::Missing => (DecisionStage::MissingSuit, None, None),
+            Stage::Action {
+                seat: turn_seat,
+                kind,
+            } => {
+                let turn = (*turn_seat == seat).then(|| {
+                    let (turn_kind, drawn_tile) = match kind {
+                        ActionKind::Opening => (TurnKind::Opening, None),
+                        ActionKind::AfterDraw(DrawKind::Normal) => {
+                            (TurnKind::AfterNormalDraw, self.last_draw_tile)
+                        }
+                        ActionKind::AfterDraw(DrawKind::Replacement) => {
+                            (TurnKind::AfterReplacementDraw, self.last_draw_tile)
+                        }
+                        ActionKind::AfterPeng => (TurnKind::AfterPeng, None),
+                    };
+                    TurnContext {
+                        kind: turn_kind,
+                        drawn_tile,
+                    }
+                });
+                (DecisionStage::Turn, None, turn)
+            }
+            Stage::Response(response_stage) => {
+                let (stage, kind) = if response_stage.robbing {
+                    (
+                        DecisionStage::AddedKongResponse,
+                        ResponseKind::RobbingAddedKong,
+                    )
+                } else if response_stage.method == WinMethod::KongDiscard {
+                    (DecisionStage::DiscardResponse, ResponseKind::KongDiscard)
+                } else {
+                    (DecisionStage::DiscardResponse, ResponseKind::Discard)
+                };
+                (
+                    stage,
+                    Some(ResponseContext {
+                        source: response_stage.source,
+                        tile: response_stage.tile,
+                        kind,
+                    }),
+                    None,
+                )
+            }
+            Stage::Ended => return None,
+        };
+        let own_exchange = self.completed_exchanges.map(|completed| OwnExchange {
+            given: completed[seat.index()],
+            received: completed[self.exchange_direction.donor(seat).index()],
+        });
+        Some(PlayerObservationView {
+            actor: seat,
+            own_hand: &self.hands[seat.index()],
+            players,
+            discards: self.discards.as_slice(),
+            exchange_direction: self.exchange_direction,
+            wall_count: self.wall_remaining(),
+            stage,
+            response,
+            turn,
+            own_pass_locked: self.pass_lock[seat.index()],
+            own_exchange,
+            public_events: None,
         })
     }
 
@@ -594,48 +565,6 @@ impl Game {
 
     fn active_count(&self) -> usize {
         self.winners.iter().filter(|&&won| !won).count()
-    }
-
-    fn observation(&self, seat: Seat) -> Observation<'_> {
-        let players = std::array::from_fn(|index| {
-            let view_seat = Seat::new(index).expect("seat index");
-            PlayerView {
-                seat: view_seat,
-                concealed_count: self.hands[index].total(),
-                melds: self.melds[index].as_slice(),
-                missing_suit: self.missing[index],
-                score: self.scores[index],
-                has_won: self.winners[index],
-            }
-        });
-        let (stage, response) = match &self.stage {
-            Stage::Exchange => (DecisionStage::Exchange, None),
-            Stage::Missing => (DecisionStage::MissingSuit, None),
-            Stage::Action { .. } => (DecisionStage::Turn, None),
-            Stage::Response(response_stage) => (
-                if response_stage.robbing {
-                    DecisionStage::AddedKongResponse
-                } else {
-                    DecisionStage::DiscardResponse
-                },
-                Some(ResponseView {
-                    source: response_stage.source,
-                    tile: response_stage.tile,
-                    robbing_added_kong: response_stage.robbing,
-                }),
-            ),
-            Stage::Ended => (DecisionStage::Turn, None),
-        };
-        Observation {
-            own_hand: &self.hands[seat.index()],
-            own_melds: self.melds[seat.index()].as_slice(),
-            players,
-            discards: self.discards.as_slice(),
-            exchange_direction: self.exchange_direction,
-            wall_count: self.wall_remaining(),
-            stage,
-            response,
-        }
     }
 
     fn advance(&mut self) {
@@ -730,6 +659,11 @@ impl Game {
 
     fn apply_exchange(&mut self) {
         let choices = self.exchange_choices;
+        let completed = std::array::from_fn(|index| {
+            let mut tiles = choices[index].expect("all exchange choices collected");
+            tiles.sort_unstable();
+            tiles
+        });
         for seat in Seat::ALL {
             let tiles = choices[seat.index()].expect("all exchange choices collected");
             self.hands[seat.index()]
@@ -743,6 +677,7 @@ impl Game {
                 .add_tiles(&tiles)
                 .expect("simultaneous exchange fits the recipient");
         }
+        self.completed_exchanges = Some(completed);
         self.exchange_choices = [None; PLAYER_COUNT];
         self.stage = Stage::Missing;
     }
@@ -1240,7 +1175,10 @@ impl Game {
 }
 
 mod diagnostics;
+mod hidden;
 mod settlement;
+
+pub use hidden::TrainingHiddenView;
 
 #[cfg(test)]
 mod tests;

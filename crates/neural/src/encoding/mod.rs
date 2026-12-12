@@ -94,7 +94,7 @@
 
 use std::fmt;
 
-use sichuan_mahjong_sim::{Action, Decision};
+use sichuan_mahjong_sim::{Action, Decision, DecisionObservation};
 
 mod candidates;
 mod schema;
@@ -103,7 +103,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 
-pub use candidates::{canonicalize, sole_action};
+pub use candidates::{canonicalize, sole_action, sole_action_for};
 pub use schema::{
     ActionFeatures, Candidate, ContextFeatures, MeldSlot, PlayerFeatures, ResponseFeatures,
     StateFeatures, ACTION_WIDTH, ENCODING_VERSION, MELD_SLOTS, STATE_WIDTH,
@@ -149,6 +149,12 @@ impl EncodedDecision {
         encode(decision)
     }
 
+    /// Encodes any decision implementing the player-visible
+    /// [`DecisionObservation`] contract; the same result as [`encode_decision`].
+    pub fn encode_decision<D: DecisionObservation + ?Sized>(decision: &D) -> Self {
+        encode_decision(decision)
+    }
+
     /// Position of the canonical form of `action` in [`Self::candidates`].
     ///
     /// Teacher choices are normalized through [`canonicalize`] and matched by
@@ -163,6 +169,22 @@ impl EncodedDecision {
     }
 }
 
+/// Encodes any valid pending decision implementing the player-visible
+/// [`DecisionObservation`] contract.
+///
+/// Both [`sichuan_mahjong_sim::Decision`], [`sichuan_mahjong_sim::PlayerDecision`],
+/// and external client adapters implementing [`DecisionObservation`] are
+/// accepted without depending on [`sichuan_mahjong_sim::Game`].
+pub fn encode_decision<D: DecisionObservation + ?Sized>(decision: &D) -> EncodedDecision {
+    EncodedDecision {
+        state: encode_state(decision),
+        candidates: candidate_actions(decision)
+            .into_iter()
+            .map(Candidate::new)
+            .collect(),
+    }
+}
+
 /// Encodes one valid pending decision.
 ///
 /// # Panics
@@ -171,11 +193,5 @@ impl EncodedDecision {
 /// happen for a decision produced by [`sichuan_mahjong_sim::Game`]. Fabricated
 /// decisions with contradictory fields are outside the supported contract.
 pub fn encode(decision: &Decision<'_>) -> EncodedDecision {
-    EncodedDecision {
-        state: encode_state(decision),
-        candidates: candidate_actions(decision)
-            .into_iter()
-            .map(Candidate::new)
-            .collect(),
-    }
+    encode_decision(decision)
 }

@@ -7,9 +7,16 @@ components consume its public API rather than the reverse.
 ## Simulator core
 
 [Tile, shape and scoring helpers](../src/rules.rs) compute pure facts.
+The [observation contract](../src/observation.rs) defines the simulator- and
+client-agnostic player-visible interface (`PlayerObservation`,
+`DecisionObservation`, borrowed views, v1 compatibility types, and the
+`PublicEvent` history extension boundary) using only core domain types.
 [Game](../src/game.rs) alone decides when facts apply, advances turns and
-commits settlement. Its player-scoped Decision exposes legal actions, own
-hand and public information, never concealed opponent tiles or wall order.
+commits settlement. Its player-scoped decisions expose legal actions, actor-
+private visible state, and public table information—never concealed opponent
+tiles, wall order, RNG state, or staged simultaneous choices. Training-only
+hidden state is separated into [`TrainingHiddenView`](../src/game/hidden.rs),
+reachable only from `&Game` and never from player observations.
 Pending decisions are stable, rejected submissions leave state unchanged,
 and choices collected for joint resolution do not change later seats' offers.
 Physical tiles have single ownership; multiple Hu claims can share a virtual
