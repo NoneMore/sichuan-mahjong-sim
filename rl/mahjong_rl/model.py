@@ -20,6 +20,7 @@ from mahjong_bc.policy import (
 from mahjong_bc.transformer import (
     MahjongTransformerPolicy,
     MahjongValueNetwork,
+    PackedDecisionInputsV2,
 )
 from torch import Tensor, nn
 
@@ -129,7 +130,7 @@ def legal_log_probs(
 
 def critic_values(
     critic: nn.Module,
-    inputs: Tensor | DecisionInputs | DecisionInputsV2,
+    inputs: Tensor | DecisionInputs | DecisionInputsV2 | PackedDecisionInputsV2,
     *,
     checks: FiniteChecks | None = None,
     validate: bool = True,
@@ -137,7 +138,7 @@ def critic_values(
 ) -> Tensor:
     """Evaluate v1 or v2 critic values and register/enforce finiteness."""
     if isinstance(critic, MahjongValueNetwork):
-        assert isinstance(inputs, DecisionInputsV2)
+        assert isinstance(inputs, (DecisionInputsV2, PackedDecisionInputsV2))
         with amp_context(inputs.tiles.device, amp):
             values = critic(inputs, validate=validate).float()
         if checks is None:

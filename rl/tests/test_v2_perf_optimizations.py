@@ -19,6 +19,7 @@ from mahjong_bc import (
     pad_decision_inputs,
     pad_decision_inputs_v2,
 )
+from mahjong_bc.transformer import can_use_packed_attention
 from mahjong_rl import profiling, rollout, run, training
 from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
 from mahjong_rl._optimize_batches import OptimizeBatches, PolicyBatch
@@ -39,7 +40,12 @@ from mahjong_rl.distill_collect import (
     collect_paired_dataset,
 )
 from mahjong_rl.distill_config import DistillConfig
-from mahjong_rl.encoding import V1Adapter, V2Adapter, shuffled_minibatches
+from mahjong_rl.encoding import (
+    PrepackedV2Table,
+    V1Adapter,
+    V2Adapter,
+    shuffled_minibatches,
+)
 from mahjong_rl.model import FiniteChecks, critic_values, legal_log_probs
 from mahjong_rl.planning import Snapshot, build_plan
 from mahjong_rl.recovery import Models, read_commit, validate_optimizer
@@ -268,6 +274,10 @@ def test_bucketed_evaluation_matches_unbucketed_metrics(bc_checkpoint: Path) -> 
 def test_config_rejects_invalid_v1_and_cpu_perf_options(
     tmp_path: Path, bc_checkpoint: Path
 ) -> None:
+    cfg = TrainConfig(device="cpu", packed_attention=False)
+    assert TrainConfig.from_dict(cfg.to_dict()).packed_attention is False
+    with pytest.raises(ValueError, match="packed_attention"):
+        replace(cfg, packed_attention=1)
     with pytest.raises(ValueError, match="CUDA"):
         TrainConfig(device="cpu", amp=True)
     with pytest.raises(ValueError, match="CUDA"):
@@ -318,9 +328,11 @@ def test_cuda_amp_and_cuda_graph_parity_and_padding_mask_invariance(cuda) -> Non
         # is still outstanding. Each result must belong to its own replay.
         first = learner.submit_select(requests)
         critic.value_head.out.bias.add_(1.0)
+        learner.joint_runner.refresh_learner()
         second = learner.submit_select(requests)
         results = [learner.finish_select(first)]
         critic.value_head.out.bias.add_(1.0)
+        learner.joint_runner.refresh_learner()
         third = learner.submit_select(requests)
         results.extend([learner.finish_select(second), learner.finish_select(third)])
 
@@ -389,7 +401,9 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
     targets = training.prepare_targets(out, 1, cfg)
     opt_rt = OptimizeRuntime(models, cfg)
     eval_metrics = opt_rt._evaluate(
-        OptimizeBatches(targets, cfg, ppo=True, adapter=opt_rt.adapter)
+        OptimizeBatches(
+            targets, cfg, ppo=True, adapter=opt_rt.adapter, packed=opt_rt.packed
+        )
     )
     assert eval_metrics["clipping_fraction"] == 0.0
     assert abs(eval_metrics["approx_old_new_kl"]) < 1e-4
@@ -643,6 +657,184 @@ def test_cuda_rotating_snapshots_and_invalid_graph_outputs(cuda) -> None:
     with torch.no_grad():
         actor.candidate_decoder.logit_head.bias.zero_()
         critic.value_head.out.bias.fill_(float("nan"))
+    learner.joint_runner.refresh_learner()
     pending = learner.submit_select(requests)
     with pytest.raises(ValueError, match="Critic values must be finite"):
         learner.finish_select(pending)
+
+
+def test_cuda_packed_optimize_matches_padded_updates_and_diagnostics(cuda) -> None:
+    cfg = TrainConfig(
+        device="cuda:0",
+        games_per_iteration=4,
+        mode_weights=(100, 0, 0),
+        concurrent_games=4,
+        batch_size=16,
+        epochs=2,
+        minibatch_size=32,
+        kl_coef=0.02,
+        entropy_coef=0.002,
+        max_history_len=None,
+        amp=False,
+        length_bucketing=True,
+    )
+    device = torch.device("cuda:0")
+    actor_base = build_policy(SMALL_V2, seed=41)
+    models_pack = Models.create(actor_base, cfg)
+    models_pad = Models.create(build_policy(SMALL_V2, seed=41), cfg)
+
+    plan, _, _ = build_plan(
+        cfg, "packed-parity", 1, 0, {"2N2P": 0, "2N2T": 0}, (), random.Random(7)
+    )
+    learner = LearnerSelector(
+        models_pack.actor,
+        models_pack.critic,
+        device,
+        torch.Generator(device=device).manual_seed(7),
+        1,
+        amp=False,
+    )
+    collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
+
+    opt_pack = OptimizeRuntime(models_pack, cfg)
+    if not opt_pack.packed:
+        pytest.skip("requires CUTLASS variable-length attention")
+    cfg_pad = replace(cfg, packed_attention=False)
+    opt_pad = OptimizeRuntime(models_pad, cfg_pad)
+    assert not opt_pad.packed
+
+    diag_pack = opt_pack.optimize(
+        collected, 1, torch.Generator().manual_seed(13), ppo_step=0
+    )
+    diag_pad = opt_pad.optimize(
+        collected, 1, torch.Generator().manual_seed(13), ppo_step=0
+    )
+
+    for key in (
+        "actor_loss",
+        "critic_loss",
+        "reference_kl",
+        "entropy",
+        "explained_variance",
+        "approx_old_new_kl",
+    ):
+        assert diag_pack[key] == pytest.approx(diag_pad[key], abs=1e-4), key
+    for (name, p_pack), (_, p_pad) in zip(
+        models_pack.actor.named_parameters(),
+        models_pad.actor.named_parameters(),
+        strict=True,
+    ):
+        # logit_head.bias is shift-invariant under log_softmax (true grad = 0),
+        # so AdamW's eps=1e-8 can amplify ~1e-8 floating-point sign noise by ~lr/2.
+        tol = 1e-3 if name.endswith("logit_head.bias") else 1e-4
+        torch.testing.assert_close(p_pack, p_pad, atol=tol, rtol=tol)
+    for p_pack, p_pad in zip(
+        models_pack.critic.parameters(),
+        models_pad.critic.parameters(),
+        strict=True,
+    ):
+        torch.testing.assert_close(p_pack, p_pad, atol=1e-4, rtol=1e-4)
+
+
+def test_cuda_packed_forward_gradients_and_partial_graph_replay(cuda) -> None:
+    device = torch.device("cuda:0")
+    env = mahjong_eval.Env(encoding_version=2)
+    opening = env.reset(7)
+    assert len(opening.history) == 0
+    decisions = [opening]
+    d = opening
+    while not isinstance(d, mahjong_eval.Terminal) and len(decisions) < 6:
+        d = env.step(d.decision_id, 0)
+        if not isinstance(d, mahjong_eval.Terminal) and d.candidate_count > 1:
+            decisions.append(d)
+
+    actor = build_policy(SMALL_V2, seed=53).to(device).eval()
+    critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
+    runner = CUDAGraphV2Runner(actor, critic=critic, amp=True, device=device)
+    adapter = V2Adapter()
+    gen = torch.Generator(device=device).manual_seed(9)
+
+    if not can_use_packed_attention(device, SMALL_V2, torch.float32):
+        pytest.skip("requires CUTLASS variable-length attention")
+    # Compare the production table gathers on empty and shuffled mixed histories.
+    table = PrepackedV2Table(decisions, adapter, device)
+    for rows in ([0], [5, 0, 3, 1]):
+        positions = torch.tensor(rows)
+        padded, _, _ = table.gather(positions)
+        packed, _, _ = table.gather_packed(positions)
+        for model in (actor, critic):
+            expected = model(padded, validate=False)
+            actual = model(packed, validate=False)
+            if model is actor:
+                expected, actual = expected[padded.mask], actual[packed.mask]
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+            params = tuple(model.parameters())
+            grad = torch.autograd.grad(actual.square().mean(), params)
+            reference = torch.autograd.grad(expected.square().mean(), params)
+            for a, b in zip(grad, reference, strict=True):
+                torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
+
+    # Reuse a partial bucket with a different ordering and empty opening history.
+    if not runner._supports_packed:
+        pytest.skip("requires FP16 varlen attention")
+    for subset in ([opening], decisions, decisions[::-1], decisions[:5]):
+        pending = runner.submit(subset, adapter, gen, pipelined=True)
+        assert pending is not None
+        indices, pair = pending.finish()
+        staged = pending.staging.inputs
+        slots = staged.candidate_slot_indices
+        assert slots.unique().numel() == slots.numel()
+        end = int(staged.cu_seqlens_c[-1])
+        assert (slots[end:] >= staged.mask.numel()).all()
+        used = sum(len(d.history) for d in subset)
+        assert not staged.history_pos[used:].any()
+        assert not staged.history_recency[used:].any()
+        assert not staged.history_lengths[len(subset) :].any()
+        assert not staged.tiles[len(subset) :].any()
+        assert not staged.global_features[len(subset) :].any()
+        assert pair is not None
+        log_probs, values = pair
+        inp = adapter.pad_decisions(subset).to(device)
+        with torch.no_grad():
+            ref_logs = legal_log_probs(actor, inp, validate=False, amp=True)
+            ref_vals = critic_values(critic, inp, validate=False, amp=True)
+        chosen_t = torch.tensor(indices, device=device)
+        expected_lp = ref_logs.gather(1, chosen_t[:, None]).squeeze(1)
+        torch.testing.assert_close(
+            torch.tensor(log_probs, device=device), expected_lp, atol=3e-3, rtol=3e-3
+        )
+        torch.testing.assert_close(
+            torch.tensor(values, device=device), ref_vals, atol=3e-3, rtol=3e-3
+        )
+
+
+@pytest.mark.parametrize(
+    "op", ["_efficient_attention_forward", "_efficient_attention_backward"]
+)
+def test_varlen_incompatible_abi_falls_back(cuda, monkeypatch, op):
+    device = torch.device("cuda:0")
+    cfg = TrainConfig(device=str(device), amp=True)
+    models = Models.create(build_policy(SMALL_V2, seed=7), cfg)
+
+    def incompatible(*args):
+        raise TypeError("incompatible ABI")
+
+    monkeypatch.setattr(torch.ops.aten, op, incompatible, raising=False)
+    assert not OptimizeRuntime(models, cfg).packed
+    runner = CUDAGraphV2Runner(models.actor, amp=True, device=device)
+    assert not runner._supports_packed
+    d = mahjong_eval.Env(encoding_version=2).reset(7)
+    pending = runner.submit(
+        [d], V2Adapter(), torch.Generator(device=device), pipelined=True
+    )
+    assert pending is not None
+    assert pending.finish()[0][0] in range(d.candidate_count)
+
+
+def test_packed_opt_out_and_deterministic_mode(cuda):
+    device = torch.device("cuda:0")
+    actor = build_policy(SMALL_V2, seed=7).to(device)
+    runner = CUDAGraphV2Runner(actor, amp=True, device=device, packed_attention=False)
+    assert not runner._supports_packed
+    torch.use_deterministic_algorithms(True)
+    assert not can_use_packed_attention(device, SMALL_V2, torch.float16)

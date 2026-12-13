@@ -110,6 +110,11 @@ def test_candidate_permutation_and_exchange_multiplicity(snapshots):
     torch.testing.assert_close(scores[0], scores[1])
     assert not torch.isclose(scores[0], scores[2])
 
+    # An invalid action id must not alias the first row of the tile-count table.
+    batch.candidates[0, 0, CANDIDATE_FIELDS["kind"]] = VOCABS["action_kind"].size
+    with pytest.raises(IndexError):
+        policy(batch)
+
 
 @torch.no_grad()
 def test_padding_is_inert_but_history_order_matters(snapshots):
@@ -289,3 +294,55 @@ def test_self_attention_matches_separate_projections_and_gradients():
     grads_sep = torch.autograd.grad(out_sep.square().mean(), (h_cross, *params))
     for a, b in zip(grads_fused, grads_sep, strict=True):
         torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)
+
+
+def test_critic_pooled_only_final_layer_matches_full_encoder_and_gradients(snapshots):
+    policy = build_policy(SMALL, seed=23).eval()
+    critic = MahjongValueNetwork.from_policy(policy).eval()
+    batch = pad_decision_inputs_v2(snapshots)
+
+    full_state = critic.state_encoder(batch, pooled_only=False)
+    pooled_state = critic.state_encoder(batch, pooled_only=True)
+    val_full = critic.value_head(full_state)
+    val_pooled = critic.value_head(pooled_state)
+    torch.testing.assert_close(val_pooled, val_full, atol=1e-6, rtol=1e-6)
+
+    params = tuple(critic.parameters())
+    g_full = torch.autograd.grad(val_full.square().mean(), params)
+    g_pooled = torch.autograd.grad(val_pooled.square().mean(), params)
+    for a, b in zip(g_pooled, g_full, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)
+
+
+def test_history_temporal_cache_matches_sinusoidal_formula_including_long_and_gapped():
+    from mahjong_bc.transformer import _HistoryTemporalEncoding, _sinusoidal_table
+
+    enc = _HistoryTemporalEncoding(32)
+    for h_len in (0, 5, 300):
+        mask = torch.ones(2, h_len, dtype=torch.bool)
+        if h_len >= 5:
+            # Non-contiguous valid slots must produce identical pos/recency.
+            mask[0, 1] = False
+            mask[1, 3:] = False
+        out_train = enc(mask, dtype=torch.float32)
+        with torch.no_grad():
+            out_eval = enc(mask, dtype=torch.float32)
+
+        valid_int = mask.long()
+        pos = (valid_int.cumsum(dim=1) - 1).clamp(min=0)
+        total = valid_int.sum(dim=1, keepdim=True)
+        rec = (total - 1 - pos).clamp(min=0)
+        raw = torch.cat(
+            (
+                _sinusoidal_table(pos, 16, torch.float32),
+                _sinusoidal_table(rec, 16, torch.float32),
+            ),
+            dim=-1,
+        )
+        expected = enc.proj(raw)
+        torch.testing.assert_close(out_train, expected, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(out_eval, expected, atol=1e-6, rtol=1e-6)
+        if h_len == 0:
+            # Even empty history must keep proj.weight in the autograd graph.
+            grad = torch.autograd.grad(out_train.sum(), (enc.proj.weight,))[0]
+            assert torch.equal(grad, torch.zeros_like(enc.proj.weight))

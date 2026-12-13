@@ -29,9 +29,10 @@ from mahjong_bc.encoding_v2 import (
     DecisionInputsV2,
     pad_decision_inputs_v2,
 )
+from mahjong_bc.transformer import STATIC_TOKEN_COUNT, PackedDecisionInputsV2
 from torch import Tensor
 
-BatchInputs = DecisionInputs | DecisionInputsV2
+BatchInputs = DecisionInputs | DecisionInputsV2 | PackedDecisionInputsV2
 
 _V2_ACTION_KIND_COL = CANDIDATE_FIELDS["kind"]
 
@@ -437,8 +438,36 @@ class V2Adapter:
         }
 
 
+def _packed_positions(counts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return cumulative lengths, row ids and row-local offsets (also for H=0)."""
+    cu = np.empty(len(counts) + 1, dtype=np.int32)
+    cu[0] = 0
+    np.cumsum(counts, out=cu[1:])
+    rows = np.repeat(np.arange(len(counts), dtype=np.int32), counts)
+    positions = np.arange(len(rows), dtype=np.int32) - cu[rows]
+    return cu, rows, positions
+
+
+def packed_history_layout(counts: np.ndarray):
+    cu, rows, pos = _packed_positions(counts)
+    # [Global, Players, Tiles, History...] per row; temporal offsets are local
+    # to the stored window, not the original history length used by Global.
+    cu += np.arange(len(cu), dtype=np.int32) * STATIC_TOKEN_COUNT
+    static = cu[:-1, None] + np.arange(STATIC_TOKEN_COUNT, dtype=np.int32)
+    history = cu[rows] + STATIC_TOKEN_COUNT + pos
+    recency = counts[rows].astype(np.int32) - 1 - pos
+    return cu, rows, pos, recency, static.ravel(), history
+
+
+def packed_candidate_layout(counts: np.ndarray, width: int):
+    cu, rows, pos = _packed_positions(counts)
+    slots = rows * width + pos
+    mask = np.arange(width) < counts[:, None]
+    return cu, rows, pos, slots, mask
+
+
 class PrepackedV2Table:
-    """Device-resident flat Encoding v2 sample tables with on-device padded gathering."""
+    """Device-resident Encoding v2 tables for padded and packed minibatches."""
 
     def __init__(
         self,
@@ -473,6 +502,7 @@ class PrepackedV2Table:
         self.total_candidates = int(self.candidate_counts.sum())
         counts = np.column_stack((self.history_counts, self.candidate_counts))
         offsets = counts.cumsum(axis=0) - counts
+        self._h_starts, self._c_starts = offsets.T
         self._spans = upload(np.column_stack((offsets, counts)))
 
         # The final row pads every batch, including all-empty histories.
@@ -541,6 +571,65 @@ class PrepackedV2Table:
             candidate_mask=candidate_mask,
         )
         return inputs, idx, candidate_idx
+
+    def gather_packed(
+        self, positions: Tensor
+    ) -> tuple[PackedDecisionInputsV2, Tensor, Tensor | None]:
+        """Gather flat tokens, retaining rectangular indices for aligned PPO logs."""
+        rows = positions.cpu().numpy()
+        h_counts = self.history_counts[rows]
+        cu_t, h_rows, pos, recency, static, history = packed_history_layout(h_counts)
+        h_gather = self._h_starts[rows][h_rows] + pos
+
+        # Batch small host-to-device transfers by index dtype. Empty histories
+        # simply produce empty slices, including in Critic-only warmup.
+        def upload(*arrays: np.ndarray, dtype: np.dtype) -> tuple[Tensor, ...]:
+            merged = np.concatenate(arrays, dtype=dtype)
+            data = torch.from_numpy(merged).to(self.device, non_blocking=True)
+            return data.split([len(a) for a in arrays])
+
+        c_counts = (
+            self.candidate_counts[rows]
+            if self.include_candidates
+            else np.zeros_like(h_counts)
+        )
+        width = int(c_counts.max())
+        cu_c, c_rows, c_pos, slots, mask = packed_candidate_layout(c_counts, width)
+        c_gather = self._c_starts[rows][c_rows] + c_pos
+        aligned = np.full(mask.size, self.total_candidates, dtype=np.int64)
+        aligned[slots] = c_gather
+
+        cu_t, pos, recency, cu_c = upload(cu_t, pos, recency, cu_c, dtype=np.int32)
+        idx, static, history, h_gather, slots, c_gather, aligned = upload(
+            rows, static, history, h_gather, slots, c_gather, aligned, dtype=np.int64
+        )
+        inputs = PackedDecisionInputsV2(
+            tiles=self._tiles.index_select(0, idx),
+            players=self._players.index_select(0, idx),
+            player_scores=self._player_scores.index_select(0, idx),
+            global_features=self._global_features.index_select(0, idx),
+            history_lengths=self._history_lengths.index_select(0, idx),
+            history=self._history.index_select(0, h_gather),
+            history_pos=pos,
+            history_recency=recency,
+            max_history_len=int(h_counts.max()),
+            cu_seqlens_t=cu_t,
+            static_indices=static,
+            history_indices=history,
+            cu_seqlens_pooled=torch.arange(
+                len(rows) + 1, dtype=torch.int32, device=self.device
+            ),
+            candidates=self._candidates.index_select(0, c_gather),
+            cu_seqlens_c=cu_c,
+            max_seqlen_c=width,
+            candidate_mask=torch.from_numpy(mask).to(self.device, non_blocking=True),
+            candidate_slot_indices=slots,
+        )
+        return (
+            inputs,
+            idx,
+            aligned.view(len(rows), width) if self.include_candidates else None,
+        )
 
 
 EncodingAdapter = V1Adapter | V2Adapter

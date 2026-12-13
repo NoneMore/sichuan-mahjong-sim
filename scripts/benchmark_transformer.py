@@ -7,7 +7,7 @@ Tiers:
   - distill:  End-to-end policy distillation iterations (warmup vs steady-state).
   - ppo:      End-to-end Critic warmup + PPO iterations (unprofiled vs profiled).
 
-All workloads use default Transformer Small (d_model=96, layers=6, heads=4,
+Workloads default to Transformer Small (d_model=96, layers=6, heads=4,
 ffn_hidden=256, decoder_layers=1, dropout=0.0), full history (max_history_len=None),
 fixed seeds, and real game-collected inputs.
 """
@@ -15,6 +15,7 @@ fixed seeds, and real game-collected inputs.
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import platform
@@ -30,11 +31,11 @@ import mahjong_eval
 import numpy as np
 import torch
 from mahjong_bc import (
-    MahjongValueNetwork,
     TransformerConfig,
     build_policy,
     pad_decision_inputs_v2,
 )
+from mahjong_bc.config import AnyModelConfig, model_config_from_dict
 from mahjong_eval.execution import GameSpec, execute_games
 from mahjong_eval.records import load_checkpoint_with_identity
 from mahjong_rl import run as rl_run
@@ -51,7 +52,14 @@ from mahjong_rl.distill_collect import (
 from mahjong_rl.distill_config import DistillConfig
 from mahjong_rl.distill_loss import masked_kl_terms
 from mahjong_rl.encoding import V2Adapter, shuffled_minibatches
-from mahjong_rl.model import FiniteChecks, amp_context, critic_values, legal_log_probs
+from mahjong_rl.model import (
+    FiniteChecks,
+    amp_context,
+    build_critic,
+    critic_values,
+    legal_log_probs,
+    rl_model_config,
+)
 from mahjong_rl.profiling import ProfileOptions, gpu_memory_snapshot
 from mahjong_rl.recovery import Models
 
@@ -72,7 +80,9 @@ def _git_rev() -> str:
         return "unknown"
 
 
-def _system_info(device: torch.device) -> dict[str, Any]:
+def _system_info(
+    device: torch.device, model_config: AnyModelConfig | None = None
+) -> dict[str, Any]:
     info: dict[str, Any] = {
         "git_rev": _git_rev(),
         "platform": platform.platform(),
@@ -91,10 +101,11 @@ def _system_info(device: torch.device) -> dict[str, Any]:
             "total_memory_mib": round(props.total_memory / (1024**2), 1),
             "multi_processor_count": props.multi_processor_count,
         }
-    actor = build_policy(TransformerConfig(), seed=7)
-    critic = MahjongValueNetwork.from_policy(actor)
+    model_config = model_config or TransformerConfig()
+    actor = build_policy(model_config, seed=7)
+    critic = build_critic(actor)
     info["model"] = {
-        "config": TransformerConfig().to_dict(),
+        "config": model_config.to_dict(),
         "actor_params": sum(p.numel() for p in actor.parameters()),
         "critic_params": sum(p.numel() for p in critic.parameters()),
     }
@@ -511,11 +522,62 @@ def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _kineto_gpu_busy_summary(trace_gz: Path) -> dict[str, Any]:
+    with gzip.open(trace_gz, "rt", encoding="utf-8") as f:
+        events = json.load(f).get("traceEvents", [])
+    # Use the same iteration window for GPU busy time and kernel statistics.
+    iteration = next(
+        ev
+        for ev in events
+        if ev.get("ph") == "X"
+        and ev.get("cat") == "user_annotation"
+        and ev.get("name") == "rl.iteration"
+    )
+    start = iteration["ts"]
+    wall_us = iteration["dur"]
+    end = start + wall_us
+    intervals = []
+    kernel_count = 0
+    kernel_dur_sum = 0.0
+    for ev in events:
+        if ev.get("ph") != "X" or ev.get("cat") not in (
+            "kernel",
+            "gpu_memcpy",
+            "gpu_memset",
+        ):
+            continue
+        left = max(start, ev["ts"])
+        right = min(end, ev["ts"] + ev["dur"])
+        if left >= right:
+            continue
+        intervals.append((left, right))
+        if ev["cat"] == "kernel":
+            kernel_count += 1
+            kernel_dur_sum += right - left
+
+    busy_us = 0.0
+    covered = start
+    for left, right in sorted(intervals):
+        busy_us += max(0.0, right - max(covered, left))
+        covered = max(covered, right)
+    return {
+        "trace_wall_ms": round(wall_us / 1000.0, 2),
+        "gpu_busy_ms": round(busy_us / 1000.0, 2),
+        "gpu_busy_pct": round(100.0 * busy_us / wall_us, 2) if wall_us > 0 else 0.0,
+        "kernel_count": kernel_count,
+        "avg_kernel_us": round(kernel_dur_sum / max(1, kernel_count), 2),
+    }
+
+
 def _steady_summary(
-    iterations: list[dict], stages: tuple[str, ...], rates: dict[str, int]
+    iterations: list[dict],
+    stages: tuple[str, ...],
+    rates: dict[str, int],
+    *,
+    skip: int = 1,
 ):
-    # The first iteration is warmup, never its own steady-state comparison.
-    steady = iterations[1:]
+    # Skip warmup iterations (and any pre-full-pool iterations) for steady-state.
+    steady = iterations[skip:]
     if not steady:
         return None
     summary = {"count": len(steady)}
@@ -609,6 +671,8 @@ def bench_distill(args: argparse.Namespace) -> dict[str, Any]:
 def bench_ppo(args: argparse.Namespace) -> dict[str, Any]:
     device = torch.device(args.device)
     out_dir = Path(args.work_dir).resolve()
+    checkpoint = Path(args.checkpoint).resolve() if args.checkpoint else None
+    model_cfg = None if checkpoint is not None else TransformerConfig()
 
     cfg_dict: dict[str, Any] = {
         "run_seed": args.seed,
@@ -625,44 +689,63 @@ def bench_ppo(args: argparse.Namespace) -> dict[str, Any]:
         "minibatch_size": args.minibatch_size,
         "kl_coef": args.kl_coef,
         "entropy_coef": 0.002,
-        "history_capacity": 4,
-        "publication_interval": 1,
+        "history_capacity": args.history_capacity,
+        "publication_interval": args.publication_interval,
         "max_history_len": None,
     }
     if args.extra_config:
         cfg_dict.update(json.loads(args.extra_config))
     cfg = TrainConfig.from_dict(cfg_dict)
+    # P0 is published before training; subsequent snapshots appear at the end
+    # of each publication iteration, so only the next rollout can use them.
+    full_pool_skip = 1
+    if args.ensure_full_pool:
+        full_pool_skip = max(1, (cfg.history_capacity - 1) * cfg.publication_interval)
+        if cfg.ppo_iterations <= full_pool_skip:
+            raise ValueError(
+                f"--ensure-full-pool requires ppo_iterations > {full_pool_skip} "
+                f"for history_capacity={cfg.history_capacity}, "
+                f"publication_interval={cfg.publication_interval}"
+            )
 
     # 1) Unprofiled run for clean steady-state wall-clock timing
     t0 = perf_counter()
     res_unprof = rl_run.train(
-        None,
+        checkpoint,
         out_dir / "ppo-unprofiled",
         config=cfg,
-        model_config=TransformerConfig(),
+        model_config=model_cfg,
     )
     unprof_wall_s = perf_counter() - t0
+    initial = res_unprof["initial_checkpoint"]
     unprof_perf = res_unprof["performance"]
     ppo_unprof = [p for p in unprof_perf if p["phase"] == "ppo"]
 
     # 2) Profiled run (same config & seed, profiling the last PPO iteration)
     profile_data = None
     prof_overhead_pct = None
+    kineto_summary = None
     if args.with_profile:
         prof_dir = out_dir / "profile"
         last_ord = cfg.warmup_iterations + cfg.ppo_iterations
         res_prof = rl_run.train(
-            None,
+            checkpoint,
             out_dir / "ppo-profiled",
             config=cfg,
-            model_config=TransformerConfig(),
+            model_config=model_cfg,
             profiling=ProfileOptions(
-                prof_dir, skip=last_ord - 1, iterations=1, trace=False
+                prof_dir, skip=last_ord - 1, iterations=1, trace=args.trace
             ),
         )
+        if res_prof["initial_checkpoint"]["sha256"] != initial["sha256"]:
+            raise ValueError(
+                "profiled and unprofiled runs used different initial weights"
+            )
         profile_data = json.loads(
             (prof_dir / f"iteration-{last_ord:06d}.json").read_text(encoding="utf-8")
         )
+        if args.trace and profile_data.get("trace"):
+            kineto_summary = _kineto_gpu_busy_summary(prof_dir / profile_data["trace"])
         unprof_last_s = unprof_perf[-1]["iteration_seconds"]
         prof_last_s = res_prof["performance"][-1]["iteration_seconds"]
         prof_overhead_pct = round(
@@ -671,7 +754,14 @@ def bench_ppo(args: argparse.Namespace) -> dict[str, Any]:
 
     return {
         "suite": "ppo",
-        "system": _system_info(torch.device(cfg.device)),
+        "system": _system_info(
+            torch.device(cfg.device),
+            rl_model_config(model_config_from_dict(initial["model_config"])),
+        ),
+        "checkpoint": str(checkpoint) if checkpoint is not None else None,
+        "checkpoint_sha256": initial["sha256"],
+        "pool_size_at_end": len(res_unprof["pool"]),
+        "steady_skip_ppo_iters": full_pool_skip,
         "config": cfg.to_dict(),
         "unprofiled_wall_seconds": round(unprof_wall_s, 3),
         "profiling_overhead_pct": prof_overhead_pct,
@@ -684,9 +774,11 @@ def bench_ppo(args: argparse.Namespace) -> dict[str, Any]:
                 "optimize_decisions": 1,
                 "iteration_games": 2,
             },
+            skip=full_pool_skip,
         ),
         "unprofiled_iterations": unprof_perf,
         "profile_last_ppo": profile_data,
+        "kineto_summary": kineto_summary,
     }
 
 
@@ -726,13 +818,30 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--extra-config", default="")
     p_distill.add_argument("--iterations", type=int, default=3)
     p_distill.add_argument("--val-games", type=int, default=8)
+    p_ppo.add_argument(
+        "--checkpoint", default=None, help="Optional v2 policy checkpoint"
+    )
     p_ppo.add_argument("--warmup-iters", type=int, default=1)
     p_ppo.add_argument("--ppo-iters", type=int, default=3)
     p_ppo.add_argument("--kl-coef", type=float, default=0.02)
+    p_ppo.add_argument("--history-capacity", type=int, default=4)
+    p_ppo.add_argument("--publication-interval", type=int, default=1)
+    p_ppo.add_argument(
+        "--ensure-full-pool",
+        action="store_true",
+        help="Skip pre-full-pool PPO iterations in steady_ppo_summary",
+    )
     p_ppo.add_argument("--teacher-cache-bytes", type=int, default=0)
     p_ppo.add_argument("--with-profile", action="store_true")
+    p_ppo.add_argument(
+        "--trace",
+        action="store_true",
+        help="Export Kineto trace and GPU-busy summary with --with-profile",
+    )
 
     args = parser.parse_args(argv)
+    if args.suite == "ppo" and args.trace and not args.with_profile:
+        parser.error("--trace requires --with-profile")
     if args.suite == "model" and (args.warmup < 0 or args.iters < 1):
         parser.error("model requires nonnegative warmup and positive iterations")
     if args.out is not None and args.out.exists():

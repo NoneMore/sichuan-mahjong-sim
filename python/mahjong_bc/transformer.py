@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from itertools import pairwise
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -42,6 +44,7 @@ _TOKEN_TYPE_COUNT = 4
 _SCORE_SCALE = 16.0
 _HISTORY_LEN_LOG_NORM = math.log(513.0)
 
+
 def _cols_slice(cols: list[int]) -> slice:
     """Convert a uniformly spaced column list into a zero-copy slice view."""
     if not cols:
@@ -49,7 +52,7 @@ def _cols_slice(cols: list[int]) -> slice:
     if len(cols) == 1:
         return slice(cols[0], cols[0] + 1)
     step = cols[1] - cols[0]
-    if step <= 0 or any(b - a != step for a, b in zip(cols, cols[1:])):
+    if step <= 0 or any(b - a != step for a, b in pairwise(cols)):
         raise ValueError(f"column indices must be uniformly spaced: {cols}")
     return slice(cols[0], cols[-1] + step, step)
 
@@ -66,29 +69,6 @@ _TILE_COUNT_COLS_LIST = [
 ]
 _TILE_COUNT_WIDTH = len(_TILE_COUNT_COLS_LIST)
 _TILE_COUNT_COLS = _cols_slice(_TILE_COUNT_COLS_LIST)
-_TILE_MELD_SEAT_COLS = _cols_slice(
-    [TILE_FIELDS[f"meld_kind_seat_{i}"] for i in range(PLAYER_TOKEN_COUNT)]
-)
-_TILE_BOOL_COLS = _cols_slice(
-    [
-        TILE_FIELDS["is_drawn_tile"],
-        TILE_FIELDS["is_response_tile"],
-        TILE_FIELDS["is_own_missing_suit"],
-    ]
-)
-_TILE_EX_COUNT_COLS = _cols_slice(
-    [
-        TILE_FIELDS["own_exchange_given_count"],
-        TILE_FIELDS["own_exchange_received_count"],
-    ]
-)
-_PLAYER_BOOL_COLS = _cols_slice(
-    [
-        PLAYER_FIELDS["has_won"],
-        PLAYER_FIELDS["pass_locked"],
-        PLAYER_FIELDS["is_response_source"],
-    ]
-)
 _PLAYER_SCALAR_COLS = (
     PLAYER_FIELDS["concealed_count"],
     PLAYER_FIELDS["meld_count"],
@@ -98,12 +78,6 @@ _PLAYER_SCALAR_COLS = (
 _PLAYER_MELD_KIND_COLS = _cols_slice(
     [PLAYER_FIELDS[f"meld_{i}_kind"] for i in range(MELD_SLOT_COUNT)]
 )
-_PLAYER_MELD_TILE_COLS = _cols_slice(
-    [PLAYER_FIELDS[f"meld_{i}_tile"] for i in range(MELD_SLOT_COUNT)]
-)
-_PLAYER_MELD_SRC_COLS = _cols_slice(
-    [PLAYER_FIELDS[f"meld_{i}_source"] for i in range(MELD_SLOT_COUNT)]
-)
 _GLOBAL_SCALAR_COLS = _cols_slice(
     [
         GLOBAL_FIELDS["wall_count"],
@@ -111,36 +85,218 @@ _GLOBAL_SCALAR_COLS = _cols_slice(
         GLOBAL_FIELDS["total_discard_records"],
     ]
 )
-_GLOBAL_TILE_COLS = (
-    GLOBAL_FIELDS["drawn_tile"],
-    GLOBAL_FIELDS["response_tile"],
-    *(GLOBAL_FIELDS[f"own_exchange_given_{i}"] for i in range(MAX_ACTION_TILES)),
-    *(GLOBAL_FIELDS[f"own_exchange_received_{i}"] for i in range(MAX_ACTION_TILES)),
-)
-_HIST_SEAT_COLS = _cols_slice(
-    [HISTORY_FIELDS["actor_seat"], HISTORY_FIELDS["target_seat"]]
-)
-_HIST_BOOL_COLS = _cols_slice(
-    [HISTORY_FIELDS["is_replacement_draw"], HISTORY_FIELDS["after_kong"]]
-)
-_HIST_TILE_COLS = (
-    HISTORY_FIELDS["tile"],
-    *(HISTORY_FIELDS[f"exchange_given_{i}"] for i in range(MAX_ACTION_TILES)),
-    *(HISTORY_FIELDS[f"exchange_received_{i}"] for i in range(MAX_ACTION_TILES)),
-)
-_HIST_MISSING_COLS = _cols_slice(
-    [HISTORY_FIELDS[f"missing_suit_seat_{i}"] for i in range(PLAYER_TOKEN_COUNT)]
-)
 _CAND_TILE_COLS = _cols_slice(
     [CANDIDATE_FIELDS[f"tile_{i}"] for i in range(MAX_ACTION_TILES)]
 )
 _HAS_F_RMS_NORM = hasattr(F, "rms_norm")
 _MELD_KIND_PADDING = VOCABS["meld_kind"].padding
+STATIC_TOKEN_COUNT = 1 + PLAYER_TOKEN_COUNT + TILE_TOKEN_COUNT
+
+
+def can_use_packed_attention(
+    device: torch.device, config: TransformerConfig, dtype: torch.dtype
+) -> bool:
+    """Check CUTLASS support before selecting a layout, never during capture."""
+    if (
+        device.type != "cuda"
+        or torch.version.cuda is None
+        or torch.are_deterministic_algorithms_enabled()
+        or not torch.backends.cuda.mem_efficient_sdp_enabled()
+    ):
+        return False
+    # A dense SDPA capability check doesn't cover the private varlen ABI or
+    # backward dispatch. Exercise both once at runtime construction, without RNG.
+    with (
+        torch.inference_mode(False),
+        torch.enable_grad(),
+        torch.autocast("cuda", enabled=False),
+    ):
+        qkv = torch.zeros(
+            (1, 3, 3, config.heads, config.head_dim),
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        cu = torch.tensor([0, 1, 3], device=device, dtype=torch.int32)
+        try:
+            layout = _PackedAttention(cu, cu, 2, 2)
+            _VarlenEfficientAttention.apply(*qkv.detach().unbind(2), layout)
+            out = _VarlenEfficientAttention.apply(*qkv.unbind(2), layout)
+            torch.autograd.grad(out.sum(), qkv)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class PackedDecisionInputsV2:
+    """Unpadded CUDA batch for variable-length packed Transformer execution."""
+
+    tiles: Tensor  # uint8[B, 27, 26]
+    players: Tensor  # uint8[B, 4, 21]
+    player_scores: Tensor  # int32[B, 4]
+    global_features: Tensor  # uint8[B, 19]
+    history_lengths: Tensor  # int32[B]
+    history: Tensor  # uint8[total_h, 22]
+    history_pos: Tensor  # int32[total_h]
+    history_recency: Tensor  # int32[total_h]
+    max_history_len: int
+    cu_seqlens_t: Tensor  # int32[B + 1]
+    static_indices: Tensor  # int64[B * 32]
+    history_indices: Tensor  # int64[total_h]
+    cu_seqlens_pooled: Tensor  # int32[B + 1], [0, 1, ..., B]
+    candidates: Tensor  # uint8[total_c, 6], empty during Critic warmup
+    cu_seqlens_c: Tensor  # int32[B + 1]
+    max_seqlen_c: int
+    candidate_mask: Tensor  # bool[B, C_max]
+    candidate_slot_indices: Tensor  # int64[total_c]
+
+    @property
+    def max_seqlen_t(self) -> int:
+        return STATIC_TOKEN_COUNT + self.max_history_len
+
+    def to(
+        self, device: torch.device, *, non_blocking: bool = False
+    ) -> PackedDecisionInputsV2:
+        values = {}
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if isinstance(value, Tensor):
+                value = value.to(device, non_blocking=non_blocking)
+            values[field.name] = value
+        return PackedDecisionInputsV2(**values)
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.tiles.shape[0])
+
+    @property
+    def mask(self) -> Tensor:
+        return self.candidate_mask
+
+
+class _PackedAttention(NamedTuple):
+    cu_q: Tensor
+    cu_k: Tensor
+    max_q: int
+    max_k: int
+
+
+class _VarlenEfficientAttention(torch.autograd.Function):
+    """Differentiable CUTLASS varlen attention for dropout-free PPO."""
+
+    @staticmethod
+    def forward(
+        ctx, q: Tensor, k: Tensor, v: Tensor, layout: _PackedAttention
+    ) -> Tensor:
+        need_grad = any(ctx.needs_input_grad[:3])
+        out, logsumexp, seed, offset, _, _ = (
+            torch.ops.aten._efficient_attention_forward(
+                q, k, v, None, *layout, 0.0, 0, need_grad
+            )
+        )
+        if need_grad:
+            ctx.save_for_backward(q, k, v, out, logsumexp, seed, offset)
+            ctx.layout = layout
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        q, k, v, out, logsumexp, seed, offset = ctx.saved_tensors
+        dq, dk, dv, _ = torch.ops.aten._efficient_attention_backward(
+            grad_out.contiguous(),
+            q,
+            k,
+            v,
+            None,
+            out,
+            *ctx.layout,
+            logsumexp,
+            0.0,
+            seed,
+            offset,
+            0,
+            False,
+        )
+        return dq, dk, dv, None
+
+
+class _PackTokens(torch.autograd.Function):
+    """Interleave disjoint static and history tokens with zero-atomic coalesced backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        static_flat: Tensor,
+        history_flat: Tensor,
+        static_indices: Tensor,
+        history_indices: Tensor,
+    ) -> Tensor:
+        out = torch.empty(
+            (static_flat.shape[0] + history_flat.shape[0], static_flat.shape[1]),
+            device=static_flat.device,
+            dtype=static_flat.dtype,
+        )
+        out.index_copy_(0, static_indices, static_flat)
+        out.index_copy_(0, history_indices, history_flat)
+        ctx.save_for_backward(static_indices, history_indices)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        static_indices, history_indices = ctx.saved_tensors
+        return (
+            grad_out.index_select(0, static_indices),
+            grad_out.index_select(0, history_indices),
+            None,
+            None,
+        )
 
 
 def _embedding(name: str, dim: int) -> nn.Embedding:
     vocab = VOCABS[name]
     return nn.Embedding(vocab.size, dim, padding_idx=vocab.padding)
+
+
+class _EmbeddingLookup(nn.Module):
+    """Fuse column lookups without registering aliases of checkpoint parameters."""
+
+    def __init__(self, *groups: tuple[str | nn.Embedding, list[int]]) -> None:
+        super().__init__()
+        columns, mappings, padding = [], [], []
+        # Repeated fields can share a table without changing feature order.
+        # Map each uint8 code independently: an out-of-vocabulary id must not
+        # silently select a row in the next concatenated embedding table.
+        by_table = {}
+        for source, cols in groups:
+            if source not in by_table:
+                if isinstance(source, str):
+                    vocab = VOCABS[source]
+                    size, pad = vocab.size, vocab.padding
+                else:
+                    size, pad = source.num_embeddings, source.padding_idx
+                ids = torch.full((256,), -1, dtype=torch.int32)
+                ids[:size] = torch.arange(size, dtype=torch.int32) + len(padding)
+                by_table[source] = ids
+                padding.extend(i == pad for i in range(size))
+            columns.extend(cols)
+            mappings.extend([by_table[source]] * len(cols))
+        self.register_buffer("columns", torch.tensor(columns), persistent=False)
+        self.register_buffer("ids", torch.stack(mappings, dim=1), persistent=False)
+        self.register_buffer(
+            "padding", torch.tensor(padding)[:, None], persistent=False
+        )
+
+    def forward(self, raw: Tensor, *tables: nn.Embedding) -> Tensor:
+        weights = torch.cat([table.weight for table in tables])
+        if weights.requires_grad:
+            # As in nn.Embedding, padding rows retain their values but get no gradient.
+            weights = torch.where(self.padding, weights.detach(), weights)
+        codes = raw.index_select(-1, self.columns).long()
+        ids = self.ids.gather(0, codes.view(-1, codes.shape[-1])).view_as(codes)
+        return F.embedding(ids, weights)
 
 
 class RMSNorm(nn.Module):
@@ -153,6 +309,13 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         if _HAS_F_RMS_NORM:
+            if x.is_cuda and x.dtype in (torch.float16, torch.bfloat16):
+                # CUDA autocast promotes F.rms_norm to FP32 even though the native
+                # FP16/BF16 CUDA kernel already accumulates variance in FP32.
+                with torch.amp.autocast(x.device.type, enabled=False):
+                    return F.rms_norm(
+                        x, (x.shape[-1],), self.weight.to(dtype=x.dtype), self.eps
+                    )
             return F.rms_norm(
                 x, (x.shape[-1],), self.weight.to(dtype=x.dtype), self.eps
             )
@@ -196,44 +359,36 @@ class MultiHeadAttention(nn.Module):
         query: Tensor,
         context: Tensor,
         *,
-        key_mask: Tensor | None = None,
+        key_mask: Tensor | _PackedAttention | None = None,
     ) -> Tensor:
-        batch, q_len, _ = query.shape
+        # Fuse projections without changing checkpoint parameter names. Both
+        # layouts use [..., sequence, heads, head_dim] until the attention call.
+        head = (self.heads, self.head_dim)
         if query is context:
-            # Fuse Q/K/V into one GEMM for self-attention while keeping separate
-            # q_proj/k_proj/v_proj parameters for checkpoint compatibility.
             weight = torch.cat(
-                (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight), dim=0
+                (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
             )
-            qkv = F.linear(query, weight).view(
-                batch, q_len, 3, self.heads, self.head_dim
-            )
-            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+            q, k, v = F.linear(query, weight).unflatten(-1, (3, *head)).unbind(-3)
         else:
-            kv_len = context.shape[1]
-            q = (
-                self.q_proj(query)
-                .view(batch, q_len, self.heads, self.head_dim)
-                .transpose(1, 2)
-            )
-            k = (
-                self.k_proj(context)
-                .view(batch, kv_len, self.heads, self.head_dim)
-                .transpose(1, 2)
-            )
-            v = (
-                self.v_proj(context)
-                .view(batch, kv_len, self.heads, self.head_dim)
-                .transpose(1, 2)
-            )
+            q = self.q_proj(query).unflatten(-1, head)
+            weight = torch.cat((self.k_proj.weight, self.v_proj.weight))
+            k, v = F.linear(context, weight).unflatten(-1, (2, *head)).unbind(-3)
 
-        attn_mask = None if key_mask is None else key_mask[:, None, None, :]
-        dropout_p = self.dropout if self.training else 0.0
-        out = F.scaled_dot_product_attention(
-            q, k, v, attn_mask=attn_mask, dropout_p=dropout_p
-        )
-        out = out.transpose(1, 2).contiguous().view(batch, q_len, self.d_model)
-        return self.out_proj(out)
+        if isinstance(key_mask, _PackedAttention):
+            if self.training and self.dropout:
+                raise ValueError("packed attention requires dropout-free PPO")
+            out = _VarlenEfficientAttention.apply(
+                q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), key_mask
+            ).squeeze(0)
+        else:
+            out = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attn_mask=None if key_mask is None else key_mask[:, None, None, :],
+                dropout_p=self.dropout if self.training else 0.0,
+            ).transpose(1, 2)
+        return self.out_proj(out.flatten(-2))
 
 
 class TransformerEncoderLayer(nn.Module):
@@ -249,9 +404,24 @@ class TransformerEncoderLayer(nn.Module):
         self.ffn = SwiGLU(config.d_model, config.ffn_hidden, dropout=config.dropout)
         self.dropout = nn.Dropout(config.dropout)
 
-    def forward(self, x: Tensor, token_mask: Tensor) -> Tensor:
-        h = self.norm1(x)
-        x = x + self.dropout(self.self_attn(h, h, key_mask=token_mask))
+    def forward(
+        self,
+        x: Tensor,
+        token_mask: Tensor | _PackedAttention,
+        *,
+        pooled_only: bool = False,
+    ) -> Tensor:
+        memory = self.norm1(x)
+        query = memory
+        if pooled_only:
+            # Only the last Critic query is reduced; all keys and values remain visible.
+            if isinstance(token_mask, _PackedAttention):
+                first = token_mask.cu_k[:-1]
+                x = x.index_select(0, first)
+                query = memory.index_select(0, first)
+            else:
+                x, query = x[:, :1], memory[:, :1]
+        x = x + self.dropout(self.self_attn(query, memory, key_mask=token_mask))
         return x + self.dropout(self.ffn(self.norm2(x)))
 
 
@@ -270,7 +440,7 @@ class CandidateDecoderLayer(nn.Module):
         self.dropout = nn.Dropout(config.dropout)
 
     def forward(
-        self, candidates: Tensor, memory: Tensor, memory_mask: Tensor
+        self, candidates: Tensor, memory: Tensor, memory_mask: Tensor | _PackedAttention
     ) -> Tensor:
         attn_out = self.cross_attn(
             self.norm_q(candidates), self.norm_kv(memory), key_mask=memory_mask
@@ -294,7 +464,7 @@ class SharedDomainEmbeddings(nn.Module):
 
 
 def _sinusoidal_table(positions: Tensor, dim: int, dtype: torch.dtype) -> Tensor:
-    """Compute sinusoidal positional vectors for integer positions ``[B, H]``."""
+    """Compute sinusoidal positional vectors for integer positions."""
 
     half = dim // 2
     if half == 0:
@@ -313,40 +483,78 @@ def _sinusoidal_table(positions: Tensor, dim: int, dtype: torch.dtype) -> Tensor
     return encoded.to(dtype=dtype)
 
 
+_INITIAL_TEMPORAL_CACHE = 256
+
+
 class _HistoryTemporalEncoding(nn.Module):
     """Temporal position encoding applied exclusively to History tokens.
 
     Combines absolute chronological index (from earliest valid event) and
-    recency offset (distance from latest valid event), both derived solely from
-    ``history_mask`` so padding length never alters valid history tokens.
+    recency offset (distance from latest valid event). Both count only valid
+    events in the stored window, regardless of padding or truncation.
     """
+
+    _sin_pos_table: Tensor
+    _sin_rec_table: Tensor
 
     def __init__(self, d_model: int) -> None:
         super().__init__()
         self.d_model = d_model
+        self._dim_pos = d_model // 2
+        self._dim_rec = d_model - self._dim_pos
         self.proj = nn.Linear(d_model, d_model, bias=False)
+        idx = torch.arange(_INITIAL_TEMPORAL_CACHE, dtype=torch.long)
+        self.register_buffer(
+            "_sin_pos_table",
+            _sinusoidal_table(idx, self._dim_pos, torch.float32),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_sin_rec_table",
+            _sinusoidal_table(idx, self._dim_rec, torch.float32),
+            persistent=False,
+        )
+
+    def _sinusoidal_tables(
+        self, length: int, device: torch.device, dtype: torch.dtype
+    ) -> tuple[Tensor, Tensor]:
+        if length <= self._sin_pos_table.shape[0]:
+            pos_t = self._sin_pos_table[:length]
+            rec_t = self._sin_rec_table[:length]
+        else:
+            idx = torch.arange(length, device=device, dtype=torch.long)
+            pos_t = _sinusoidal_table(idx, self._dim_pos, torch.float32)
+            rec_t = _sinusoidal_table(idx, self._dim_rec, torch.float32)
+        return pos_t.to(dtype=dtype), rec_t.to(dtype=dtype)
+
+    def forward_packed(
+        self, pos: Tensor, recency: Tensor, length: int, *, dtype: torch.dtype
+    ) -> Tensor:
+        if not length:
+            return self.proj(
+                torch.empty((*pos.shape, self.d_model), device=pos.device, dtype=dtype)
+            )
+        pos_t, rec_t = self._sinusoidal_tables(length, pos.device, dtype)
+        if not torch.is_grad_enabled():
+            # In inference/eval, pre-projecting the small basis tables skips the
+            # B*H GEMM and cat without triggering embedding_dense_backward.
+            w_pos, w_rec = self.proj.weight.split((self._dim_pos, self._dim_rec), dim=1)
+            return F.embedding(pos, F.linear(pos_t, w_pos)) + F.embedding(
+                recency, F.linear(rec_t, w_rec)
+            )
+        raw = torch.cat((F.embedding(pos, pos_t), F.embedding(recency, rec_t)), dim=-1)
+        return self.proj(raw)
 
     def forward(self, history_mask: Tensor, *, dtype: torch.dtype) -> Tensor:
-        valid_int = history_mask.long()
-        pos = (valid_int.cumsum(dim=1) - 1).clamp(min=0)
+        h_len = history_mask.shape[1]
+        valid_int = history_mask.int()
+        pos = (valid_int.cumsum(dim=1) - 1).clamp_(min=0)
         total = valid_int.sum(dim=1, keepdim=True)
-        recency = (total - 1 - pos).clamp(min=0)
-
-        dim_pos = self.d_model // 2
-        dim_rec = self.d_model - dim_pos
-        raw = torch.cat(
-            (
-                _sinusoidal_table(pos, dim_pos, dtype),
-                _sinusoidal_table(recency, dim_rec, dtype),
-            ),
-            dim=-1,
-        )
-        return self.proj(raw)
+        recency = (total - 1 - pos).clamp_(min=0)
+        return self.forward_packed(pos, recency, h_len, dtype=dtype)
 
 
 class _TileTokenEncoder(nn.Module):
-    _seat_ids: Tensor
-
     def __init__(self, d_sem: int, d_model: int) -> None:
         super().__init__()
         self.rank_emb = nn.Embedding(RANK_COUNT, d_sem)
@@ -355,48 +563,57 @@ class _TileTokenEncoder(nn.Module):
         # tile + suit + rank + seat_melds_agg + 3 bools + 2 exchange counts + 15 scaled counts
         in_dim = 9 * d_sem + _TILE_COUNT_WIDTH
         self.proj = nn.Linear(in_dim, d_model)
-        self.register_buffer(
-            "_seat_ids",
-            torch.arange(PLAYER_TOKEN_COUNT, dtype=torch.int32),
-            persistent=False,
+        self.lookup = _EmbeddingLookup(
+            ("tile", [TILE_FIELDS["tile_id"]]),
+            ("suit", [TILE_FIELDS["suit"]]),
+            (self.rank_emb, [TILE_FIELDS["rank"]]),
+            (
+                "bool",
+                [
+                    TILE_FIELDS["is_drawn_tile"],
+                    TILE_FIELDS["is_response_tile"],
+                    TILE_FIELDS["is_own_missing_suit"],
+                ],
+            ),
+            (
+                self.exchange_count_emb,
+                [
+                    TILE_FIELDS["own_exchange_given_count"],
+                    TILE_FIELDS["own_exchange_received_count"],
+                ],
+            ),
+            (
+                "meld_kind",
+                [TILE_FIELDS[f"meld_kind_seat_{i}"] for i in range(PLAYER_TOKEN_COUNT)],
+            ),
         )
 
     def forward(self, tiles: Tensor, embeddings: SharedDomainEmbeddings) -> Tensor:
-        tile_int = tiles.int()
-        tile_e = embeddings.tile(tile_int[..., TILE_FIELDS["tile_id"]])
-        suit_e = embeddings.suit(tile_int[..., TILE_FIELDS["suit"]])
-        rank_e = self.rank_emb(tile_int[..., TILE_FIELDS["rank"]])
-
-        dtype = tile_e.dtype
+        e_all = self.lookup(
+            tiles,
+            embeddings.tile,
+            embeddings.suit,
+            self.rank_emb,
+            embeddings.bool_code,
+            self.exchange_count_emb,
+            embeddings.meld_kind,
+        )
+        dtype = e_all.dtype
         counts = tiles[..., _TILE_COUNT_COLS].to(dtype=dtype) * (
             1.0 / float(MAX_TILE_COPIES)
         )
 
-        meld_e = embeddings.meld_kind(
-            tile_int[..., _TILE_MELD_SEAT_COLS]
-        )  # [B, 27, 4, d_sem]
-        seat_e = (
-            embeddings.seat(self._seat_ids)
-            .view(1, 1, PLAYER_TOKEN_COUNT, -1)
-            .expand_as(meld_e)
-        )
+        meld_e = e_all[..., 8:, :]
+        seat_e = embeddings.seat.weight[:PLAYER_TOKEN_COUNT].expand_as(meld_e)
         seat_meld_agg = F.silu(
             self.seat_meld_proj(torch.cat((meld_e, seat_e), dim=-1))
         ).sum(dim=-2)
 
-        bool_e = embeddings.bool_code(tile_int[..., _TILE_BOOL_COLS]).flatten(-2)
-        ex_counts_e = self.exchange_count_emb(
-            tile_int[..., _TILE_EX_COUNT_COLS]
-        ).flatten(-2)
-
         features = torch.cat(
             (
-                tile_e,
-                suit_e,
-                rank_e,
+                e_all[..., :3, :].flatten(-2),
                 seat_meld_agg,
-                bool_e,
-                ex_counts_e,
+                e_all[..., 3:8, :].flatten(-2),
                 counts,
             ),
             dim=-1,
@@ -432,6 +649,27 @@ class _PlayerTokenEncoder(nn.Module):
             ),
             persistent=False,
         )
+        self.lookup = _EmbeddingLookup(
+            ("relative_seat", [PLAYER_FIELDS["relative_seat"]]),
+            ("suit", [PLAYER_FIELDS["missing_suit"]]),
+            (
+                "bool",
+                [
+                    PLAYER_FIELDS["has_won"],
+                    PLAYER_FIELDS["pass_locked"],
+                    PLAYER_FIELDS["is_response_source"],
+                ],
+            ),
+            (
+                "meld_kind",
+                [PLAYER_FIELDS[f"meld_{i}_kind"] for i in range(MELD_SLOT_COUNT)],
+            ),
+            ("tile", [PLAYER_FIELDS[f"meld_{i}_tile"] for i in range(MELD_SLOT_COUNT)]),
+            (
+                "relative_seat",
+                [PLAYER_FIELDS[f"meld_{i}_source"] for i in range(MELD_SLOT_COUNT)],
+            ),
+        )
 
     def forward(
         self,
@@ -439,23 +677,23 @@ class _PlayerTokenEncoder(nn.Module):
         player_scores: Tensor,
         embeddings: SharedDomainEmbeddings,
     ) -> Tensor:
-        p_int = players.int()
-        seat_e = embeddings.seat(p_int[..., PLAYER_FIELDS["relative_seat"]])
-        missing_e = embeddings.suit(p_int[..., PLAYER_FIELDS["missing_suit"]])
-        bool_e = embeddings.bool_code(p_int[..., _PLAYER_BOOL_COLS]).flatten(-2)
+        e_all = self.lookup(
+            players,
+            embeddings.seat,
+            embeddings.suit,
+            embeddings.bool_code,
+            embeddings.meld_kind,
+            embeddings.tile,
+        )
+        dtype = e_all.dtype
 
         # Order-invariant aggregation over occupied meld slots (padding slots masked out).
-        m_kinds = p_int[..., _PLAYER_MELD_KIND_COLS]
+        m_kinds = players[..., _PLAYER_MELD_KIND_COLS]
         occupied = (m_kinds != _MELD_KIND_PADDING).unsqueeze(-1)
-        slot_in = torch.cat(
-            (
-                embeddings.meld_kind(m_kinds),
-                embeddings.tile(p_int[..., _PLAYER_MELD_TILE_COLS]),
-                embeddings.seat(p_int[..., _PLAYER_MELD_SRC_COLS]),
-            ),
-            dim=-1,
+        player, kinds, tiles, sources = e_all.split(
+            (5, MELD_SLOT_COUNT, MELD_SLOT_COUNT, MELD_SLOT_COUNT), dim=-2
         )
-        dtype = seat_e.dtype
+        slot_in = torch.cat((kinds, tiles, sources), dim=-1)
         meld_agg = (
             F.silu(self.meld_slot_proj(slot_in)) * occupied.to(dtype=dtype)
         ).sum(dim=-2)
@@ -470,13 +708,12 @@ class _PlayerTokenEncoder(nn.Module):
         )
 
         features = torch.cat(
-            (seat_e, missing_e, bool_e, meld_agg, counts, score_scaled), dim=-1
+            (player.flatten(-2), meld_agg, counts, score_scaled), dim=-1
         )
         return self.proj(features)
 
 
 class _GlobalTokenEncoder(nn.Module):
-    _tile_cols: Tensor
     _scalar_inv: Tensor
 
     def __init__(self, d_sem: int, d_model: int) -> None:
@@ -491,11 +728,6 @@ class _GlobalTokenEncoder(nn.Module):
         in_dim = 13 * d_sem + 4
         self.proj = nn.Linear(in_dim, d_model)
         self.register_buffer(
-            "_tile_cols",
-            torch.tensor(_GLOBAL_TILE_COLS, dtype=torch.long),
-            persistent=False,
-        )
-        self.register_buffer(
             "_scalar_inv",
             torch.tensor(
                 (
@@ -507,6 +739,27 @@ class _GlobalTokenEncoder(nn.Module):
             ),
             persistent=False,
         )
+        self.lookup = _EmbeddingLookup(
+            ("exchange_direction", [GLOBAL_FIELDS["exchange_direction"]]),
+            (self.stage_emb, [GLOBAL_FIELDS["stage"]]),
+            (self.turn_kind_emb, [GLOBAL_FIELDS["turn_kind"]]),
+            ("tile", [GLOBAL_FIELDS["drawn_tile"]]),
+            (self.response_kind_emb, [GLOBAL_FIELDS["response_kind"]]),
+            ("tile", [GLOBAL_FIELDS["response_tile"]]),
+            ("relative_seat", [GLOBAL_FIELDS["response_source"]]),
+            ("bool", [GLOBAL_FIELDS["own_pass_locked"]]),
+            (self.exchange_status_emb, [GLOBAL_FIELDS["own_exchange_status"]]),
+            (self.hist_avail_emb, [GLOBAL_FIELDS["history_availability"]]),
+            (self.draws_avail_emb, [GLOBAL_FIELDS["own_draws_availability"]]),
+            (
+                "tile",
+                [
+                    GLOBAL_FIELDS[f"own_exchange_{direction}_{i}"]
+                    for direction in ("given", "received")
+                    for i in range(MAX_ACTION_TILES)
+                ],
+            ),
+        )
 
     def forward(
         self,
@@ -514,55 +767,35 @@ class _GlobalTokenEncoder(nn.Module):
         history_lengths: Tensor,
         embeddings: SharedDomainEmbeddings,
     ) -> Tensor:
-        g_int = global_features.int()
-        ex_dir_e = embeddings.exchange_dir(
-            g_int[:, GLOBAL_FIELDS["exchange_direction"]]
+        e_all = self.lookup(
+            global_features,
+            embeddings.exchange_dir,
+            self.stage_emb,
+            self.turn_kind_emb,
+            embeddings.tile,
+            self.response_kind_emb,
+            embeddings.seat,
+            embeddings.bool_code,
+            self.exchange_status_emb,
+            self.hist_avail_emb,
+            self.draws_avail_emb,
         )
-        stage_e = self.stage_emb(g_int[:, GLOBAL_FIELDS["stage"]])
-        turn_e = self.turn_kind_emb(g_int[:, GLOBAL_FIELDS["turn_kind"]])
-        resp_kind_e = self.response_kind_emb(g_int[:, GLOBAL_FIELDS["response_kind"]])
-        resp_src_e = embeddings.seat(g_int[:, GLOBAL_FIELDS["response_source"]])
-        pass_lock_e = embeddings.bool_code(g_int[:, GLOBAL_FIELDS["own_pass_locked"]])
-        ex_status_e = self.exchange_status_emb(
-            g_int[:, GLOBAL_FIELDS["own_exchange_status"]]
-        )
-        # Batch all shared tile lookups (drawn, response, and given/received exchange triples).
-        tiles_all = embeddings.tile(g_int[:, self._tile_cols])
-        drawn_e = tiles_all[:, 0]
-        resp_tile_e = tiles_all[:, 1]
-        ex_given_end = 2 + MAX_ACTION_TILES
-        ex_given_e = tiles_all[:, 2:ex_given_end].sum(dim=-2)
-        ex_recv_e = tiles_all[:, ex_given_end:].sum(dim=-2)
-        hist_avail_e = self.hist_avail_emb(
-            g_int[:, GLOBAL_FIELDS["history_availability"]]
-        )
-        draws_avail_e = self.draws_avail_emb(
-            g_int[:, GLOBAL_FIELDS["own_draws_availability"]]
-        )
-
-        dtype = ex_dir_e.dtype
+        dtype = e_all.dtype
+        exchange = e_all[:, 11:].unflatten(1, (2, MAX_ACTION_TILES)).sum(2)
         counts = global_features[:, _GLOBAL_SCALAR_COLS].to(
             dtype=dtype
         ) * self._scalar_inv.to(dtype=dtype)
         hist_len_scaled = (
-            torch.log1p(history_lengths.float()) * (1.0 / _HISTORY_LEN_LOG_NORM)
-        ).to(dtype=dtype).unsqueeze(-1)
+            (torch.log1p(history_lengths.float()) * (1.0 / _HISTORY_LEN_LOG_NORM))
+            .to(dtype=dtype)
+            .unsqueeze(-1)
+        )
 
         features = torch.cat(
             (
-                ex_dir_e,
-                stage_e,
-                turn_e,
-                drawn_e,
-                resp_kind_e,
-                resp_tile_e,
-                resp_src_e,
-                pass_lock_e,
-                ex_status_e,
-                ex_given_e,
-                ex_recv_e,
-                hist_avail_e,
-                draws_avail_e,
+                e_all[:, :9].flatten(-2),
+                exchange.flatten(-2),
+                e_all[:, 9:11].flatten(-2),
                 counts,
                 hist_len_scaled,
             ),
@@ -572,8 +805,6 @@ class _GlobalTokenEncoder(nn.Module):
 
 
 class _HistoryTokenEncoder(nn.Module):
-    _tile_cols: Tensor
-
     def __init__(self, d_sem: int, d_model: int) -> None:
         super().__init__()
         self.kind_emb = _embedding("history_event_kind", d_sem)
@@ -582,10 +813,36 @@ class _HistoryTokenEncoder(nn.Module):
         # 10 scalar fields + 2 exchange multiset sums + 4 per-seat missing suits = 16 * d_sem
         in_dim = 16 * d_sem
         self.proj = nn.Linear(in_dim, d_model)
-        self.register_buffer(
-            "_tile_cols",
-            torch.tensor(_HIST_TILE_COLS, dtype=torch.long),
-            persistent=False,
+        self.lookup = _EmbeddingLookup(
+            (self.kind_emb, [HISTORY_FIELDS["kind"]]),
+            (
+                "relative_seat",
+                [HISTORY_FIELDS["actor_seat"], HISTORY_FIELDS["target_seat"]],
+            ),
+            ("tile", [HISTORY_FIELDS["tile"]]),
+            (
+                "bool",
+                [HISTORY_FIELDS["is_replacement_draw"], HISTORY_FIELDS["after_kong"]],
+            ),
+            ("meld_kind", [HISTORY_FIELDS["meld_kind"]]),
+            (self.win_method_emb, [HISTORY_FIELDS["win_method"]]),
+            (self.win_fan_emb, [HISTORY_FIELDS["win_fan"]]),
+            ("exchange_direction", [HISTORY_FIELDS["exchange_direction"]]),
+            (
+                "tile",
+                [
+                    HISTORY_FIELDS[f"exchange_{direction}_{i}"]
+                    for direction in ("given", "received")
+                    for i in range(MAX_ACTION_TILES)
+                ],
+            ),
+            (
+                "suit",
+                [
+                    HISTORY_FIELDS[f"missing_suit_seat_{i}"]
+                    for i in range(PLAYER_TOKEN_COUNT)
+                ],
+            ),
         )
 
     def forward(
@@ -593,39 +850,23 @@ class _HistoryTokenEncoder(nn.Module):
         history: Tensor,
         embeddings: SharedDomainEmbeddings,
     ) -> Tensor:
-        h_int = history.int()
-        kind_e = self.kind_emb(h_int[..., HISTORY_FIELDS["kind"]])
-        seats_e = embeddings.seat(h_int[..., _HIST_SEAT_COLS]).flatten(-2)
-        tiles_all = embeddings.tile(h_int[..., self._tile_cols])
-        tile_e = tiles_all[..., 0, :]
-        ex_given_end = 1 + MAX_ACTION_TILES
-        ex_given_e = tiles_all[..., 1:ex_given_end, :].sum(dim=-2)
-        ex_recv_e = tiles_all[..., ex_given_end:, :].sum(dim=-2)
-        bools_e = embeddings.bool_code(h_int[..., _HIST_BOOL_COLS]).flatten(-2)
-        meld_e = embeddings.meld_kind(h_int[..., HISTORY_FIELDS["meld_kind"]])
-        win_m_e = self.win_method_emb(h_int[..., HISTORY_FIELDS["win_method"]])
-        win_f_e = self.win_fan_emb(h_int[..., HISTORY_FIELDS["win_fan"]])
-        ex_dir_e = embeddings.exchange_dir(
-            h_int[..., HISTORY_FIELDS["exchange_direction"]]
+        e_all = self.lookup(
+            history,
+            self.kind_emb,
+            embeddings.seat,
+            embeddings.tile,
+            embeddings.bool_code,
+            embeddings.meld_kind,
+            self.win_method_emb,
+            self.win_fan_emb,
+            embeddings.exchange_dir,
+            embeddings.suit,
         )
-        missing_e = embeddings.suit(h_int[..., _HIST_MISSING_COLS]).flatten(-2)
-
-        features = torch.cat(
-            (
-                kind_e,
-                seats_e,
-                tile_e,
-                bools_e,
-                meld_e,
-                win_m_e,
-                win_f_e,
-                ex_dir_e,
-                ex_given_e,
-                ex_recv_e,
-                missing_e,
-            ),
-            dim=-1,
+        events, exchange, missing = e_all.split(
+            (10, 2 * MAX_ACTION_TILES, PLAYER_TOKEN_COUNT), dim=-2
         )
+        exchange = exchange.unflatten(-2, (2, MAX_ACTION_TILES)).sum(-2)
+        features = torch.cat((events, exchange, missing), dim=-2).flatten(-2)
         return self.proj(features)
 
 
@@ -664,7 +905,9 @@ class MahjongStateEncoder(nn.Module):
     def output_dim(self) -> int:
         return self.config.d_model
 
-    def forward(self, inputs: DecisionInputsV2) -> EncodedState:
+    def _embed(
+        self, inputs: DecisionInputsV2 | PackedDecisionInputsV2
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         global_tok = self.global_encoder(
             inputs.global_features, inputs.history_lengths, self.embeddings
         )
@@ -679,25 +922,54 @@ class MahjongStateEncoder(nn.Module):
         # Keep empty history in the graph: even a zero-event window must
         # initialize the same AdamW slots as a fully masked padded batch.
         history = self.history_encoder(inputs.history, self.embeddings)
-        temporal = self.history_temporal(inputs.history_mask, dtype=history.dtype)
+        if isinstance(inputs, PackedDecisionInputsV2):
+            temporal = self.history_temporal.forward_packed(
+                inputs.history_pos,
+                inputs.history_recency,
+                inputs.max_history_len,
+                dtype=history.dtype,
+            )
+        else:
+            temporal = self.history_temporal(inputs.history_mask, dtype=history.dtype)
         history = history + type_weights[_TOKEN_TYPE_HISTORY] + temporal
+        return global_tok, player_tok, tile_tok, history
 
-        # Padded positions are never attention keys. Clear them once at the output.
-        tokens = torch.cat((global_tok, player_tok, tile_tok, history), dim=1)
-        static_mask = torch.ones(
-            (inputs.batch_size, 1 + PLAYER_TOKEN_COUNT + TILE_TOKEN_COUNT),
-            device=tokens.device,
-            dtype=torch.bool,
+    def forward(
+        self, inputs: DecisionInputsV2, *, pooled_only: bool = False
+    ) -> EncodedState:
+        tokens = torch.cat(self._embed(inputs), dim=1)
+        static_mask = inputs.history_mask.new_ones(
+            (inputs.batch_size, STATIC_TOKEN_COUNT)
         )
         token_mask = torch.cat((static_mask, inputs.history_mask), dim=1)
-
         for layer in self.layers:
-            tokens = layer(tokens, token_mask)
+            tokens = layer(
+                tokens, token_mask, pooled_only=pooled_only and layer is self.layers[-1]
+            )
         tokens = self.final_norm(tokens)
-        tokens = tokens.masked_fill(~token_mask.unsqueeze(-1), 0.0)
-        return EncodedState(
-            tokens=tokens, token_mask=token_mask, pooled=tokens[:, 0, :]
+        if pooled_only:
+            token_mask = token_mask[:, :1]
+        else:
+            # Padded positions are never attention keys. Clear them once at the output.
+            tokens = tokens.masked_fill(~token_mask.unsqueeze(-1), 0.0)
+        return EncodedState(tokens=tokens, token_mask=token_mask, pooled=tokens[:, 0])
+
+    def forward_packed(
+        self, inputs: PackedDecisionInputsV2, *, pooled_only: bool = False
+    ) -> Tensor:
+        global_tok, players, tiles, history = self._embed(inputs)
+        static = torch.cat((global_tok, players, tiles), dim=1).flatten(0, 1)
+        tokens = _PackTokens.apply(
+            static, history, inputs.static_indices, inputs.history_indices
         )
+        cu, width = inputs.cu_seqlens_t, inputs.max_seqlen_t
+        layout = _PackedAttention(cu, cu, width, width)
+        for layer in self.layers:
+            pool = pooled_only and layer is self.layers[-1]
+            if pool:
+                layout = _PackedAttention(inputs.cu_seqlens_pooled, cu, 1, width)
+            tokens = layer(tokens, layout, pooled_only=pool)
+        return self.final_norm(tokens)
 
 
 class CandidateCrossAttentionDecoder(nn.Module):
@@ -722,44 +994,50 @@ class CandidateCrossAttentionDecoder(nn.Module):
         )
         self.final_norm = RMSNorm(config.d_model, eps=config.norm_eps)
         self.logit_head = nn.Linear(config.d_model, 1)
+        self.lookup = _EmbeddingLookup(
+            (self.action_kind_emb, [CANDIDATE_FIELDS["kind"]]),
+            (self.tile_count_emb, [CANDIDATE_FIELDS["tile_count"]]),
+            ("suit", [CANDIDATE_FIELDS["suit"]]),
+            ("tile", [CANDIDATE_FIELDS[f"tile_{i}"] for i in range(MAX_ACTION_TILES)]),
+        )
         _init_transformer_module(
             self, residual_scale=1.0 / math.sqrt(2 * config.decoder_layers)
         )
 
-    def encode_candidates(
-        self,
-        candidates: Tensor,
-        candidate_mask: Tensor,
-        embeddings: SharedDomainEmbeddings,
+    def _encode_candidate_features(
+        self, candidates: Tensor, embeddings: SharedDomainEmbeddings
     ) -> Tensor:
-        c_int = candidates.int()
-        kind_e = self.action_kind_emb(c_int[..., CANDIDATE_FIELDS["kind"]])
-        tile_ids = c_int[..., _CAND_TILE_COLS]
+        e_all = self.lookup(
+            candidates,
+            self.action_kind_emb,
+            self.tile_count_emb,
+            embeddings.suit,
+            embeddings.tile,
+        )
+        tile_ids = candidates[..., _CAND_TILE_COLS]
         real_tile_mask = (tile_ids < TILE_TOKEN_COUNT).unsqueeze(-1)
-        tile_phi = F.silu(self.tile_param_phi(embeddings.tile(tile_ids)))
-        # Order-invariant multiset sum over real tile parameters (0, 1, or 3 tiles).
+        tile_phi = F.silu(self.tile_param_phi(e_all[..., 3:, :]))
         tile_multiset = (tile_phi * real_tile_mask.to(dtype=tile_phi.dtype)).sum(dim=-2)
-        count_e = self.tile_count_emb(c_int[..., CANDIDATE_FIELDS["tile_count"]])
-        suit_e = embeddings.suit(c_int[..., CANDIDATE_FIELDS["suit"]])
-
-        features = torch.cat((kind_e, tile_multiset, count_e, suit_e), dim=-1)
-        queries = self.candidate_proj(features)
-        return queries.masked_fill(~candidate_mask.unsqueeze(-1), 0.0)
+        features = torch.cat(
+            (e_all[..., 0, :], tile_multiset, e_all[..., 1, :], e_all[..., 2, :]),
+            dim=-1,
+        )
+        return self.candidate_proj(features)
 
     def forward(
         self,
         candidates: Tensor,
-        candidate_mask: Tensor,
-        encoded_state: EncodedState,
+        candidate_mask: Tensor | None,
+        memory: Tensor,
+        memory_mask: Tensor | _PackedAttention,
         embeddings: SharedDomainEmbeddings,
     ) -> Tensor:
-        queries = self.encode_candidates(candidates, candidate_mask, embeddings)
-        memory = encoded_state.tokens
-        memory_mask = encoded_state.token_mask
+        queries = self._encode_candidate_features(candidates, embeddings)
         for layer in self.layers:
             queries = layer(queries, memory, memory_mask)
         queries = self.final_norm(queries)
-        queries = queries.masked_fill(~candidate_mask.unsqueeze(-1), 0.0)
+        if candidate_mask is not None:
+            queries = queries.masked_fill(~candidate_mask.unsqueeze(-1), 0.0)
         return self.logit_head(queries).squeeze(-1)
 
 
@@ -825,10 +1103,17 @@ class MahjongValueNetwork(nn.Module):
         return ENCODING_V2_VERSION
 
     def forward(
-        self, inputs: DecisionInputsV2, *, validate: bool = True
+        self,
+        inputs: DecisionInputsV2 | PackedDecisionInputsV2,
+        *,
+        validate: bool = True,
     ) -> Tensor:
+        if isinstance(inputs, PackedDecisionInputsV2):
+            return self.value_head(
+                self.state_encoder.forward_packed(inputs, pooled_only=True)
+            )
         validate_decision_inputs_v2(inputs, check_values=validate)
-        encoded = self.state_encoder(inputs)
+        encoded = self.state_encoder(inputs, pooled_only=True)
         return self.value_head(encoded)
 
 
@@ -874,20 +1159,49 @@ class MahjongTransformerPolicy(nn.Module):
         return self.candidate_decoder(
             candidates,
             candidate_mask,
-            encoded_state,
+            encoded_state.tokens,
+            encoded_state.token_mask,
             self.state_encoder.embeddings,
         )
 
     def score(
-        self, inputs: DecisionInputsV2, *, validate: bool = True
+        self,
+        inputs: DecisionInputsV2 | PackedDecisionInputsV2,
+        *,
+        validate: bool = True,
     ) -> Tensor:
         """Return one logit per candidate position ``[B, C]``."""
 
+        if isinstance(inputs, PackedDecisionInputsV2):
+            memory = self.state_encoder.forward_packed(inputs)
+            layout = _PackedAttention(
+                inputs.cu_seqlens_c,
+                inputs.cu_seqlens_t,
+                inputs.max_seqlen_c,
+                inputs.max_seqlen_t,
+            )
+            flat_logits = self.candidate_decoder(
+                inputs.candidates, None, memory, layout, self.state_encoder.embeddings
+            )
+            batch_size = inputs.batch_size
+            slots = batch_size * inputs.max_seqlen_c
+            # Graph tails get distinct scratch slots, never duplicate writes.
+            out = torch.zeros(
+                (slots + flat_logits.numel(),),
+                device=flat_logits.device,
+                dtype=flat_logits.dtype,
+            )
+            return out.index_copy_(0, inputs.candidate_slot_indices, flat_logits)[
+                :slots
+            ].view(batch_size, inputs.max_seqlen_c)
         encoded = self.encode_state(inputs, validate=validate)
         return self.score_encoded(encoded, inputs.candidates, inputs.candidate_mask)
 
     def forward(
-        self, inputs: DecisionInputsV2, *, validate: bool = True
+        self,
+        inputs: DecisionInputsV2 | PackedDecisionInputsV2,
+        *,
+        validate: bool = True,
     ) -> Tensor:
         return self.score(inputs, validate=validate)
 

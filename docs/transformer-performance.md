@@ -1,10 +1,11 @@
 # Transformer Training Performance Benchmark & Optimization
 
 The three tiers separate model execution, simulation and data movement, and
-end-to-end training. The measurements below are **historical RTX 2070 results**
-reported in PR #68 (`119ce33`), relative to `38a3779`. They predate the
-single-tail minibatch planner, pre-backward AMP checks and benchmark changes
-below. Re-measure before using them to size a run; no T4 timings were collected.
+end-to-end training. The first measurements are historical RTX 2070 results
+from PR #68 (`119ce33`) relative to `38a3779`. They predate the single-tail
+minibatch planner and pre-backward AMP checks. The packed PPO comparison below
+uses a different baseline and workload. Neither is a sizing guarantee for
+other hardware; no T4 timings were collected.
 
 ## Environment & Model
 
@@ -27,7 +28,8 @@ with seed 7 by default. Install the [RL dependencies](../rl/README.md) first.
 Model, pipeline and distillation need a local Encoding v1 policy checkpoint.
 The default `artifacts/rl-baseline-v2/models/seed-7.pt` is not in Git; pass
 `--teacher PATH` **before** the subcommand to use another. Reports include
-the checkpoint hash, arguments and revision. PPO starts from random weights.
+the checkpoint hash, arguments and revision. PPO starts from random weights
+unless given `--checkpoint` after the `ppo` subcommand.
 Use a new or empty `--work-dir` and a fresh `--out FILE` for each run.
 
 ```sh
@@ -48,12 +50,14 @@ python scripts/benchmark_transformer.py distill --work-dir runs/bench-distill \
   --concurrent-games 128 --batch-size 128 --minibatch-size 256 --epochs 2 \
   --extra-config '{"amp":true,"length_bucketing":true}'
 
-# Tier 3: End-to-end PPO (unprofiled steady-state + last-iteration profiling overhead)
+# Tier 3: End-to-end PPO (real checkpoint, 8-snapshot full pool, unprofiled + Kineto trace)
 python scripts/benchmark_transformer.py ppo --work-dir runs/bench-ppo \
-  --warmup-iters 1 --ppo-iters 3 --games-per-iter 128 \
+  --checkpoint artifacts/distill-v2-p704-100k/models/student-v2-best.pt \
+  --warmup-iters 1 --ppo-iters 10 --games-per-iter 128 \
   --concurrent-games 128 --batch-size 128 --minibatch-size 256 --epochs 2 \
-  --kl-coef 0.0 --with-profile \
-  --extra-config '{"amp":true,"length_bucketing":true,"cuda_graphs":true,"history_capacity":8}'
+  --history-capacity 8 --publication-interval 1 --ensure-full-pool \
+  --kl-coef 0.02 --with-profile --trace \
+  --extra-config '{"amp":true,"length_bucketing":true,"cuda_graphs":true}'
 ```
 
 For a paired comparison, fix the checkpoint, seed, game and minibatch counts,
@@ -62,6 +66,10 @@ study. Model timings use synchronized, full batches and synthetic PPO targets;
 the pipeline skips batch sizes and concurrency levels larger than the workload.
 Training summaries omit the first distillation or PPO iteration, in addition to
 any critic-only warmup. A single iteration has no steady-state summary.
+With `--ensure-full-pool`, only rollouts starting with a full snapshot pool
+count. P0 occupies the first slot before training. For capacity 8 and publication
+every iteration, the first eligible rollout is PPO iteration 8. This filters
+the summary; it does not resume a run or force every snapshot to be sampled.
 Distillation iteration timing covers collection, training and validation, not
 checkpoint writes. PPO iteration timing includes its commit. Use the reported
 wall time for the full invocation. `--with-profile` runs PPO twice.
@@ -128,16 +136,25 @@ The rollout path uses explicit CUDA graphs, not `torch.compile`.
   Splitting once preserves the usual number of updates and at most one partial
   batch. Every row is used once per epoch. Only `max_history_len` truncates
   history. Sorting evaluation rows does not change their target alignment.
-- **`cuda_graphs`**: capture the learner Actor and Critic together for native
-  v2 rollout. Oversized batches run eagerly. Historical snapshots share one
-  inference template; external opponents can have different architectures.
-  With AMP, opponent graphs use FP16 copies, not the FP32 checkpoint weights.
-  A round can queue several batches before reading back their choices.
-- PPO and distillation gather padded v2 minibatches from flat device tables.
-  With positive `kl_coef`, PPO computes the frozen reference once per rollout
-  and reuses its candidate-aligned log probabilities across epochs and evaluation.
-  On CUDA those PPO passes batch up to `max(minibatch_size, 512)` rows; reducing
-  the training minibatch below 512 does not reduce that memory requirement.
+- **`cuda_graphs`**: capture the learner Actor and Critic together. With AMP,
+  graphs use FP16 copies, refreshed once per learner rollout. Historical
+  snapshots share a template; external opponents can have different architectures.
+  Oversized batches and new shapes during Kineto tracing run eagerly.
+- **Packed execution**: set `"packed_attention":false` in TrainConfig to disable it
+  for both rollout graphs and Optimize. The default permits it without explicit
+  batch capacities on NVIDIA CUDA. Each runner probes private ATen varlen
+  inference, training and backward before capture. An incompatible probe or
+  PyTorch deterministic mode selects padded execution, as does distillation.
+  Set deterministic mode before construction; a probe is not a guarantee for
+  every shape. Runtime failures after selection are not silently retried.
+  Optimization packs valid events and candidates exactly; graph replay uses
+  buckets of total counts. PPO log probabilities still align with each row's
+  original candidate slots.
+- With positive `kl_coef`, PPO computes the frozen reference once per rollout
+  and reuses its log probabilities across epochs and evaluation. On CUDA these
+  no-grad passes use up to `max(minibatch_size, 1024)` rows when packed (`512`
+  when padded). Lowering the training minibatch below that cap does not reduce
+  this memory requirement.
 - With `kl_coef=0` PPO skips the frozen reference only during training and
   still evaluates `reference_kl`. Changing the coefficient **changes the
   objective**; it is not a transparent performance option.
@@ -183,7 +200,98 @@ so equal minibatch sizes did not guarantee equal optimizer step counts.
   0.1845 and 1.6213. These diagnostics do not measure playing strength.
 
 See [optimization tests](../rl/tests/test_v2_perf_optimizations.py) for padding,
-rollout/recomputation parity, overflow and recovery checks.
+packed varlen parity, rollout/recomputation parity, overflow and recovery checks.
+
+## Packed PPO measurements (RTX 2070)
+
+These historical PR #71 measurements compare `04a8f27` with the original
+optimized implementation, not subsequent review changes. They use the distilled checkpoint
+`artifacts/distill-v2-p704-100k/models/student-v2-best.pt` (Small Transformer,
+`d_model=96, layers=6, heads=4, ffn_hidden=256, decoder_layers=1`), full history
+(`max_history_len=null`), `128` games/iter, `concurrent_games=128`, rollout
+`batch_size=128`, **8-snapshot full pool** (`history_capacity=8`, resumed after
+filling all 8 pool slots), `AMP + Length Bucketing + CUDA Graphs`, `B=256`,
+`epochs=2`, seed 7, `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`.
+
+### Historical comparison (not isolated kernel effects)
+
+| Metric | KL 0 baseline → optimized | KL 0.02 baseline → optimized |
+| --- | ---: | ---: |
+| Fixed-rollout Optimize median (s) | 3.655 → 2.368 | 3.458 → 2.502 |
+| Full-pool iteration mean (s) | 5.734 → 4.302 | 5.504 → 4.184 |
+| Rollout mean (s) | 1.669 → 1.080 | 1.558 → 1.064 |
+| Optimize mean (s) | 3.873 → 2.973 | 3.750 → 2.906 |
+| Peak allocated (MiB) | 1,454.6 → 1,106.2 | 1,395.5 → 1,085.7 |
+
+The E2E series used three baseline and five optimized iterations. Multiple
+changes landed together. Neither the timings nor Kineto's union of kernel,
+copy and memset intervals establishes a bandwidth bottleneck, occupancy or
+per-kernel speedup. No hardware counters were collected.
+
+### Reproducing the review
+
+For each KL coefficient, use the Tier 3 PPO command above with a fresh work
+folder, `--ppo-iters 12` and **without** `--with-profile --trace`. Set
+`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`. The initial student SHA-256 was
+`0ca583579e0169197ddda2e6749811bb1a7a5cf23001b7817311406442084d01`.
+The review compares the mean of PPO iterations 8–12 (full pool) against
+`35cceab` on the same machine, flagging increases above 10%. These short,
+sequential runs include thermal and workload variation, not confidence bounds.
+
+For the fixed-rollout check we used the two **trained** `35cceab` runs above
+(one Critic warmup, twelve PPO iterations; PyTorch 2.14.1+cu126). Run the
+following from the reviewed tree on each local run folder:
+
+```sh
+python scripts/check_ppo_amp.py runs/bench-ppo/ppo-unprofiled --games 32 --repeats 3
+```
+
+This reads model, optimizer and scaler tensors for analysis, **not** a
+cross-revision resume. Each KL uses its own checkpoint and new 4N rollout
+(seed 7, 32 concurrent games). The packed and padded trials within each KL
+reuse identical rows, weights and shuffle order. Timings are synchronized
+Optimize medians after one untimed run per layout, alternating order. They
+include the different evaluation/reference batch caps, not just Attention.
+
+| Fixed rollout | KL 0 | KL 0.02 |
+| --- | ---: | ---: |
+| Eligible rows | 1,550 | 1,544 |
+| Pre-update ratio range | 0.98992–1.01663 | 0.98809–1.01379 |
+| Outside [0.8, 1.2] | 0 | 0 |
+| Max absolute selected log-prob / value error | 0.01649 / 0.000977 | 0.01370 / 0.000611 |
+| Skipped Actor / Critic steps of 14 each (both layouts) | 0 / 0 | 1 / 0 |
+| Optimize s (padded → packed) | 1.092 → 0.846 | 1.111 → 0.860 |
+| Canonical TFLOP per Optimize | 2.856 | 2.902 |
+| Optimize MFU (padded → packed) | 7.57% → 9.76% | 7.56% → 9.76% |
+
+Every chosen action and value was recomputed with gradients enabled before
+updates. On identical minibatches, p99 absolute chosen log-prob differences
+(KL 0 / 0.02) were:
+
+- FP16 graph template vs FP32 weights under AMP, both no-grad: 0.00511 / 0.00543.
+- No-grad split temporal projection vs training projection: 0.00461 / 0.00531.
+- Native vs promoted FP32 RMSNorm during recomputation: 0.00799 / 0.00708.
+  Both production paths use native RMSNorm; this is sensitivity, not a mismatch.
+- Packed vs padded training layout: 0.00062 / 0.00065. Substituting only
+  masked SDPA on padded Q/K/V while keeping packed projections gave zero
+  observed difference in both selected log-probs and values.
+- FP16 template rebatched vs captured behavior: 0.00323 / 0.00356.
+
+These contrasts are not additive. Across both KL settings, packed vs padded
+first-minibatch gradients (scaled backward, then unscaled) had cosine >0.99999
+and maximum absolute component difference 0.000245. After two epochs, parameter
+**deltas** had cosine >0.99996 and max component differences up to 0.000375
+(Actor) and 0.000053 (Critic). Skip counts use attempts minus AdamW step
+increments, not zero gradient norms. This is not bitwise replay, evidence of
+long-run convergence or validation of other GPUs, ABIs or BF16.
+
+**MFU** here means canonical valid-row FLOPs divided by elapsed seconds and
+one fixed RTX 2070 FP16/FP32-accumulation reference (34.56 TFLOP/s at 1,875 MHz).
+Count two FLOPs per linear or attention MAC, full Critic and temporal projections,
+three forwards per training pass, one Actor and Critic evaluation and one
+reference forward even at zero KL. Exclude padding, embeddings, elementwise
+ops and optimizer math. This is a model-work estimate, not executed instructions.
+No E2E MFU is inferred from learner rows alone; opponent work is not covered.
 
 ## Example configuration fragments
 

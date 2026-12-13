@@ -102,6 +102,7 @@ class RolloutRuntime:
         candidate_batch_capacity: int | None = None,
         amp: bool = False,
         cuda_graphs: bool = False,
+        packed_attention: bool = True,
     ) -> None:
         self.actor = actor
         self.device = device
@@ -111,6 +112,7 @@ class RolloutRuntime:
         self._history_batch_capacity = history_batch_capacity
         self._candidate_batch_capacity = candidate_batch_capacity
         self._amp = amp
+        self._packed_attention = packed_attention
         self._snapshot_graph = (
             self._opponent_graph(frozen(actor)) if cuda_graphs else None
         )
@@ -121,7 +123,9 @@ class RolloutRuntime:
         # The inference template does not recast weights on every replay.
         if self._amp:
             actor.half()
-        return CUDAGraphV2Runner(actor, amp=False, device=self.device)
+        return CUDAGraphV2Runner(
+            actor, amp=False, device=self.device, packed_attention=self._packed_attention
+        )
 
     def _make_selector(
         self,
