@@ -9,13 +9,13 @@ from typing import TYPE_CHECKING
 
 import torch
 from mahjong_bc.encoding_v2 import DecisionInputsV2
-from mahjong_bc.transformer import PackedDecisionInputsV2
+from mahjong_bc.transformer import PackedDecisionInputsV2, can_use_packed_attention
 from torch import Tensor
 from torch.nn import functional as F
 
 from . import training
 from ._optimize_batches import OptimizeBatches, PolicyBatch
-from .encoding import adapter_for_encoding, shuffled_minibatches
+from .encoding import V2Adapter, adapter_for_encoding, shuffled_minibatches
 from .model import FiniteChecks, critic_values, legal_log_probs
 
 if TYPE_CHECKING:
@@ -36,6 +36,17 @@ class OptimizeRuntime:
             max_history_len=config.max_history_len,
             history_batch_capacity=config.history_batch_capacity,
             candidate_batch_capacity=config.candidate_batch_capacity,
+        )
+
+        self.packed = (
+            isinstance(self.adapter, V2Adapter)
+            and config.history_batch_capacity is None
+            and config.candidate_batch_capacity is None
+            and can_use_packed_attention(
+                torch.device(config.device),
+                models.actor.config,
+                torch.float16 if config.amp else torch.float32,
+            )
         )
 
     @contextmanager
@@ -231,7 +242,9 @@ class OptimizeRuntime:
             targets = training.prepare_targets(rollout, version, config)
         rows = len(targets.rows)
         with section("collate"):
-            batches = OptimizeBatches(targets, config, ppo=ppo, adapter=self.adapter)
+            batches = OptimizeBatches(
+                targets, config, ppo=ppo, adapter=self.adapter, packed=self.packed
+            )
         if ppo and config.kl_coef > 0.0 and batches.table is not None:
             with actor_section("reference"):
                 self._precompute_reference_logs(batches)
@@ -260,26 +273,19 @@ class OptimizeRuntime:
                     size = len(positions)
                     with section("collate"):
                         batch = batches.batch(positions, training=True)
-                    if profiler is not None:
-                        if isinstance(batch.critic_inputs, DecisionInputsV2):
-                            profiler.padded_history_events += (
-                                batch.critic_inputs.history_mask.numel()
-                            )
-                        elif isinstance(batch.critic_inputs, PackedDecisionInputsV2):
-                            profiler.padded_history_events += int(
-                                batch.critic_inputs.history.shape[0]
-                            )
+                    if profiler is not None and isinstance(
+                        batch.critic_inputs, (DecisionInputsV2, PackedDecisionInputsV2)
+                    ):
+                        history = batch.critic_inputs.history
+                        profiler.padded_history_events += (
+                            history.numel() // history.shape[-1]
+                        )
                     if batch.policy is not None:
                         if profiler is not None:
-                            if isinstance(batch.policy.inputs, PackedDecisionInputsV2):
-                                assert batch.policy.inputs.candidates is not None
-                                profiler.padded_candidates += int(
-                                    batch.policy.inputs.candidates.shape[0]
-                                )
-                            else:
-                                profiler.padded_candidates += (
-                                    batch.policy.inputs.mask.numel()
-                                )
+                            candidates = batch.policy.inputs.candidates
+                            profiler.padded_candidates += (
+                                candidates.numel() // candidates.shape[-1]
+                            )
                         assert entropy_coef is not None
                         with actor_section("update"):
                             checks = FiniteChecks()

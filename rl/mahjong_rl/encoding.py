@@ -29,7 +29,7 @@ from mahjong_bc.encoding_v2 import (
     DecisionInputsV2,
     pad_decision_inputs_v2,
 )
-from mahjong_bc.transformer import PackedDecisionInputsV2
+from mahjong_bc.transformer import STATIC_TOKEN_COUNT, PackedDecisionInputsV2
 from torch import Tensor
 
 BatchInputs = DecisionInputs | DecisionInputsV2 | PackedDecisionInputsV2
@@ -438,8 +438,36 @@ class V2Adapter:
         }
 
 
+def _packed_positions(counts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return cumulative lengths, row ids and row-local offsets (also for H=0)."""
+    cu = np.empty(len(counts) + 1, dtype=np.int32)
+    cu[0] = 0
+    np.cumsum(counts, out=cu[1:])
+    rows = np.repeat(np.arange(len(counts), dtype=np.int32), counts)
+    positions = np.arange(len(rows), dtype=np.int32) - cu[rows]
+    return cu, rows, positions
+
+
+def packed_history_layout(counts: np.ndarray):
+    cu, rows, pos = _packed_positions(counts)
+    # [Global, Players, Tiles, History...] per row; temporal offsets are local
+    # to the stored window, not the original history length used by Global.
+    cu += np.arange(len(cu), dtype=np.int32) * STATIC_TOKEN_COUNT
+    static = cu[:-1, None] + np.arange(STATIC_TOKEN_COUNT, dtype=np.int32)
+    history = cu[rows] + STATIC_TOKEN_COUNT + pos
+    recency = counts[rows].astype(np.int32) - 1 - pos
+    return cu, rows, pos, recency, static.ravel(), history
+
+
+def packed_candidate_layout(counts: np.ndarray, width: int):
+    cu, rows, pos = _packed_positions(counts)
+    slots = rows * width + pos
+    mask = np.arange(width) < counts[:, None]
+    return cu, rows, pos, slots, mask
+
+
 class PrepackedV2Table:
-    """Device-resident flat Encoding v2 sample tables with on-device padded gathering."""
+    """Device-resident Encoding v2 tables for padded and packed minibatches."""
 
     def __init__(
         self,
@@ -474,8 +502,7 @@ class PrepackedV2Table:
         self.total_candidates = int(self.candidate_counts.sum())
         counts = np.column_stack((self.history_counts, self.candidate_counts))
         offsets = counts.cumsum(axis=0) - counts
-        self._h_starts_np = offsets[:, 0].astype(np.int64)
-        self._c_starts_np = offsets[:, 1].astype(np.int64)
+        self._h_starts, self._c_starts = offsets.T
         self._spans = upload(np.column_stack((offsets, counts)))
 
         # The final row pads every batch, including all-empty histories.
@@ -545,127 +572,64 @@ class PrepackedV2Table:
         )
         return inputs, idx, candidate_idx
 
-    def _upload_1d(
-        self, dtype: torch.dtype, arrays: list[np.ndarray]
-    ) -> list[Tensor]:
-        lengths = [len(a) for a in arrays]
-        if sum(lengths) == 0:
-            return [torch.empty((0,), dtype=dtype, device=self.device) for _ in arrays]
-        merged = np.concatenate(arrays) if len(arrays) > 1 else arrays[0]
-        gpu = torch.from_numpy(merged).to(self.device, non_blocking=True)
-        return list(gpu.split(lengths))
-
     def gather_packed(
         self, positions: Tensor
     ) -> tuple[PackedDecisionInputsV2, Tensor, Tensor | None]:
-        """Return unpadded packed CUDA inputs, device row indices and candidate indices."""
+        """Gather flat tokens, retaining rectangular indices for aligned PPO logs."""
         rows = positions.cpu().numpy()
-        b = len(rows)
-        device = self.device
-
         h_counts = self.history_counts[rows]
-        max_h = int(h_counts.max())
-        cu_h = np.empty(b + 1, dtype=np.int32)
-        cu_h[0] = 0
-        np.cumsum(h_counts, out=cu_h[1:])
-        total_h = int(cu_h[-1])
-        cu_t = cu_h + np.arange(b + 1, dtype=np.int32) * 32
-        static_indices_np = (
-            cu_t[:-1, None] + np.arange(32, dtype=np.int32)
-        ).reshape(-1).astype(np.int64)
+        cu_t, h_rows, pos, recency, static, history = packed_history_layout(h_counts)
+        h_gather = self._h_starts[rows][h_rows] + pos
 
-        i32_parts: list[np.ndarray] = [cu_t]
-        i64_parts: list[np.ndarray] = [rows.astype(np.int64, copy=False), static_indices_np]
+        # Batch small host-to-device transfers by index dtype. Empty histories
+        # simply produce empty slices, including in Critic-only warmup.
+        def upload(*arrays: np.ndarray, dtype: np.dtype) -> tuple[Tensor, ...]:
+            merged = np.concatenate(arrays, dtype=dtype)
+            data = torch.from_numpy(merged).to(self.device, non_blocking=True)
+            return data.split([len(a) for a in arrays])
 
-        if total_h > 0:
-            h_row_ids = np.repeat(np.arange(b, dtype=np.int32), h_counts)
-            h_pos_np = np.arange(total_h, dtype=np.int32) - cu_h[h_row_ids]
-            h_rec_np = (h_counts[h_row_ids].astype(np.int32) - 1) - h_pos_np
-            h_gather_np = (self._h_starts_np[rows][h_row_ids] + h_pos_np).astype(
-                np.int64
-            )
-            h_indices_np = (cu_t[h_row_ids] + 32 + h_pos_np).astype(np.int64)
-            i32_parts.extend((h_pos_np, h_rec_np))
-            i64_parts.extend((h_gather_np, h_indices_np))
+        c_counts = (
+            self.candidate_counts[rows]
+            if self.include_candidates
+            else np.zeros_like(h_counts)
+        )
+        width = int(c_counts.max())
+        cu_c, c_rows, c_pos, slots, mask = packed_candidate_layout(c_counts, width)
+        c_gather = self._c_starts[rows][c_rows] + c_pos
+        aligned = np.full(mask.size, self.total_candidates, dtype=np.int64)
+        aligned[slots] = c_gather
 
-        max_c = 0
-        cand_mask_np: np.ndarray | None = None
-        if self.include_candidates:
-            c_counts = self.candidate_counts[rows]
-            max_c = int(c_counts.max())
-            cu_c = np.empty(b + 1, dtype=np.int32)
-            cu_c[0] = 0
-            np.cumsum(c_counts, out=cu_c[1:])
-            total_c = int(cu_c[-1])
-            c_row_ids = np.repeat(np.arange(b, dtype=np.int32), c_counts)
-            c_pos = np.arange(total_c, dtype=np.int32) - cu_c[c_row_ids]
-            c_gather_np = (self._c_starts_np[rows][c_row_ids] + c_pos).astype(np.int64)
-            c_slot_np = c_row_ids.astype(np.int64) * max_c + c_pos
-            cand_mask_np = np.arange(max_c)[None, :] < c_counts[:, None]
-            cand_idx_np = np.full(b * max_c, self.total_candidates, dtype=np.int64)
-            cand_idx_np[c_slot_np] = c_gather_np
-            i32_parts.append(cu_c)
-            i64_parts.extend((c_gather_np, c_slot_np, cand_idx_np))
-
-        i32_gpu = self._upload_1d(torch.int32, i32_parts)
-        i64_gpu = self._upload_1d(torch.int64, i64_parts)
-
-        cu_seqlens_t = i32_gpu[0]
-        i32_k = 1
-        idx = i64_gpu[0]
-        static_indices = i64_gpu[1]
-        i64_k = 2
-
-        if total_h > 0:
-            history_pos = i32_gpu[i32_k]
-            history_recency = i32_gpu[i32_k + 1]
-            i32_k += 2
-            history = self._history.index_select(0, i64_gpu[i64_k])
-            history_indices = i64_gpu[i64_k + 1]
-            i64_k += 2
-        else:
-            history = self._history[:0]
-            history_pos = torch.empty((0,), dtype=torch.int32, device=device)
-            history_recency = torch.empty((0,), dtype=torch.int32, device=device)
-            history_indices = torch.empty((0,), dtype=torch.int64, device=device)
-
-        candidates = None
-        cu_seqlens_c = None
-        candidate_mask = None
-        candidate_slot_indices = None
-        candidate_idx = None
-        if self.include_candidates:
-            assert cand_mask_np is not None
-            cu_seqlens_c = i32_gpu[i32_k]
-            candidates = self._candidates.index_select(0, i64_gpu[i64_k])
-            candidate_slot_indices = i64_gpu[i64_k + 1]
-            candidate_idx = i64_gpu[i64_k + 2].view(b, max_c)
-            candidate_mask = torch.from_numpy(cand_mask_np).to(
-                device, non_blocking=True
-            )
-
+        cu_t, pos, recency, cu_c = upload(cu_t, pos, recency, cu_c, dtype=np.int32)
+        idx, static, history, h_gather, slots, c_gather, aligned = upload(
+            rows, static, history, h_gather, slots, c_gather, aligned, dtype=np.int64
+        )
         inputs = PackedDecisionInputsV2(
             tiles=self._tiles.index_select(0, idx),
             players=self._players.index_select(0, idx),
             player_scores=self._player_scores.index_select(0, idx),
             global_features=self._global_features.index_select(0, idx),
             history_lengths=self._history_lengths.index_select(0, idx),
-            history=history,
-            history_pos=history_pos,
-            history_recency=history_recency,
-            max_history_len=max_h,
-            cu_seqlens_t=cu_seqlens_t,
-            max_seqlen_t=32 + max_h,
-            static_indices=static_indices,
-            history_indices=history_indices,
-            cu_seqlens_pooled=torch.arange(b + 1, dtype=torch.int32, device=device),
-            candidates=candidates,
-            cu_seqlens_c=cu_seqlens_c,
-            max_seqlen_c=max_c,
-            candidate_mask=candidate_mask,
-            candidate_slot_indices=candidate_slot_indices,
+            history=self._history.index_select(0, h_gather),
+            history_pos=pos,
+            history_recency=recency,
+            max_history_len=int(h_counts.max()),
+            cu_seqlens_t=cu_t,
+            static_indices=static,
+            history_indices=history,
+            cu_seqlens_pooled=torch.arange(
+                len(rows) + 1, dtype=torch.int32, device=self.device
+            ),
+            candidates=self._candidates.index_select(0, c_gather),
+            cu_seqlens_c=cu_c,
+            max_seqlen_c=width,
+            candidate_mask=torch.from_numpy(mask).to(self.device, non_blocking=True),
+            candidate_slot_indices=slots,
         )
-        return inputs, idx, candidate_idx
+        return (
+            inputs,
+            idx,
+            aligned.view(len(rows), width) if self.include_candidates else None,
+        )
 
 
 EncodingAdapter = V1Adapter | V2Adapter

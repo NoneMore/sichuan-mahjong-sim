@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from mahjong_bc.encoding_v2 import DecisionInputsV2
-from mahjong_bc.transformer import PackedDecisionInputsV2, can_use_packed_attention
+from mahjong_bc.transformer import PackedDecisionInputsV2
 from torch import Tensor
 
 from .encoding import (
@@ -49,13 +49,14 @@ class OptimizeBatches:
         *,
         ppo: bool,
         adapter: EncodingAdapter,
+        packed: bool = False,
     ) -> None:
         self._rows = targets.rows
         self._device = torch.device(config.device)
         self._ppo = ppo
         self._adapter = adapter
         self.table: PrepackedV2Table | None = None
-        self._use_packed = False
+        self._use_packed = packed
         self.reference_logs: Tensor | None = None
         self.history_lengths = None
         size = config.minibatch_size
@@ -65,11 +66,6 @@ class OptimizeBatches:
                 adapter,
                 self._device,
                 include_candidates=ppo,
-            )
-            self._use_packed = (
-                can_use_packed_attention(self._device)
-                and config.history_batch_capacity is None
-                and config.candidate_batch_capacity is None
             )
             if self._device.type == "cuda":
                 size = max(size, 1024 if self._use_packed else 512)

@@ -1,10 +1,11 @@
 # Transformer Training Performance Benchmark & Optimization
 
 The three tiers separate model execution, simulation and data movement, and
-end-to-end training. The measurements below are **historical RTX 2070 results**
-reported in PR #68 (`119ce33`), relative to `38a3779`. They predate the
-single-tail minibatch planner, pre-backward AMP checks and benchmark changes
-below. Re-measure before using them to size a run; no T4 timings were collected.
+end-to-end training. The first measurements are historical RTX 2070 results
+from PR #68 (`119ce33`) relative to `38a3779`. They predate the single-tail
+minibatch planner and pre-backward AMP checks. The packed PPO comparison below
+uses a different baseline and workload. Neither is a sizing guarantee for
+other hardware; no T4 timings were collected.
 
 ## Environment & Model
 
@@ -27,7 +28,8 @@ with seed 7 by default. Install the [RL dependencies](../rl/README.md) first.
 Model, pipeline and distillation need a local Encoding v1 policy checkpoint.
 The default `artifacts/rl-baseline-v2/models/seed-7.pt` is not in Git; pass
 `--teacher PATH` **before** the subcommand to use another. Reports include
-the checkpoint hash, arguments and revision. PPO starts from random weights.
+the checkpoint hash, arguments and revision. PPO starts from random weights
+unless given `--checkpoint` after the `ppo` subcommand.
 Use a new or empty `--work-dir` and a fresh `--out FILE` for each run.
 
 ```sh
@@ -64,6 +66,10 @@ study. Model timings use synchronized, full batches and synthetic PPO targets;
 the pipeline skips batch sizes and concurrency levels larger than the workload.
 Training summaries omit the first distillation or PPO iteration, in addition to
 any critic-only warmup. A single iteration has no steady-state summary.
+With `--ensure-full-pool`, only rollouts starting with a full snapshot pool
+count. P0 occupies the first slot before training. For capacity 8 and publication
+every iteration, the first eligible rollout is PPO iteration 8. This filters
+the summary; it does not resume a run or force every snapshot to be sampled.
 Distillation iteration timing covers collection, training and validation, not
 checkpoint writes. PPO iteration timing includes its commit. Use the reported
 wall time for the full invocation. `--with-profile` runs PPO twice.
@@ -130,30 +136,21 @@ The rollout path uses explicit CUDA graphs, not `torch.compile`.
   Splitting once preserves the usual number of updates and at most one partial
   batch. Every row is used once per epoch. Only `max_history_len` truncates
   history. Sorting evaluation rows does not change their target alignment.
-- **`cuda_graphs`**: capture the learner Actor and Critic together for native
-  v2 rollout using pre-cast FP16 templates (refreshed once per iteration when
-  `amp=true`) and packed varlen CUTLASS FMHA buckets when no explicit batch
-  capacities are set. Oversized batches run eagerly, and active Kineto tracing
-  falls back to eager rather than capturing a new graph mid-trace. Historical
-  snapshots share one FP16 inference template; external opponents can have
-  different architectures. A round can queue several batches with contiguous
-  pinned readbacks before reading back their choices.
-- PPO gathers unpadded packed v2 minibatches from flat device tables on CUDA
-  (when no explicit batch capacities are set), running variable-length CUTLASS
-  FMHA (`aten._efficient_attention_forward/backward`) with zero history or
-  candidate padding. Distillation gathers padded v2 minibatches from the same
-  device tables. With positive `kl_coef`, PPO computes the frozen reference once
-  per rollout and reuses its candidate-aligned log probabilities across epochs
-  and evaluation. On CUDA those no-grad PPO passes batch up to
-  `max(minibatch_size, 1024)` rows when packed (`512` when padded); reducing the
-  training minibatch below that cap does not reduce that memory requirement.
-- **Model execution**: `RMSNorm` executes native FP16/BF16 `F.rms_norm` under
-  CUDA AMP (variance accumulation remains FP32 internally), avoiding FP16↔FP32
-  activation casts. `MahjongValueNetwork` computes only token 0 (the pooled
-  Global token) in its final encoder layer (`pooled_only=True`). Cross-attention
-  fuses K/V projections, `_HistoryTemporalEncoding` caches sinusoidal basis
-  tables, and token/candidate encoders batch categorical lookups into one
-  unified FP32 embedding lookup per encoder without changing checkpoint keys.
+- **`cuda_graphs`**: capture the learner Actor and Critic together. With AMP,
+  graphs use FP16 copies, refreshed once per learner rollout. Historical
+  snapshots share a template; external opponents can have different architectures.
+  Oversized batches and new shapes during Kineto tracing run eagerly.
+- **Packed execution**: without explicit batch capacities, PPO uses variable-length
+  CUTLASS attention on supported NVIDIA CUDA builds (PyTorch 2.5+ with a compatible
+  head dimension). Otherwise it keeps the padded path, as does distillation.
+  Optimization packs valid events and candidates exactly; graph replay uses
+  buckets of total counts. PPO log probabilities still align with each row's
+  original candidate slots.
+- With positive `kl_coef`, PPO computes the frozen reference once per rollout
+  and reuses its log probabilities across epochs and evaluation. On CUDA these
+  no-grad passes use up to `max(minibatch_size, 1024)` rows when packed (`512`
+  when padded). Lowering the training minibatch below that cap does not reduce
+  this memory requirement.
 - With `kl_coef=0` PPO skips the frozen reference only during training and
   still evaluates `reference_kl`. Changing the coefficient **changes the
   objective**; it is not a transparent performance option.
@@ -201,9 +198,10 @@ so equal minibatch sizes did not guarantee equal optimizer step counts.
 See [optimization tests](../rl/tests/test_v2_perf_optimizations.py) for padding,
 packed varlen parity, rollout/recomputation parity, overflow and recovery checks.
 
-## Post-PR-#70 PPO Roofline, MFU & Packed Varlen Optimization (RTX 2070)
+## Packed PPO measurements (RTX 2070)
 
-All measurements below use the real distilled checkpoint
+These historical PR #71 measurements compare `04a8f27` with the original
+optimized implementation, not subsequent review changes. They use the distilled checkpoint
 `artifacts/distill-v2-p704-100k/models/student-v2-best.pt` (Small Transformer,
 `d_model=96, layers=6, heads=4, ffn_hidden=256, decoder_layers=1`), full history
 (`max_history_len=null`), `128` games/iter, `concurrent_games=128`, rollout
@@ -221,7 +219,7 @@ filling all 8 pool slots), `AMP + Length Bucketing + CUDA Graphs`, `B=256`,
   - Measured achievable dense FP16 GEMM (`4096³`, FP32 accum, 115 W cap): **`26.68 TFLOPS`** (`6.00 TFLOPS` in FP32).
   - Measured model-shape FP16 GEMMs (`d_model=96`, `M=21,760`): `22.9 TFLOPS` (`w_gate_up`), `16.6–16.8 TFLOPS` (`w_down`, `QKV`), `10.4 TFLOPS` (`out_proj`).
 - **Roofline ridge point**: `88.5 FLOPs/byte` achievable (`98.2 FLOPs/byte` theoretical). All `d_model=96` FP16 GEMMs have arithmetic intensity `48–81 FLOPs/byte`, placing the Small Transformer strictly in the **memory-bandwidth and kernel-launch-bound** regime.
-- **MFU accounting**: Effective FLOPs are computed from actual valid `(H_i, C_i)` per row using the fixed canonical baseline model math (`2*MACs` for all Linear/MatMul/SDPA ops, `3×` forward for train, `1×` forward for inference/eval/ref), so eliminating padding or Critic final-layer redundancy never deflates the fixed workload denominator. Hardware counters (`ncu`/`nsys`) are not installed on this Windows host; GPU busy time is measured from Kineto trace kernel-interval unions.
+- **MFU accounting**: Effective FLOPs are computed from actual valid `(H_i, C_i)` per row using the fixed canonical baseline model math (`2*MACs` for all Linear/MatMul/SDPA ops, `3×` forward for train, `1×` forward for inference/eval/ref), so eliminating padding or Critic final-layer redundancy never deflates the fixed workload denominator. Hardware counters (`ncu`/`nsys`) are not installed on this Windows host; the benchmark reports the union of kernel, copy and memset intervals inside `rl.iteration`.
 
 ### Before vs After (Baseline `04a8f27` vs Optimized, Unprofiled Steady-State)
 
@@ -259,16 +257,6 @@ filling all 8 pool slots), `AMP + Length Bucketing + CUDA Graphs`, `B=256`,
   - *Pinned-event async `FiniteChecks` & per-table pinned H2D ring*: Windows WDDM `cudaHostAlloc` / `cudaEventSynchronize` latency regressed Optimize (`2.417s → 2.660s`).
   - *`torch.jit.script` SwiGLU fusion*: `1.42×` faster on fixed shapes, but regressed `+316 ms` (`+295 MiB` VRAM) on dynamic packed shapes due to TorchScript profiling/guard overhead.
   - *Dedicated per-slot CUDA graph runners for 8 rotating snapshots*: eliminated `118 ms` of `_foreach_copy_` switching in isolation, but caused 8× more bucket recaptures and regressed E2E rollout (`1.03s → 1.16s`) and warmup (`+0.5–0.9s`).
-
-### Remaining Gap to Hardware Ceiling & ROI Assessment
-
-With Optimize padding eliminated (`100%` fill) and total GPU busy cut by `42–50%` (`4.38–4.77s → 2.41–2.55s`), the remaining gap to RTX 2070's `26.68 TFLOPS` dense peak (`8.1–8.2%` E2E achievable MFU, `12.0–12.2%` Optimize achievable MFU) comes from three structural limits on Windows WDDM:
-
-1. **Small `d_model=96` Roofline limit** (~48–81 FLOPs/byte vs `88.5` ridge point): even idealized zero-overhead `d_model=96` FP16 GEMMs average only `~16–18 TFLOPS`, and unfused `SwiGLU`, `RMSNorm`, residual adds, and unified embedding scatter/gather read/write HBM separately (~1.1 s of the remaining ~2.5 s GPU time). Without Triton / `torch.compile(inductor)` on Windows, fusing `RMSNorm + residual` or `SwiGLU` requires custom CUDA/C++ extensions (high maintenance cost; on Linux/Colab with Triton, `inductor` is the natural next lever).
-2. **Windows WDDM CPU launch & sync gap** (~1.5–1.7 s of `4.2–4.3 s` E2E wall time, ~58–59% estimated unprofiled GPU busy): `65k` eager `cudaLaunchKernel` calls in Optimize (~550 ms CPU) plus `72` per-minibatch `FiniteChecks` syncs (~115 ms). Closing this further requires either training CUDA graphs (high complexity with dynamic packed shapes) or Linux/Inductor CUDAGraphs.
-3. **8-snapshot opponent fragmentation & durable commits**: 350 tiny opponent batches (`avg B=2.2`, ~320 ms GPU + ~200 ms launch) and atomic disk commit (`~0.20 s`) form a ~0.7 s floor that is largely fixed by the 8-snapshot self-play protocol and recovery contract.
-
-Continuing micro-optimizations in eager PyTorch on Windows has low expected ROI (< 5% E2E per high-complexity change); the highest-ROI future path is Linux `torch.compile(inductor)` (Triton pointwise/norm fusion + CUDAGraphs) or larger `d_model` when scaling model capacity.
 
 ## Example configuration fragments
 
