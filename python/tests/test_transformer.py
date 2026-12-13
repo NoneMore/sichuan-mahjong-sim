@@ -289,3 +289,151 @@ def test_self_attention_matches_separate_projections_and_gradients():
     grads_sep = torch.autograd.grad(out_sep.square().mean(), (h_cross, *params))
     for a, b in zip(grads_fused, grads_sep, strict=True):
         torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)
+
+
+def test_critic_pooled_only_final_layer_matches_full_encoder_and_gradients(snapshots):
+    policy = build_policy(SMALL, seed=23).eval()
+    critic = MahjongValueNetwork.from_policy(policy).eval()
+    batch = pad_decision_inputs_v2(snapshots)
+
+    full_state = critic.state_encoder(batch, pooled_only=False)
+    pooled_state = critic.state_encoder(batch, pooled_only=True)
+    val_full = critic.value_head(full_state)
+    val_pooled = critic.value_head(pooled_state)
+    torch.testing.assert_close(val_pooled, val_full, atol=1e-6, rtol=1e-6)
+
+    params = tuple(critic.parameters())
+    g_full = torch.autograd.grad(val_full.square().mean(), params)
+    g_pooled = torch.autograd.grad(val_pooled.square().mean(), params)
+    for a, b in zip(g_pooled, g_full, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)
+
+
+def test_history_temporal_cache_matches_sinusoidal_formula_including_long_and_gapped():
+    from mahjong_bc.transformer import _HistoryTemporalEncoding, _sinusoidal_table
+
+    enc = _HistoryTemporalEncoding(32)
+    for h_len in (0, 5, 300):
+        mask = torch.ones(2, h_len, dtype=torch.bool)
+        if h_len >= 5:
+            # Non-contiguous valid slots must produce identical pos/recency.
+            mask[0, 1] = False
+            mask[1, 3:] = False
+        out_train = enc(mask, dtype=torch.float32)
+        with torch.no_grad():
+            out_eval = enc(mask, dtype=torch.float32)
+
+        valid_int = mask.long()
+        pos = (valid_int.cumsum(dim=1) - 1).clamp(min=0)
+        total = valid_int.sum(dim=1, keepdim=True)
+        rec = (total - 1 - pos).clamp(min=0)
+        raw = torch.cat(
+            (
+                _sinusoidal_table(pos, 16, torch.float32),
+                _sinusoidal_table(rec, 16, torch.float32),
+            ),
+            dim=-1,
+        )
+        expected = enc.proj(raw)
+        torch.testing.assert_close(out_train, expected, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(out_eval, expected, atol=1e-6, rtol=1e-6)
+        if h_len == 0:
+            # Even empty history must keep proj.weight in the autograd graph.
+            grad = torch.autograd.grad(out_train.sum(), (enc.proj.weight,))[0]
+            assert torch.equal(grad, torch.zeros_like(enc.proj.weight))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
+def test_cuda_packed_matches_padded_forward_and_gradients(snapshots):
+    from mahjong_bc.transformer import PackedDecisionInputsV2
+
+    device = torch.device("cuda:0")
+    policy = build_policy(SMALL, seed=29).to(device).eval()
+    critic = MahjongValueNetwork.from_policy(policy).to(device).eval()
+    # Test both all-empty opening history (H=0) and mixed-length real snapshots.
+    opening = [s for s in snapshots if len(s.history) == 0][:2]
+    assert opening
+    for subset in (opening, snapshots[:1], snapshots):
+        padded = pad_decision_inputs_v2(subset).to(device)
+        b = padded.batch_size
+        h_counts = padded.history_mask.sum(dim=1).to(torch.int32)
+        c_counts = padded.candidate_mask.sum(dim=1).to(torch.int32)
+        cu_h = torch.zeros(b + 1, dtype=torch.int32, device=device)
+        cu_h[1:] = h_counts.cumsum(0)
+        cu_t = cu_h + torch.arange(b + 1, dtype=torch.int32, device=device) * 32
+        cu_c = torch.zeros(b + 1, dtype=torch.int32, device=device)
+        cu_c[1:] = c_counts.cumsum(0)
+        tot_h = int(cu_h[-1].item())
+        tot_c = int(cu_c[-1].item())
+        max_h = int(h_counts.max().item())
+        max_c = int(c_counts.max().item())
+        static_idx = (
+            cu_t[:-1, None] + torch.arange(32, dtype=torch.int32, device=device)
+        ).reshape(-1).long()
+        if tot_h > 0:
+            h_rows = torch.repeat_interleave(
+                torch.arange(b, dtype=torch.int32, device=device), h_counts
+            )
+            h_pos = torch.arange(tot_h, dtype=torch.int32, device=device) - cu_h[h_rows]
+            h_rec = (h_counts[h_rows] - 1) - h_pos
+            h_idx = (cu_t[h_rows] + 32 + h_pos).long()
+            hist_flat = padded.history[padded.history_mask]
+        else:
+            h_pos = torch.empty((0,), dtype=torch.int32, device=device)
+            h_rec = torch.empty((0,), dtype=torch.int32, device=device)
+            h_idx = torch.empty((0,), dtype=torch.int64, device=device)
+            hist_flat = padded.history.reshape(0, padded.history.shape[-1])
+        c_rows = torch.repeat_interleave(
+            torch.arange(b, dtype=torch.int32, device=device), c_counts
+        )
+        c_pos = torch.arange(tot_c, dtype=torch.int32, device=device) - cu_c[c_rows]
+        c_slot = (c_rows.long() * max_c + c_pos.long())
+        cand_flat = padded.candidates[padded.candidate_mask]
+
+        packed = PackedDecisionInputsV2(
+            tiles=padded.tiles,
+            players=padded.players,
+            player_scores=padded.player_scores,
+            global_features=padded.global_features,
+            history_lengths=padded.history_lengths,
+            history=hist_flat,
+            history_pos=h_pos,
+            history_recency=h_rec,
+            max_history_len=max_h,
+            cu_seqlens_t=cu_t,
+            max_seqlen_t=32 + max_h,
+            static_indices=static_idx,
+            history_indices=h_idx,
+            cu_seqlens_pooled=torch.arange(b + 1, dtype=torch.int32, device=device),
+            candidates=cand_flat,
+            cu_seqlens_c=cu_c,
+            max_seqlen_c=max_c,
+            candidate_mask=padded.candidate_mask,
+            candidate_slot_indices=c_slot,
+        )
+
+        # FP32 exact parity for Actor & Critic forward and gradients.
+        logits_pad = policy(padded, validate=False)
+        logits_pack = policy(packed, validate=False)
+        torch.testing.assert_close(
+            logits_pack[padded.mask], logits_pad[padded.mask], atol=1e-5, rtol=1e-5
+        )
+        val_pad = critic(padded, validate=False)
+        val_pack = critic(packed, validate=False)
+        torch.testing.assert_close(val_pack, val_pad, atol=1e-5, rtol=1e-5)
+
+        a_params = tuple(policy.parameters())
+        ga_pad = torch.autograd.grad(
+            logits_pad[padded.mask].square().mean(), a_params
+        )
+        ga_pack = torch.autograd.grad(
+            logits_pack[padded.mask].square().mean(), a_params
+        )
+        for a, p in zip(ga_pack, ga_pad, strict=True):
+            torch.testing.assert_close(a, p, atol=1e-4, rtol=1e-4)
+
+        c_params = tuple(critic.parameters())
+        gc_pad = torch.autograd.grad(val_pad.square().mean(), c_params)
+        gc_pack = torch.autograd.grad(val_pack.square().mean(), c_params)
+        for a, p in zip(gc_pack, gc_pad, strict=True):
+            torch.testing.assert_close(a, p, atol=1e-4, rtol=1e-4)

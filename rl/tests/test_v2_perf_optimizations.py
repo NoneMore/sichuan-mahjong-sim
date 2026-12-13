@@ -646,3 +646,115 @@ def test_cuda_rotating_snapshots_and_invalid_graph_outputs(cuda) -> None:
     pending = learner.submit_select(requests)
     with pytest.raises(ValueError, match="Critic values must be finite"):
         learner.finish_select(pending)
+
+
+def test_cuda_packed_optimize_matches_padded_updates_and_diagnostics(cuda) -> None:
+    cfg = TrainConfig(
+        device="cuda:0",
+        games_per_iteration=4,
+        mode_weights=(100, 0, 0),
+        concurrent_games=4,
+        batch_size=16,
+        epochs=2,
+        minibatch_size=32,
+        kl_coef=0.02,
+        entropy_coef=0.002,
+        max_history_len=None,
+        amp=False,
+        length_bucketing=True,
+    )
+    device = torch.device("cuda:0")
+    actor_base = build_policy(SMALL_V2, seed=41)
+    models_pack = Models.create(actor_base, cfg)
+    models_pad = Models.create(build_policy(SMALL_V2, seed=41), cfg)
+    # Match initial Critic weights exactly.
+    models_pad.critic.load_state_dict(models_pack.critic.state_dict())
+
+    plan, _, _ = build_plan(
+        cfg, "packed-parity", 1, 0, {"2N2P": 0, "2N2T": 0}, (), random.Random(7)
+    )
+    learner = LearnerSelector(
+        models_pack.actor,
+        models_pack.critic,
+        device,
+        torch.Generator(device=device).manual_seed(7),
+        1,
+        amp=False,
+    )
+    collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
+
+    opt_pack = OptimizeRuntime(models_pack, cfg)
+    # Setting explicit capacities forces the padded gather path on CUDA.
+    cfg_pad = replace(cfg, history_batch_capacity=1, candidate_batch_capacity=1)
+    opt_pad = OptimizeRuntime(models_pad, cfg_pad)
+
+    diag_pack = opt_pack.optimize(
+        collected, 1, torch.Generator().manual_seed(13), ppo_step=0
+    )
+    diag_pad = opt_pad.optimize(
+        collected, 1, torch.Generator().manual_seed(13), ppo_step=0
+    )
+
+    for key in (
+        "actor_loss",
+        "critic_loss",
+        "reference_kl",
+        "entropy",
+        "explained_variance",
+        "approx_old_new_kl",
+    ):
+        assert diag_pack[key] == pytest.approx(diag_pad[key], abs=1e-4), key
+    for (name, p_pack), (_, p_pad) in zip(
+        models_pack.actor.named_parameters(),
+        models_pad.actor.named_parameters(),
+        strict=True,
+    ):
+        # logit_head.bias is shift-invariant under log_softmax (true grad = 0),
+        # so AdamW's eps=1e-8 can amplify ~1e-8 floating-point sign noise by ~lr/2.
+        tol = 1e-3 if name.endswith("logit_head.bias") else 1e-4
+        torch.testing.assert_close(p_pack, p_pad, atol=tol, rtol=tol)
+    for (name, p_pack), (_, p_pad) in zip(
+        models_pack.critic.named_parameters(),
+        models_pad.critic.named_parameters(),
+        strict=True,
+    ):
+        torch.testing.assert_close(p_pack, p_pad, atol=1e-4, rtol=1e-4)
+
+
+def test_cuda_packed_graph_rollout_empty_history_and_partial_batch(cuda) -> None:
+    device = torch.device("cuda:0")
+    env = mahjong_eval.Env(encoding_version=2)
+    opening = env.reset(7)
+    assert len(opening.history) == 0
+    decisions = [opening]
+    d = opening
+    while not isinstance(d, mahjong_eval.Terminal) and len(decisions) < 6:
+        d = env.step(d.decision_id, 0)
+        if not isinstance(d, mahjong_eval.Terminal) and d.candidate_count > 1:
+            decisions.append(d)
+
+    actor = build_policy(SMALL_V2, seed=53).to(device).eval()
+    critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
+    runner = CUDAGraphV2Runner(actor, critic=critic, amp=True, device=device)
+    adapter = V2Adapter()
+    gen = torch.Generator(device=device).manual_seed(9)
+
+    # Test H=0 single-row batch (b=1 < b_cap=4) and mixed partial batch (b=6 < b_cap=8).
+    for subset in ([opening], decisions):
+        pending = runner.submit(subset, adapter, gen, pipelined=True)
+        assert pending is not None
+        indices, pair = pending.finish()
+        assert pair is not None
+        log_probs, values = pair
+        inp = adapter.pad_decisions(subset).to(device)
+        with torch.no_grad():
+            ref_logs = legal_log_probs(actor, inp, validate=False, amp=True)
+            ref_vals = critic_values(critic, inp, validate=False, amp=True)
+        chosen_t = torch.tensor(indices, device=device)
+        expected_lp = ref_logs.gather(1, chosen_t[:, None]).squeeze(1)
+        torch.testing.assert_close(
+            torch.tensor(log_probs, device=device), expected_lp, atol=3e-3, rtol=3e-3
+        )
+        torch.testing.assert_close(
+            torch.tensor(values, device=device), ref_vals, atol=3e-3, rtol=3e-3
+        )

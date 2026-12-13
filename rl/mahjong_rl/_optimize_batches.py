@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from mahjong_bc.encoding_v2 import DecisionInputsV2
+from mahjong_bc.transformer import PackedDecisionInputsV2, can_use_packed_attention
 from torch import Tensor
 
 from .encoding import (
@@ -33,7 +34,7 @@ class PolicyBatch:
 
 @dataclass(frozen=True)
 class OptimizeBatch:
-    critic_inputs: Tensor | DecisionInputsV2
+    critic_inputs: Tensor | DecisionInputsV2 | PackedDecisionInputsV2
     critic_targets: Tensor | None
     policy: PolicyBatch | None
 
@@ -54,6 +55,7 @@ class OptimizeBatches:
         self._ppo = ppo
         self._adapter = adapter
         self.table: PrepackedV2Table | None = None
+        self._use_packed = False
         self.reference_logs: Tensor | None = None
         self.history_lengths = None
         size = config.minibatch_size
@@ -64,8 +66,13 @@ class OptimizeBatches:
                 self._device,
                 include_candidates=ppo,
             )
+            self._use_packed = (
+                can_use_packed_attention(self._device)
+                and config.history_batch_capacity is None
+                and config.candidate_batch_capacity is None
+            )
             if self._device.type == "cuda":
-                size = max(size, 512)
+                size = max(size, 1024 if self._use_packed else 512)
             if config.length_bucketing:
                 self.history_lengths = self.table.history_counts
 
@@ -87,10 +94,18 @@ class OptimizeBatches:
             self._old_logs = store(targets.old_logs)
             self._advantages = store(targets.advantages)
 
+    def gather_inputs(
+        self, positions: Tensor
+    ) -> tuple[DecisionInputsV2 | PackedDecisionInputsV2, Tensor, Tensor | None]:
+        assert self.table is not None
+        if self._use_packed:
+            return self.table.gather_packed(positions)
+        return self.table.gather(positions)
+
     def batch(self, positions: Tensor, *, training: bool) -> OptimizeBatch:
         reference = None
         if self.table is not None:
-            critic_inputs, indices, candidate_idx = self.table.gather(positions)
+            critic_inputs, indices, candidate_idx = self.gather_inputs(positions)
             policy_inputs = critic_inputs if self._ppo else None
             if self.reference_logs is not None:
                 assert candidate_idx is not None

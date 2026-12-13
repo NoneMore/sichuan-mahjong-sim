@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from mahjong_bc.encoding_v2 import DecisionInputsV2
+from mahjong_bc.transformer import PackedDecisionInputsV2
 from torch import Tensor
 from torch.nn import functional as F
 
@@ -100,7 +101,7 @@ class OptimizeRuntime:
 
     def _critic_loss(
         self,
-        critic_inputs: Tensor | DecisionInputsV2,
+        critic_inputs: Tensor | DecisionInputsV2 | PackedDecisionInputsV2,
         targets: Tensor,
         checks: FiniteChecks,
     ) -> Tensor:
@@ -129,7 +130,7 @@ class OptimizeRuntime:
         )
         checks = FiniteChecks()
         for positions in batches.eval_positions:
-            inputs, _, candidate_idx = table.gather(positions)
+            inputs, _, candidate_idx = batches.gather_inputs(positions)
             assert candidate_idx is not None
             logs = legal_log_probs(
                 self.models.reference,
@@ -259,15 +260,26 @@ class OptimizeRuntime:
                     size = len(positions)
                     with section("collate"):
                         batch = batches.batch(positions, training=True)
-                    if profiler is not None and isinstance(
-                        batch.critic_inputs, DecisionInputsV2
-                    ):
-                        profiler.padded_history_events += (
-                            batch.critic_inputs.history_mask.numel()
-                        )
+                    if profiler is not None:
+                        if isinstance(batch.critic_inputs, DecisionInputsV2):
+                            profiler.padded_history_events += (
+                                batch.critic_inputs.history_mask.numel()
+                            )
+                        elif isinstance(batch.critic_inputs, PackedDecisionInputsV2):
+                            profiler.padded_history_events += int(
+                                batch.critic_inputs.history.shape[0]
+                            )
                     if batch.policy is not None:
                         if profiler is not None:
-                            profiler.padded_candidates += batch.policy.inputs.mask.numel()
+                            if isinstance(batch.policy.inputs, PackedDecisionInputsV2):
+                                assert batch.policy.inputs.candidates is not None
+                                profiler.padded_candidates += int(
+                                    batch.policy.inputs.candidates.shape[0]
+                                )
+                            else:
+                                profiler.padded_candidates += (
+                                    batch.policy.inputs.mask.numel()
+                                )
                         assert entropy_coef is not None
                         with actor_section("update"):
                             checks = FiniteChecks()

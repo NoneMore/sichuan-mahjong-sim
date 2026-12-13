@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
@@ -26,6 +27,7 @@ from .history import (
     restore_history,
     verify_committed_history,
 )
+from .model import frozen
 from .planning import MIXED_MODES, FrozenOpponent, Snapshot, build_plan
 from .profiling import InvocationProfile, ProfileOptions, gpu_memory_snapshot
 from .recovery import (
@@ -156,13 +158,30 @@ def _run_iterations(
             amp=config.amp,
             cuda_graphs=config.cuda_graphs,
         )
-        learner_joint_runner = (
-            CUDAGraphV2Runner(
-                models.actor, critic=models.critic, amp=config.amp, device=device
-            )
-            if config.cuda_graphs
-            else None
-        )
+        learner_joint_runner = None
+        learner_template_dst: list[torch.Tensor] = []
+        learner_template_src: list[torch.Tensor] = []
+        if config.cuda_graphs:
+            if config.amp:
+                # Keep pre-cast FP16 copies for learner rollout graphs so replay
+                # never recasts FP32 weights on every batch; refresh once per iter.
+                actor_tmpl = frozen(models.actor).half()
+                critic_tmpl = deepcopy(models.critic).eval().requires_grad_(False).half()
+                learner_template_dst = [
+                    *actor_tmpl.parameters(),
+                    *critic_tmpl.parameters(),
+                ]
+                learner_template_src = [
+                    *models.actor.parameters(),
+                    *models.critic.parameters(),
+                ]
+                learner_joint_runner = CUDAGraphV2Runner(
+                    actor_tmpl, critic=critic_tmpl, amp=False, device=device
+                )
+            else:
+                learner_joint_runner = CUDAGraphV2Runner(
+                    models.actor, critic=models.critic, amp=False, device=device
+                )
         optimizer = OptimizeRuntime(models, config)
         for snapshot in tuple(initial_history):
             runtime.adopt(snapshot, initial_history.pop(snapshot))
@@ -194,6 +213,11 @@ def _run_iterations(
                     history = runtime.history_selectors(plan)
                 rollout_start = perf_counter()
                 with stage("rollout"):
+                    if learner_template_dst:
+                        with torch.no_grad():
+                            torch._foreach_copy_(
+                                learner_template_dst, learner_template_src
+                            )
                     learner = LearnerSelector(
                         models.actor,
                         models.critic,
