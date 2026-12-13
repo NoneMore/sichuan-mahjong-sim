@@ -76,6 +76,25 @@ _TILE_BOOL_COLS = _cols_slice(
         TILE_FIELDS["is_own_missing_suit"],
     ]
 )
+_TILE_EX_COUNT_COLS = _cols_slice(
+    [
+        TILE_FIELDS["own_exchange_given_count"],
+        TILE_FIELDS["own_exchange_received_count"],
+    ]
+)
+_PLAYER_BOOL_COLS = _cols_slice(
+    [
+        PLAYER_FIELDS["has_won"],
+        PLAYER_FIELDS["pass_locked"],
+        PLAYER_FIELDS["is_response_source"],
+    ]
+)
+_PLAYER_SCALAR_COLS = (
+    PLAYER_FIELDS["concealed_count"],
+    PLAYER_FIELDS["meld_count"],
+    PLAYER_FIELDS["kong_count"],
+    PLAYER_FIELDS["discard_count"],
+)
 _PLAYER_MELD_KIND_COLS = _cols_slice(
     [PLAYER_FIELDS[f"meld_{i}_kind"] for i in range(MELD_SLOT_COUNT)]
 )
@@ -85,17 +104,29 @@ _PLAYER_MELD_TILE_COLS = _cols_slice(
 _PLAYER_MELD_SRC_COLS = _cols_slice(
     [PLAYER_FIELDS[f"meld_{i}_source"] for i in range(MELD_SLOT_COUNT)]
 )
-_GLOBAL_EX_GIVEN_COLS = _cols_slice(
-    [GLOBAL_FIELDS[f"own_exchange_given_{i}"] for i in range(MAX_ACTION_TILES)]
+_GLOBAL_SCALAR_COLS = _cols_slice(
+    [
+        GLOBAL_FIELDS["wall_count"],
+        GLOBAL_FIELDS["active_player_count"],
+        GLOBAL_FIELDS["total_discard_records"],
+    ]
 )
-_GLOBAL_EX_RECV_COLS = _cols_slice(
-    [GLOBAL_FIELDS[f"own_exchange_received_{i}"] for i in range(MAX_ACTION_TILES)]
+_GLOBAL_TILE_COLS = (
+    GLOBAL_FIELDS["drawn_tile"],
+    GLOBAL_FIELDS["response_tile"],
+    *(GLOBAL_FIELDS[f"own_exchange_given_{i}"] for i in range(MAX_ACTION_TILES)),
+    *(GLOBAL_FIELDS[f"own_exchange_received_{i}"] for i in range(MAX_ACTION_TILES)),
 )
-_HIST_EX_GIVEN_COLS = _cols_slice(
-    [HISTORY_FIELDS[f"exchange_given_{i}"] for i in range(MAX_ACTION_TILES)]
+_HIST_SEAT_COLS = _cols_slice(
+    [HISTORY_FIELDS["actor_seat"], HISTORY_FIELDS["target_seat"]]
 )
-_HIST_EX_RECV_COLS = _cols_slice(
-    [HISTORY_FIELDS[f"exchange_received_{i}"] for i in range(MAX_ACTION_TILES)]
+_HIST_BOOL_COLS = _cols_slice(
+    [HISTORY_FIELDS["is_replacement_draw"], HISTORY_FIELDS["after_kong"]]
+)
+_HIST_TILE_COLS = (
+    HISTORY_FIELDS["tile"],
+    *(HISTORY_FIELDS[f"exchange_given_{i}"] for i in range(MAX_ACTION_TILES)),
+    *(HISTORY_FIELDS[f"exchange_received_{i}"] for i in range(MAX_ACTION_TILES)),
 )
 _HIST_MISSING_COLS = _cols_slice(
     [HISTORY_FIELDS[f"missing_suit_seat_{i}"] for i in range(PLAYER_TOKEN_COUNT)]
@@ -103,6 +134,8 @@ _HIST_MISSING_COLS = _cols_slice(
 _CAND_TILE_COLS = _cols_slice(
     [CANDIDATE_FIELDS[f"tile_{i}"] for i in range(MAX_ACTION_TILES)]
 )
+_HAS_F_RMS_NORM = hasattr(F, "rms_norm")
+_MELD_KIND_PADDING = VOCABS["meld_kind"].padding
 
 
 def _embedding(name: str, dim: int) -> nn.Embedding:
@@ -119,6 +152,10 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: Tensor) -> Tensor:
+        if _HAS_F_RMS_NORM:
+            return F.rms_norm(
+                x, (x.shape[-1],), self.weight.to(dtype=x.dtype), self.eps
+            )
         x_fp32 = x.float()
         normed = x_fp32 * torch.rsqrt(
             x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps
@@ -162,23 +199,33 @@ class MultiHeadAttention(nn.Module):
         key_mask: Tensor | None = None,
     ) -> Tensor:
         batch, q_len, _ = query.shape
-        kv_len = context.shape[1]
-
-        q = (
-            self.q_proj(query)
-            .view(batch, q_len, self.heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        k = (
-            self.k_proj(context)
-            .view(batch, kv_len, self.heads, self.head_dim)
-            .transpose(1, 2)
-        )
-        v = (
-            self.v_proj(context)
-            .view(batch, kv_len, self.heads, self.head_dim)
-            .transpose(1, 2)
-        )
+        if query is context:
+            # Fuse Q/K/V into one GEMM for self-attention while keeping separate
+            # q_proj/k_proj/v_proj parameters for checkpoint compatibility.
+            weight = torch.cat(
+                (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight), dim=0
+            )
+            qkv = F.linear(query, weight).view(
+                batch, q_len, 3, self.heads, self.head_dim
+            )
+            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        else:
+            kv_len = context.shape[1]
+            q = (
+                self.q_proj(query)
+                .view(batch, q_len, self.heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            k = (
+                self.k_proj(context)
+                .view(batch, kv_len, self.heads, self.head_dim)
+                .transpose(1, 2)
+            )
+            v = (
+                self.v_proj(context)
+                .view(batch, kv_len, self.heads, self.head_dim)
+                .transpose(1, 2)
+            )
 
         attn_mask = None if key_mask is None else key_mask[:, None, None, :]
         dropout_p = self.dropout if self.training else 0.0
@@ -298,6 +345,8 @@ class _HistoryTemporalEncoding(nn.Module):
 
 
 class _TileTokenEncoder(nn.Module):
+    _seat_ids: Tensor
+
     def __init__(self, d_sem: int, d_model: int) -> None:
         super().__init__()
         self.rank_emb = nn.Embedding(RANK_COUNT, d_sem)
@@ -306,23 +355,28 @@ class _TileTokenEncoder(nn.Module):
         # tile + suit + rank + seat_melds_agg + 3 bools + 2 exchange counts + 15 scaled counts
         in_dim = 9 * d_sem + _TILE_COUNT_WIDTH
         self.proj = nn.Linear(in_dim, d_model)
+        self.register_buffer(
+            "_seat_ids",
+            torch.arange(PLAYER_TOKEN_COUNT, dtype=torch.int32),
+            persistent=False,
+        )
 
     def forward(self, tiles: Tensor, embeddings: SharedDomainEmbeddings) -> Tensor:
-        tile_long = tiles.long()
-        tile_e = embeddings.tile(tile_long[..., TILE_FIELDS["tile_id"]])
-        suit_e = embeddings.suit(tile_long[..., TILE_FIELDS["suit"]])
-        rank_e = self.rank_emb(tile_long[..., TILE_FIELDS["rank"]])
+        tile_int = tiles.int()
+        tile_e = embeddings.tile(tile_int[..., TILE_FIELDS["tile_id"]])
+        suit_e = embeddings.suit(tile_int[..., TILE_FIELDS["suit"]])
+        rank_e = self.rank_emb(tile_int[..., TILE_FIELDS["rank"]])
 
         dtype = tile_e.dtype
-        counts = tiles[..., _TILE_COUNT_COLS].to(dtype=dtype) / float(MAX_TILE_COPIES)
-
-        meld_kinds = tile_long[..., _TILE_MELD_SEAT_COLS]
-        meld_e = embeddings.meld_kind(meld_kinds)  # [B, 27, 4, d_sem]
-        seat_ids = torch.arange(
-            PLAYER_TOKEN_COUNT, device=tiles.device, dtype=torch.long
+        counts = tiles[..., _TILE_COUNT_COLS].to(dtype=dtype) * (
+            1.0 / float(MAX_TILE_COPIES)
         )
+
+        meld_e = embeddings.meld_kind(
+            tile_int[..., _TILE_MELD_SEAT_COLS]
+        )  # [B, 27, 4, d_sem]
         seat_e = (
-            embeddings.seat(seat_ids)
+            embeddings.seat(self._seat_ids)
             .view(1, 1, PLAYER_TOKEN_COUNT, -1)
             .expand_as(meld_e)
         )
@@ -330,13 +384,10 @@ class _TileTokenEncoder(nn.Module):
             self.seat_meld_proj(torch.cat((meld_e, seat_e), dim=-1))
         ).sum(dim=-2)
 
-        bool_e = embeddings.bool_code(tile_long[..., _TILE_BOOL_COLS]).flatten(-2)
-        ex_given_e = self.exchange_count_emb(
-            tile_long[..., TILE_FIELDS["own_exchange_given_count"]]
-        )
-        ex_recv_e = self.exchange_count_emb(
-            tile_long[..., TILE_FIELDS["own_exchange_received_count"]]
-        )
+        bool_e = embeddings.bool_code(tile_int[..., _TILE_BOOL_COLS]).flatten(-2)
+        ex_counts_e = self.exchange_count_emb(
+            tile_int[..., _TILE_EX_COUNT_COLS]
+        ).flatten(-2)
 
         features = torch.cat(
             (
@@ -345,8 +396,7 @@ class _TileTokenEncoder(nn.Module):
                 rank_e,
                 seat_meld_agg,
                 bool_e,
-                ex_given_e,
-                ex_recv_e,
+                ex_counts_e,
                 counts,
             ),
             dim=-1,
@@ -355,12 +405,33 @@ class _TileTokenEncoder(nn.Module):
 
 
 class _PlayerTokenEncoder(nn.Module):
+    _scalar_cols: Tensor
+    _scalar_inv: Tensor
+
     def __init__(self, d_sem: int, d_model: int) -> None:
         super().__init__()
         self.meld_slot_proj = nn.Linear(3 * d_sem, d_sem)
         # seat + missing_suit + 3 bools + meld_set_agg + 5 numeric scalars
         in_dim = 6 * d_sem + 5
         self.proj = nn.Linear(in_dim, d_model)
+        self.register_buffer(
+            "_scalar_cols",
+            torch.tensor(_PLAYER_SCALAR_COLS, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_scalar_inv",
+            torch.tensor(
+                (
+                    1.0 / float(MAX_CONCEALED_TILES),
+                    1.0 / float(MELD_SLOT_COUNT),
+                    1.0 / float(MELD_SLOT_COUNT),
+                    1.0 / float(MAX_DISCARDS),
+                ),
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
 
     def forward(
         self,
@@ -368,58 +439,46 @@ class _PlayerTokenEncoder(nn.Module):
         player_scores: Tensor,
         embeddings: SharedDomainEmbeddings,
     ) -> Tensor:
-        p_long = players.long()
-        seat_e = embeddings.seat(p_long[..., PLAYER_FIELDS["relative_seat"]])
-        missing_e = embeddings.suit(p_long[..., PLAYER_FIELDS["missing_suit"]])
-        bool_e = torch.cat(
-            (
-                embeddings.bool_code(p_long[..., PLAYER_FIELDS["has_won"]]),
-                embeddings.bool_code(p_long[..., PLAYER_FIELDS["pass_locked"]]),
-                embeddings.bool_code(p_long[..., PLAYER_FIELDS["is_response_source"]]),
-            ),
-            dim=-1,
-        )
+        p_int = players.int()
+        seat_e = embeddings.seat(p_int[..., PLAYER_FIELDS["relative_seat"]])
+        missing_e = embeddings.suit(p_int[..., PLAYER_FIELDS["missing_suit"]])
+        bool_e = embeddings.bool_code(p_int[..., _PLAYER_BOOL_COLS]).flatten(-2)
 
         # Order-invariant aggregation over occupied meld slots (padding slots masked out).
-        m_kinds = p_long[..., _PLAYER_MELD_KIND_COLS]
-        m_tiles = p_long[..., _PLAYER_MELD_TILE_COLS]
-        m_srcs = p_long[..., _PLAYER_MELD_SRC_COLS]
-        occupied = (m_kinds != VOCABS["meld_kind"].padding).unsqueeze(-1)
+        m_kinds = p_int[..., _PLAYER_MELD_KIND_COLS]
+        occupied = (m_kinds != _MELD_KIND_PADDING).unsqueeze(-1)
         slot_in = torch.cat(
             (
                 embeddings.meld_kind(m_kinds),
-                embeddings.tile(m_tiles),
-                embeddings.seat(m_srcs),
+                embeddings.tile(p_int[..., _PLAYER_MELD_TILE_COLS]),
+                embeddings.seat(p_int[..., _PLAYER_MELD_SRC_COLS]),
             ),
             dim=-1,
         )
+        dtype = seat_e.dtype
         meld_agg = (
-            F.silu(self.meld_slot_proj(slot_in)) * occupied.to(dtype=seat_e.dtype)
+            F.silu(self.meld_slot_proj(slot_in)) * occupied.to(dtype=dtype)
         ).sum(dim=-2)
 
-        dtype = seat_e.dtype
-        concealed = players[..., PLAYER_FIELDS["concealed_count"]].to(
+        counts = players[..., self._scalar_cols].to(dtype=dtype) * self._scalar_inv.to(
             dtype=dtype
-        ) / float(MAX_CONCEALED_TILES)
-        meld_cnt = players[..., PLAYER_FIELDS["meld_count"]].to(dtype=dtype) / float(
-            MELD_SLOT_COUNT
         )
-        kong_cnt = players[..., PLAYER_FIELDS["kong_count"]].to(dtype=dtype) / float(
-            MELD_SLOT_COUNT
-        )
-        disc_cnt = players[..., PLAYER_FIELDS["discard_count"]].to(dtype=dtype) / float(
-            MAX_DISCARDS
-        )
-        score_scaled = torch.asinh(player_scores.float() / _SCORE_SCALE).to(dtype=dtype)
-        scalars = torch.stack(
-            (concealed, meld_cnt, kong_cnt, disc_cnt, score_scaled), dim=-1
+        score_scaled = (
+            torch.asinh(player_scores.float() * (1.0 / _SCORE_SCALE))
+            .to(dtype=dtype)
+            .unsqueeze(-1)
         )
 
-        features = torch.cat((seat_e, missing_e, bool_e, meld_agg, scalars), dim=-1)
+        features = torch.cat(
+            (seat_e, missing_e, bool_e, meld_agg, counts, score_scaled), dim=-1
+        )
         return self.proj(features)
 
 
 class _GlobalTokenEncoder(nn.Module):
+    _tile_cols: Tensor
+    _scalar_inv: Tensor
+
     def __init__(self, d_sem: int, d_model: int) -> None:
         super().__init__()
         self.stage_emb = _embedding("stage", d_sem)
@@ -431,6 +490,23 @@ class _GlobalTokenEncoder(nn.Module):
         # 13 semantic vectors + 4 numeric scalars
         in_dim = 13 * d_sem + 4
         self.proj = nn.Linear(in_dim, d_model)
+        self.register_buffer(
+            "_tile_cols",
+            torch.tensor(_GLOBAL_TILE_COLS, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_scalar_inv",
+            torch.tensor(
+                (
+                    1.0 / float(MAX_WALL_TILES),
+                    1.0 / float(PLAYER_TOKEN_COUNT),
+                    1.0 / float(MAX_DISCARDS),
+                ),
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
 
     def forward(
         self,
@@ -438,44 +514,39 @@ class _GlobalTokenEncoder(nn.Module):
         history_lengths: Tensor,
         embeddings: SharedDomainEmbeddings,
     ) -> Tensor:
-        g_long = global_features.long()
+        g_int = global_features.int()
         ex_dir_e = embeddings.exchange_dir(
-            g_long[:, GLOBAL_FIELDS["exchange_direction"]]
+            g_int[:, GLOBAL_FIELDS["exchange_direction"]]
         )
-        stage_e = self.stage_emb(g_long[:, GLOBAL_FIELDS["stage"]])
-        turn_e = self.turn_kind_emb(g_long[:, GLOBAL_FIELDS["turn_kind"]])
-        drawn_e = embeddings.tile(g_long[:, GLOBAL_FIELDS["drawn_tile"]])
-        resp_kind_e = self.response_kind_emb(g_long[:, GLOBAL_FIELDS["response_kind"]])
-        resp_tile_e = embeddings.tile(g_long[:, GLOBAL_FIELDS["response_tile"]])
-        resp_src_e = embeddings.seat(g_long[:, GLOBAL_FIELDS["response_source"]])
-        pass_lock_e = embeddings.bool_code(g_long[:, GLOBAL_FIELDS["own_pass_locked"]])
+        stage_e = self.stage_emb(g_int[:, GLOBAL_FIELDS["stage"]])
+        turn_e = self.turn_kind_emb(g_int[:, GLOBAL_FIELDS["turn_kind"]])
+        resp_kind_e = self.response_kind_emb(g_int[:, GLOBAL_FIELDS["response_kind"]])
+        resp_src_e = embeddings.seat(g_int[:, GLOBAL_FIELDS["response_source"]])
+        pass_lock_e = embeddings.bool_code(g_int[:, GLOBAL_FIELDS["own_pass_locked"]])
         ex_status_e = self.exchange_status_emb(
-            g_long[:, GLOBAL_FIELDS["own_exchange_status"]]
+            g_int[:, GLOBAL_FIELDS["own_exchange_status"]]
         )
-        # Order-invariant multiset sums for given and received exchange triples.
-        ex_given_e = embeddings.tile(g_long[:, _GLOBAL_EX_GIVEN_COLS]).sum(dim=-2)
-        ex_recv_e = embeddings.tile(g_long[:, _GLOBAL_EX_RECV_COLS]).sum(dim=-2)
+        # Batch all shared tile lookups (drawn, response, and given/received exchange triples).
+        tiles_all = embeddings.tile(g_int[:, self._tile_cols])
+        drawn_e = tiles_all[:, 0]
+        resp_tile_e = tiles_all[:, 1]
+        ex_given_end = 2 + MAX_ACTION_TILES
+        ex_given_e = tiles_all[:, 2:ex_given_end].sum(dim=-2)
+        ex_recv_e = tiles_all[:, ex_given_end:].sum(dim=-2)
         hist_avail_e = self.hist_avail_emb(
-            g_long[:, GLOBAL_FIELDS["history_availability"]]
+            g_int[:, GLOBAL_FIELDS["history_availability"]]
         )
         draws_avail_e = self.draws_avail_emb(
-            g_long[:, GLOBAL_FIELDS["own_draws_availability"]]
+            g_int[:, GLOBAL_FIELDS["own_draws_availability"]]
         )
 
         dtype = ex_dir_e.dtype
-        wall = global_features[:, GLOBAL_FIELDS["wall_count"]].to(dtype=dtype) / float(
-            MAX_WALL_TILES
-        )
-        active = global_features[:, GLOBAL_FIELDS["active_player_count"]].to(
+        counts = global_features[:, _GLOBAL_SCALAR_COLS].to(
             dtype=dtype
-        ) / float(PLAYER_TOKEN_COUNT)
-        discards = global_features[:, GLOBAL_FIELDS["total_discard_records"]].to(
-            dtype=dtype
-        ) / float(MAX_DISCARDS)
+        ) * self._scalar_inv.to(dtype=dtype)
         hist_len_scaled = (
-            torch.log1p(history_lengths.float()) / _HISTORY_LEN_LOG_NORM
-        ).to(dtype=dtype)
-        scalars = torch.stack((wall, active, discards, hist_len_scaled), dim=-1)
+            torch.log1p(history_lengths.float()) * (1.0 / _HISTORY_LEN_LOG_NORM)
+        ).to(dtype=dtype).unsqueeze(-1)
 
         features = torch.cat(
             (
@@ -492,7 +563,8 @@ class _GlobalTokenEncoder(nn.Module):
                 ex_recv_e,
                 hist_avail_e,
                 draws_avail_e,
-                scalars,
+                counts,
+                hist_len_scaled,
             ),
             dim=-1,
         )
@@ -500,6 +572,8 @@ class _GlobalTokenEncoder(nn.Module):
 
 
 class _HistoryTokenEncoder(nn.Module):
+    _tile_cols: Tensor
+
     def __init__(self, d_sem: int, d_model: int) -> None:
         super().__init__()
         self.kind_emb = _embedding("history_event_kind", d_sem)
@@ -508,39 +582,40 @@ class _HistoryTokenEncoder(nn.Module):
         # 10 scalar fields + 2 exchange multiset sums + 4 per-seat missing suits = 16 * d_sem
         in_dim = 16 * d_sem
         self.proj = nn.Linear(in_dim, d_model)
+        self.register_buffer(
+            "_tile_cols",
+            torch.tensor(_HIST_TILE_COLS, dtype=torch.long),
+            persistent=False,
+        )
 
     def forward(
         self,
         history: Tensor,
         embeddings: SharedDomainEmbeddings,
     ) -> Tensor:
-        h_long = history.long()
-        kind_e = self.kind_emb(h_long[..., HISTORY_FIELDS["kind"]])
-        actor_e = embeddings.seat(h_long[..., HISTORY_FIELDS["actor_seat"]])
-        target_e = embeddings.seat(h_long[..., HISTORY_FIELDS["target_seat"]])
-        tile_e = embeddings.tile(h_long[..., HISTORY_FIELDS["tile"]])
-        repl_e = embeddings.bool_code(
-            h_long[..., HISTORY_FIELDS["is_replacement_draw"]]
-        )
-        after_kong_e = embeddings.bool_code(h_long[..., HISTORY_FIELDS["after_kong"]])
-        meld_e = embeddings.meld_kind(h_long[..., HISTORY_FIELDS["meld_kind"]])
-        win_m_e = self.win_method_emb(h_long[..., HISTORY_FIELDS["win_method"]])
-        win_f_e = self.win_fan_emb(h_long[..., HISTORY_FIELDS["win_fan"]])
+        h_int = history.int()
+        kind_e = self.kind_emb(h_int[..., HISTORY_FIELDS["kind"]])
+        seats_e = embeddings.seat(h_int[..., _HIST_SEAT_COLS]).flatten(-2)
+        tiles_all = embeddings.tile(h_int[..., self._tile_cols])
+        tile_e = tiles_all[..., 0, :]
+        ex_given_end = 1 + MAX_ACTION_TILES
+        ex_given_e = tiles_all[..., 1:ex_given_end, :].sum(dim=-2)
+        ex_recv_e = tiles_all[..., ex_given_end:, :].sum(dim=-2)
+        bools_e = embeddings.bool_code(h_int[..., _HIST_BOOL_COLS]).flatten(-2)
+        meld_e = embeddings.meld_kind(h_int[..., HISTORY_FIELDS["meld_kind"]])
+        win_m_e = self.win_method_emb(h_int[..., HISTORY_FIELDS["win_method"]])
+        win_f_e = self.win_fan_emb(h_int[..., HISTORY_FIELDS["win_fan"]])
         ex_dir_e = embeddings.exchange_dir(
-            h_long[..., HISTORY_FIELDS["exchange_direction"]]
+            h_int[..., HISTORY_FIELDS["exchange_direction"]]
         )
-        ex_given_e = embeddings.tile(h_long[..., _HIST_EX_GIVEN_COLS]).sum(dim=-2)
-        ex_recv_e = embeddings.tile(h_long[..., _HIST_EX_RECV_COLS]).sum(dim=-2)
-        missing_e = embeddings.suit(h_long[..., _HIST_MISSING_COLS]).flatten(-2)
+        missing_e = embeddings.suit(h_int[..., _HIST_MISSING_COLS]).flatten(-2)
 
         features = torch.cat(
             (
                 kind_e,
-                actor_e,
-                target_e,
+                seats_e,
                 tile_e,
-                repl_e,
-                after_kong_e,
+                bools_e,
                 meld_e,
                 win_m_e,
                 win_f_e,
@@ -657,15 +732,15 @@ class CandidateCrossAttentionDecoder(nn.Module):
         candidate_mask: Tensor,
         embeddings: SharedDomainEmbeddings,
     ) -> Tensor:
-        c_long = candidates.long()
-        kind_e = self.action_kind_emb(c_long[..., CANDIDATE_FIELDS["kind"]])
-        tile_ids = c_long[..., _CAND_TILE_COLS]
+        c_int = candidates.int()
+        kind_e = self.action_kind_emb(c_int[..., CANDIDATE_FIELDS["kind"]])
+        tile_ids = c_int[..., _CAND_TILE_COLS]
         real_tile_mask = (tile_ids < TILE_TOKEN_COUNT).unsqueeze(-1)
         tile_phi = F.silu(self.tile_param_phi(embeddings.tile(tile_ids)))
         # Order-invariant multiset sum over real tile parameters (0, 1, or 3 tiles).
         tile_multiset = (tile_phi * real_tile_mask.to(dtype=tile_phi.dtype)).sum(dim=-2)
-        count_e = self.tile_count_emb(c_long[..., CANDIDATE_FIELDS["tile_count"]])
-        suit_e = embeddings.suit(c_long[..., CANDIDATE_FIELDS["suit"]])
+        count_e = self.tile_count_emb(c_int[..., CANDIDATE_FIELDS["tile_count"]])
+        suit_e = embeddings.suit(c_int[..., CANDIDATE_FIELDS["suit"]])
 
         features = torch.cat((kind_e, tile_multiset, count_e, suit_e), dim=-1)
         queries = self.candidate_proj(features)
