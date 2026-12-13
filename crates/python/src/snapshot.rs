@@ -8,9 +8,9 @@ use sichuan_mahjong_neural::encoding::{
     encode, Candidate, EncodedDecision, StateFeatures, ACTION_WIDTH, STATE_WIDTH,
 };
 use sichuan_mahjong_neural::encoding_v2::{
-    encode_decision as encode_decision_v2, PackedDecisionV2, CANDIDATE_FEATURE_WIDTH,
-    ENCODING_V2_VERSION, HISTORY_FEATURE_WIDTH, PLAYER_FEATURE_WIDTH, PLAYER_TOKEN_COUNT,
-    TILE_FEATURE_WIDTH, TILE_TOKEN_COUNT,
+    encode_decision as encode_decision_v2, EncodedDecisionV2, PackedDecisionV2,
+    CANDIDATE_FEATURE_WIDTH, ENCODING_V2_VERSION, HISTORY_FEATURE_WIDTH, PLAYER_FEATURE_WIDTH,
+    PLAYER_TOKEN_COUNT, TILE_FEATURE_WIDTH, TILE_TOKEN_COUNT,
 };
 use sichuan_mahjong_sim::{Action, EndReason, GameResult, PlayerDecision, PlayerObservation};
 
@@ -63,6 +63,38 @@ pub(super) struct PendingDecision {
 enum EncodedPayload {
     V1(EncodedDecision),
     V2(PackedDecisionV2),
+    Paired(EncodedDecision, PackedDecisionV2),
+}
+
+/// Verifies that Encoding v1 and Encoding v2 produced identical canonical
+/// semantic candidates in the exact same local index order.
+pub(super) fn verify_paired_candidates(
+    v1: &EncodedDecision,
+    v2: &EncodedDecisionV2,
+    decision_id: u64,
+) -> Result<(), String> {
+    if v1.candidates.len() != v2.candidates.len() {
+        return Err(format!(
+            "paired encoding candidate count mismatch at decision {decision_id}: v1={}, v2={}",
+            v1.candidates.len(),
+            v2.candidates.len()
+        ));
+    }
+    if v1.candidates.is_empty() {
+        return Err(format!(
+            "paired encoding produced zero candidates at decision {decision_id}"
+        ));
+    }
+    for (index, (left, right)) in v1.candidates.iter().zip(v2.candidates.iter()).enumerate() {
+        if left.action != right.action {
+            return Err(format!(
+                "paired encoding candidate mismatch at decision {decision_id}, index {index}: \
+                 v1={:?}, v2={:?}",
+                left.action, right.action
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Pure-Rust encoded snapshot built without holding the GIL, then materialized
@@ -77,9 +109,17 @@ impl EncodedSnapshot {
         decision: &PlayerDecision<'_>,
         decision_id: u64,
         seat_encodings: [u32; 4],
-    ) -> Self {
+        paired: bool,
+    ) -> Result<Self, String> {
         let actor = decision.actor().index();
-        let (payload, candidate_actions) = if seat_encodings[actor] == ENCODING_V2_VERSION {
+        let (payload, candidate_actions) = if paired {
+            let v1 = encode(&decision.as_v1_decision());
+            let v2 = encode_decision_v2(decision);
+            verify_paired_candidates(&v1, &v2, decision_id)?;
+            let packed = PackedDecisionV2::from_encoded(&v2);
+            let actions = v1.candidates.iter().map(|c| c.action).collect();
+            (EncodedPayload::Paired(v1, packed), actions)
+        } else if seat_encodings[actor] == ENCODING_V2_VERSION {
             let encoded = encode_decision_v2(decision);
             let packed = PackedDecisionV2::from_encoded(&encoded);
             let actions = encoded.candidates.into_iter().map(|c| c.action).collect();
@@ -89,7 +129,7 @@ impl EncodedSnapshot {
             let actions = encoded.candidates.iter().map(|c| c.action).collect();
             (EncodedPayload::V1(encoded), actions)
         };
-        Self {
+        Ok(Self {
             pending: PendingDecision {
                 decision_id,
                 actor_seat: actor as u8,
@@ -97,62 +137,88 @@ impl EncodedSnapshot {
                 candidate_actions,
             },
             payload,
-        }
+        })
     }
 
     pub(super) fn into_python(self, py: Python<'_>) -> PyResult<(PendingDecision, Py<PyAny>)> {
+        let pending = self.pending;
         let object = match self.payload {
             EncodedPayload::V1(encoded) => {
-                let decision = Decision {
-                    decision_id: self.pending.decision_id,
-                    actor_seat: self.pending.actor_seat,
-                    stage: self.pending.stage,
-                    candidate_count: self.pending.candidate_actions.len(),
-                    state: state_array(py, &encoded.state),
-                    candidate_features: candidate_array(py, &encoded.candidates),
-                };
-                Py::new(py, decision)?.into_any()
+                Py::new(py, build_v1_decision(py, &pending, &encoded))?.into_any()
             }
             EncodedPayload::V2(packed) => {
-                let decision = DecisionV2 {
-                    decision_id: self.pending.decision_id,
-                    actor_seat: self.pending.actor_seat,
-                    stage: self.pending.stage,
-                    candidate_count: packed.candidate_count,
-                    history_len: packed.observation.history_len,
-                    tiles: u8_2d_array(
-                        py,
-                        TILE_TOKEN_COUNT,
-                        TILE_FEATURE_WIDTH,
-                        &packed.observation.tiles,
-                    ),
-                    players: u8_2d_array(
-                        py,
-                        PLAYER_TOKEN_COUNT,
-                        PLAYER_FEATURE_WIDTH,
-                        &packed.observation.players,
-                    ),
-                    player_scores: PyArray1::from_slice(py, &packed.observation.player_scores)
-                        .unbind(),
-                    global_features: PyArray1::from_slice(py, &packed.observation.global_features)
-                        .unbind(),
-                    history: u8_2d_array(
-                        py,
-                        packed.observation.history_len as usize,
-                        HISTORY_FEATURE_WIDTH,
-                        &packed.observation.history,
-                    ),
-                    candidates: u8_2d_array(
-                        py,
-                        packed.candidate_count,
-                        CANDIDATE_FEATURE_WIDTH,
-                        &packed.candidates,
-                    ),
+                Py::new(py, build_v2_decision(py, &pending, &packed))?.into_any()
+            }
+            EncodedPayload::Paired(encoded, packed) => {
+                let v1 = Py::new(py, build_v1_decision(py, &pending, &encoded))?;
+                let v2 = Py::new(py, build_v2_decision(py, &pending, &packed))?;
+                let decision = PairedDecision {
+                    decision_id: pending.decision_id,
+                    actor_seat: pending.actor_seat,
+                    stage: pending.stage,
+                    candidate_count: pending.candidate_actions.len(),
+                    v1,
+                    v2,
                 };
                 Py::new(py, decision)?.into_any()
             }
         };
-        Ok((self.pending, object))
+        Ok((pending, object))
+    }
+}
+
+fn build_v1_decision(
+    py: Python<'_>,
+    pending: &PendingDecision,
+    encoded: &EncodedDecision,
+) -> Decision {
+    Decision {
+        decision_id: pending.decision_id,
+        actor_seat: pending.actor_seat,
+        stage: pending.stage,
+        candidate_count: pending.candidate_actions.len(),
+        state: state_array(py, &encoded.state),
+        candidate_features: candidate_array(py, &encoded.candidates),
+    }
+}
+
+fn build_v2_decision(
+    py: Python<'_>,
+    pending: &PendingDecision,
+    packed: &PackedDecisionV2,
+) -> DecisionV2 {
+    DecisionV2 {
+        decision_id: pending.decision_id,
+        actor_seat: pending.actor_seat,
+        stage: pending.stage,
+        candidate_count: packed.candidate_count,
+        history_len: packed.observation.history_len,
+        tiles: u8_2d_array(
+            py,
+            TILE_TOKEN_COUNT,
+            TILE_FEATURE_WIDTH,
+            &packed.observation.tiles,
+        ),
+        players: u8_2d_array(
+            py,
+            PLAYER_TOKEN_COUNT,
+            PLAYER_FEATURE_WIDTH,
+            &packed.observation.players,
+        ),
+        player_scores: PyArray1::from_slice(py, &packed.observation.player_scores).unbind(),
+        global_features: PyArray1::from_slice(py, &packed.observation.global_features).unbind(),
+        history: u8_2d_array(
+            py,
+            packed.observation.history_len as usize,
+            HISTORY_FEATURE_WIDTH,
+            &packed.observation.history,
+        ),
+        candidates: u8_2d_array(
+            py,
+            packed.candidate_count,
+            CANDIDATE_FEATURE_WIDTH,
+            &packed.candidates,
+        ),
     }
 }
 
@@ -256,6 +322,49 @@ impl DecisionV2 {
             self.stage,
             self.candidate_count,
             self.history_len
+        )
+    }
+}
+
+/// One pending decision simultaneously encoded as both Encoding v1 and
+/// Encoding v2 from the exact same `PlayerDecision`, with verified canonical
+/// candidate alignment.
+#[pyclass(module = "mahjong_eval._native", frozen)]
+pub(super) struct PairedDecision {
+    /// Reset generation and decision sequence, packed into one nonnegative ID.
+    #[pyo3(get)]
+    decision_id: u64,
+    /// Deciding seat in `0..=3`.
+    #[pyo3(get)]
+    actor_seat: u8,
+    /// Frozen v1 stage code in `0..=4`.
+    #[pyo3(get)]
+    stage: u8,
+    /// Number of canonical candidate rows (identical across v1 and v2).
+    #[pyo3(get)]
+    candidate_count: usize,
+    v1: Py<Decision>,
+    v2: Py<DecisionV2>,
+}
+
+#[pymethods]
+impl PairedDecision {
+    /// Encoding v1 snapshot for this decision.
+    #[getter]
+    fn v1(&self, py: Python<'_>) -> Py<Decision> {
+        self.v1.clone_ref(py)
+    }
+
+    /// Encoding v2 snapshot for this decision.
+    #[getter]
+    fn v2(&self, py: Python<'_>) -> Py<DecisionV2> {
+        self.v2.clone_ref(py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PairedDecision(decision_id={}, actor_seat={}, stage={}, candidate_count={})",
+            self.decision_id, self.actor_seat, self.stage, self.candidate_count
         )
     }
 }

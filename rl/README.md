@@ -127,3 +127,29 @@ For local verification, run `python -m pytest rl/tests`.
 Profiling is off by default. Add `--profile-out` to `train` or `resume` to
 write per-iteration timing reports (`plan.json`, `iteration-NNNNNN.json`, and
 optional `--profile-trace` PyTorch traces) while advancing the run normally.
+
+## Policy distillation (Encoding v1 → Encoding v2)
+
+Distill a frozen Encoding v1 RL checkpoint into an Encoding v2
+`MahjongTransformerPolicy` (default Small configuration) by collecting paired
+v1/v2 decisions from the same `PlayerDecision` with T=1 Teacher sampling,
+optimizing masked Teacher → Student KL divergence, and exporting a standard v3
+Encoding v2 `policy` checkpoint ready for PPO and Arena:
+
+```sh
+mahjong-rl distill-train --teacher artifacts/rl-baseline-v2/models/seed-7.pt \
+  --run-dir runs/distill-v2 --iteration-limit 1
+mahjong-rl distill-resume --run-dir runs/distill-v2 --iterations 4
+mahjong-rl distill-status --run-dir runs/distill-v2 --include-diagnostics
+mahjong-rl distill-export --run-dir runs/distill-v2 --out checkpoints/student-v2.pt
+mahjong-rl distill-arena --student checkpoints/student-v2.pt \
+  --teacher artifacts/rl-baseline-v2/models/seed-7.pt --out runs/distill-arena
+mahjong-rl train --checkpoint checkpoints/student-v2.pt --run-dir runs/ppo-from-distill
+```
+
+Single-candidate forced decisions are skipped in Rust during paired rollout;
+train and validation games use disjoint native seed splits (`train` vs
+`validation`). Recovery state lives in `distill_last.pt` alongside a verified
+copy of the source Teacher (`teacher.pt`) and per-iteration diagnostics
+(`distill_diagnostics.jsonl`). Exported checkpoints preserve `source_teacher`
+identity, `distill_config`, validation metrics, and `max_history_len` when set.

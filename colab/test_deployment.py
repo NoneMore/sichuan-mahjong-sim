@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import bootstrap
+import distill_gpu_smoke
 import rl_train_arena
 
 
@@ -134,6 +135,15 @@ class DeploymentTest(unittest.TestCase):
               self.assertRaisesRegex(SystemExit, "no RL recovery commit")):
             rl_train_arena.main()
         self.assertTrue(orphan.exists())
+
+    def test_distill_smoke_teacher_resolution_contract(self):
+        work = self.content / "distill-work"
+        work.mkdir()
+        with self.assertRaisesRegex(SystemExit, "MAHJONG_DISTILL_TEACHER"):
+            distill_gpu_smoke._resolve_teacher(work)
+        with patch.dict(os.environ, MAHJONG_SYNTHETIC_TEACHER="1"):
+            synthetic = distill_gpu_smoke._resolve_teacher(work)
+            self.assertTrue(synthetic.is_file())
 
 
 if __name__ == "__main__":
