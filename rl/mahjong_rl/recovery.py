@@ -140,9 +140,9 @@ def source_identity() -> dict:
     return sources
 
 
-def compatibility(config: TrainConfig) -> dict:
+def compatibility(device_name: str) -> dict:
     sources = source_identity()
-    device = torch.device(config.device)
+    device = torch.device(device_name)
     runtime = {
         "device": str(device),
         "default_dtype": str(torch.get_default_dtype()),

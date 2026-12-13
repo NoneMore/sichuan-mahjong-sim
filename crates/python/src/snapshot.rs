@@ -343,24 +343,14 @@ pub(super) struct PairedDecision {
     /// Number of canonical candidate rows (identical across v1 and v2).
     #[pyo3(get)]
     candidate_count: usize,
+    #[pyo3(get)]
     v1: Py<Decision>,
+    #[pyo3(get)]
     v2: Py<DecisionV2>,
 }
 
 #[pymethods]
 impl PairedDecision {
-    /// Encoding v1 snapshot for this decision.
-    #[getter]
-    fn v1(&self, py: Python<'_>) -> Py<Decision> {
-        self.v1.clone_ref(py)
-    }
-
-    /// Encoding v2 snapshot for this decision.
-    #[getter]
-    fn v2(&self, py: Python<'_>) -> Py<DecisionV2> {
-        self.v2.clone_ref(py)
-    }
-
     fn __repr__(&self) -> String {
         format!(
             "PairedDecision(decision_id={}, actor_seat={}, stage={}, candidate_count={})",

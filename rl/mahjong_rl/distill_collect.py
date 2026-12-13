@@ -10,8 +10,8 @@ from typing import Any
 import mahjong_eval
 import numpy as np
 import torch
-from mahjong_bc.constants import ENCODING_V2_VERSION, ENCODING_VERSION
-from mahjong_bc.encoding_v2 import DecisionInputsV2, pad_decision_inputs_v2
+from mahjong_bc.constants import ENCODING_VERSION
+from mahjong_bc.encoding_v2 import DecisionInputsV2
 from mahjong_bc.policy import PolicyModel
 from mahjong_eval.execution import (
     AcceptedDecision,
@@ -22,40 +22,16 @@ from mahjong_eval.execution import (
 )
 from torch import Tensor
 
-from .config import U64_MAX
+from .config import U64_MAX, integer
 from .distill_loss import verify_paired_decision_alignment
-from .encoding import V1Adapter, V2Adapter
+from .encoding import SnapshotV2, V1Adapter, V2Adapter
 from .model import FiniteChecks, legal_log_probs
 
 TEACHER_POLICY_ID = "teacher_v1"
 
 
 @dataclass(frozen=True, slots=True)
-class DistillSample:
-    """One multi-candidate Encoding v2 decision paired with frozen Teacher log-probs."""
-
-    tiles: np.ndarray
-    players: np.ndarray
-    player_scores: np.ndarray
-    global_features: np.ndarray
-    history: np.ndarray
-    candidates: np.ndarray
-    history_len: int
-    stage: int
-    teacher_log_probs: np.ndarray
-
-    @property
-    def encoding_version(self) -> int:
-        return ENCODING_V2_VERSION
-
-    @property
-    def candidate_count(self) -> int:
-        return int(self.candidates.shape[0])
-
-
-@dataclass(frozen=True, slots=True)
-class _TeacherChoiceMeta:
-    key: tuple[str, int, int]
+class DistillSample(SnapshotV2):
     teacher_log_probs: np.ndarray
 
 
@@ -77,8 +53,8 @@ def scan_split_seeds(split: str, start: int, count: int) -> tuple[tuple[int, ...
     """Scan ``count`` ascending seeds belonging strictly to ``split``."""
     if split not in ("train", "validation", "test"):
         raise ValueError(f"unsupported seed split {split!r}")
-    if count <= 0:
-        raise ValueError("seed count must be positive")
+    integer(start, "seed start", 0, U64_MAX)
+    integer(count, "seed count")
     seeds: list[int] = []
     cursor = start
     while len(seeds) < count:
@@ -130,86 +106,10 @@ class TeacherDistillSelector:
         choices: list[Choice] = []
         for row, (request, index) in enumerate(zip(requests, chosen, strict=True)):
             count = request.decision.candidate_count
-            row_logs = np.array(logs_cpu[row, :count], dtype=np.float32, copy=True)
+            row_logs = logs_cpu[row, :count].copy()
             row_logs.setflags(write=False)
-            key = (request.game_id, request.seat, request.decision.decision_id)
-            choices.append(Choice(int(index), _TeacherChoiceMeta(key, row_logs)))
+            choices.append(Choice(index, row_logs))
         return choices
-
-
-class _PairedCollector:
-    def __init__(
-        self,
-        v2_adapter: V2Adapter,
-        *,
-        verify_alignment: bool = False,
-        trusted_native: bool = True,
-    ) -> None:
-        self.v2_adapter = v2_adapter
-        self.verify_alignment = verify_alignment
-        self.trusted_native = trusted_native
-        self.samples: list[DistillSample] = []
-
-    def accept(self, event: AcceptedDecision) -> None:
-        if event.forced:
-            return
-        decision = event.request.decision
-        if decision.candidate_count <= 1:
-            return
-
-        meta = event.metadata
-        expected_key = (event.request.game_id, event.request.seat, decision.decision_id)
-        if (
-            type(meta) is not _TeacherChoiceMeta
-            or meta.key != expected_key
-            or meta.teacher_log_probs.shape != (decision.candidate_count,)
-            or meta.teacher_log_probs.dtype != np.float32
-            or not np.isfinite(meta.teacher_log_probs).all()
-        ):
-            raise ValueError("distillation teacher metadata is invalid or misaligned")
-
-        v1_decision = decision.v1
-        v2_decision = decision.v2
-        if self.verify_alignment:
-            verify_paired_decision_alignment(v1_decision, v2_decision)
-        elif (
-            v1_decision.decision_id != v2_decision.decision_id
-            or v1_decision.actor_seat != v2_decision.actor_seat
-            or v1_decision.stage != v2_decision.stage
-            or v1_decision.candidate_count != v2_decision.candidate_count
-        ):
-            raise ValueError("paired v1/v2 decision header mismatch")
-
-        owned = self.trusted_native and type(v2_decision) is mahjong_eval.DecisionV2
-        if not owned:
-            self.v2_adapter.validate_forced_decision(v2_decision)
-            pad_decision_inputs_v2([v2_decision])
-
-        def snapshot(array: np.ndarray) -> np.ndarray:
-            if not owned or not array.flags.owndata:
-                array = array.copy()
-            array.setflags(write=False)
-            return array
-
-        history = v2_decision.history
-        length = int(getattr(v2_decision, "history_len", len(history)))
-        max_len = self.v2_adapter.max_history_len
-        if max_len is not None and len(history) > max_len:
-            history = history[len(history) - max_len :]
-
-        self.samples.append(
-            DistillSample(
-                tiles=snapshot(v2_decision.tiles),
-                players=snapshot(v2_decision.players),
-                player_scores=snapshot(v2_decision.player_scores),
-                global_features=snapshot(v2_decision.global_features),
-                history=snapshot(history),
-                candidates=snapshot(v2_decision.candidates),
-                history_len=length,
-                stage=int(v2_decision.stage),
-                teacher_log_probs=meta.teacher_log_probs,
-            )
-        )
 
 
 def collect_paired_dataset(
@@ -227,17 +127,16 @@ def collect_paired_dataset(
     history_batch_capacity: int | None = None,
     candidate_batch_capacity: int | None = None,
     verify_candidate_alignment: bool = False,
-    game_id_prefix: str = "distill",
 ) -> CollectedDataset:
     """Roll out complete games with a frozen v1 Teacher and collect paired v2 samples."""
     seeds, next_cursor = scan_split_seeds(split, seed_cursor, num_games)
     specs = [
         GameSpec(
-            f"{game_id_prefix}-{split}-{index:06d}-{seed:016x}",
+            f"distill-{split}-{seed:016x}",
             seed,
             (TEACHER_POLICY_ID,) * 4,
         )
-        for index, seed in enumerate(seeds)
+        for seed in seeds
     ]
     v2_adapter = V2Adapter(
         max_history_len=max_history_len,
@@ -250,11 +149,19 @@ def collect_paired_dataset(
         generator,
         candidate_batch_capacity=candidate_batch_capacity,
     )
-    collector = _PairedCollector(
-        v2_adapter,
-        verify_alignment=verify_candidate_alignment,
-        trusted_native=True,
-    )
+    samples: list[DistillSample] = []
+
+    def accept(event: AcceptedDecision) -> None:
+        # Native fast-forward exposes only non-forced, candidate-aligned pairs.
+        decision = event.request.decision
+        if verify_candidate_alignment:
+            verify_paired_decision_alignment(decision.v1, decision.v2)
+        samples.append(
+            DistillSample(
+                **v2_adapter.snapshot_fields(decision.v2, trusted_native=True),
+                teacher_log_probs=event.metadata,
+            )
+        )
 
     started = perf_counter()
     execution = execute_games(
@@ -263,31 +170,26 @@ def collect_paired_dataset(
         batch_size=batch_size,
         concurrent_games=concurrent_games,
         decision_limit=decision_limit,
-        on_selector_decision=collector.accept,
+        on_selector_decision=accept,
     )
     elapsed = perf_counter() - started
 
     total_decisions = sum(game.decisions for game in execution.games)
     forced_decisions = sum(game.forced_decisions for game in execution.games)
     expected_non_forced = total_decisions - forced_decisions
-    if len(collector.samples) != expected_non_forced:
+    if len(samples) != expected_non_forced:
         raise ValueError(
-            f"collected {len(collector.samples)} samples, expected {expected_non_forced} "
+            f"collected {len(samples)} samples, expected {expected_non_forced} "
             f"non-forced decisions across {len(execution.games)} games"
         )
-    if not collector.samples:
-        raise ValueError("paired distillation collection produced zero multi-candidate samples")
-
-    samples = tuple(collector.samples)
-    hist_dist = v2_adapter.history_length_distribution(samples)
     return CollectedDataset(
-        samples=samples,
+        samples=tuple(samples),
         seeds=seeds,
         next_seed_cursor=next_cursor,
         games_count=len(execution.games),
         total_decisions=total_decisions,
         forced_decisions=forced_decisions,
-        history_length_distribution=hist_dist,
+        history_length_distribution=v2_adapter.history_length_distribution(samples),
         collection_seconds=elapsed,
     )
 

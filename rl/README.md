@@ -143,7 +143,7 @@ mahjong-rl distill-resume --run-dir runs/distill-v2 --iterations 4
 mahjong-rl distill-status --run-dir runs/distill-v2 --include-diagnostics
 mahjong-rl distill-export --run-dir runs/distill-v2 --out checkpoints/student-v2.pt
 mahjong-rl distill-arena --student checkpoints/student-v2.pt \
-  --teacher artifacts/rl-baseline-v2/models/seed-7.pt --out runs/distill-arena
+  --teacher runs/distill-v2/teacher.pt --out runs/distill-arena
 mahjong-rl train --checkpoint checkpoints/student-v2.pt --run-dir runs/ppo-from-distill
 ```
 
@@ -153,3 +153,6 @@ train and validation games use disjoint native seed splits (`train` vs
 copy of the source Teacher (`teacher.pt`) and per-iteration diagnostics
 (`distill_diagnostics.jsonl`). Exported checkpoints preserve `source_teacher`
 identity, `distill_config`, validation metrics, and `max_history_len` when set.
+Use the same history window in the PPO configuration. `distill-arena` checks
+that the Teacher matches the exported source digest; use `--matchup 2v2` to
+compare only those two policies, or the general Arena CLI for other opponents.

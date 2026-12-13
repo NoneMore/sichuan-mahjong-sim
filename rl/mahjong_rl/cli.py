@@ -197,7 +197,8 @@ def main(argv: list[str] | None = None) -> int:
     d_arena.add_argument("--num-seeds", type=int, default=4)
     d_arena.add_argument("--seed-start", type=int, default=0)
     d_arena.add_argument(
-        "--matchup", choices=("round_robin", "2v2"), default="round_robin"
+        "--matchup", choices=("round_robin", "2v2"), default="round_robin",
+        help="three-policy round robin or Student vs source Teacher only (2v2)",
     )
     d_arena.add_argument(
         "--no-native-teacher",
@@ -289,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
             parsed_seeds = (
                 None
                 if args.seeds is None
-                else [int(part.strip()) for part in args.seeds.split(",") if part.strip()]
+                else [int(part.strip()) for part in args.seeds.split(",")]
             )
             result = distill_evaluate_arena(
                 args.student,

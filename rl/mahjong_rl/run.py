@@ -286,7 +286,7 @@ def train(
     directory = Path(directory).resolve()
     if (directory / COMMIT_NAME).exists():
         raise ValueError("run already has an RL commit; use resume")
-    runtime = compatibility(config)
+    runtime = compatibility(config.device)
     if checkpoint is not None:
         loaded, identity = read_checkpoint(Path(checkpoint))
         validate_encoding_config(

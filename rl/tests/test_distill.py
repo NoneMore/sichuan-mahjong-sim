@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import copy
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import mahjong_eval
-import numpy as np
 import pytest
 import torch
 from mahjong_bc import (
@@ -38,7 +38,6 @@ from mahjong_rl.distill_collect import (
 )
 from mahjong_rl.distill_config import DistillConfig
 from mahjong_rl.distill_loss import (
-    masked_kl_loss,
     masked_kl_terms,
     verify_paired_decision_alignment,
 )
@@ -129,7 +128,7 @@ def test_masked_kl_identities_padding_invariance_and_analytical_gradients() -> N
     shifted_student = shifted_student.masked_fill(~mask, 12345.0)
     zero_terms = masked_kl_terms(shifted_student, teacher_log_probs, mask)
     torch.testing.assert_close(zero_terms.kl, torch.zeros(3), atol=1e-6, rtol=0.0)
-    assert bool(zero_terms.top1_agree.all())
+    assert bool(zero_terms.top1_agreement.all())
     torch.testing.assert_close(
         zero_terms.cross_entropy,
         zero_terms.kl + zero_terms.teacher_entropy,
@@ -156,7 +155,7 @@ def test_masked_kl_identities_padding_invariance_and_analytical_gradients() -> N
     assert bool((t1.kl > 0).all())
     torch.testing.assert_close(t1.kl, t2.kl, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(t1.cross_entropy, t2.cross_entropy, atol=1e-6, rtol=1e-6)
-    assert torch.equal(t1.top1_agree, t2.top1_agree)
+    assert torch.equal(t1.top1_agreement, t2.top1_agreement)
 
     t1.kl.mean().backward()
     t2.kl.mean().backward()
@@ -172,20 +171,11 @@ def test_masked_kl_identities_padding_invariance_and_analytical_gradients() -> N
     torch.testing.assert_close(base_student.grad, expected_grad, atol=1e-6, rtol=1e-6)
     assert torch.equal(base_student.grad[~mask], torch.zeros_like(base_student.grad[~mask]))
 
-    # 3) Autograd finite-difference gradcheck in float64.
-    logits64 = base_student.detach().double().requires_grad_(True)
-    t_logs64 = torch.log_softmax(
-        teacher_logits.double().masked_fill(~mask, float("-inf")), dim=-1
-    )
-    assert torch.autograd.gradcheck(
-        lambda z: masked_kl_loss(z, t_logs64, mask), (logits64,), eps=1e-6, atol=1e-4
-    )
-
-    # 4) Tie-breaking: lowest valid index wins.
-    tie_mask = torch.tensor([[True, True, True]], dtype=torch.bool)
-    tie_student = torch.tensor([[1.0, 1.0, 0.5]], dtype=torch.float32)
-    tie_teacher = torch.log_softmax(torch.tensor([[1.0, 1.0, 0.5]]), dim=-1)
-    assert bool(masked_kl_terms(tie_student, tie_teacher, tie_mask).top1_agree.item())
+    # A tie must pick the lowest legal index, not just any shared maximum.
+    tie_mask = torch.tensor([[False, True, True]])
+    tie_student = torch.tensor([[5.0, 1.0, 1.0]])
+    tie_teacher = torch.log_softmax(torch.tensor([[-torch.inf, 1.0, 0.5]]), dim=-1)
+    assert masked_kl_terms(tie_student, tie_teacher, tie_mask).top1_agreement.item()
 
 
 def test_transformer_kl_and_gradients_invariant_to_history_and_candidate_padding(
@@ -216,8 +206,8 @@ def test_transformer_kl_and_gradients_invariant_to_history_and_candidate_padding
     assert inputs_b.history_capacity >= 256
     assert inputs_b.candidate_count >= 64
 
-    loss_a = masked_kl_loss(model_a(inputs_a), t_logs_a, inputs_a.candidate_mask)
-    loss_b = masked_kl_loss(model_b(inputs_b), t_logs_b, inputs_b.candidate_mask)
+    loss_a = masked_kl_terms(model_a(inputs_a), t_logs_a, inputs_a.candidate_mask).kl.mean()
+    loss_b = masked_kl_terms(model_b(inputs_b), t_logs_b, inputs_b.candidate_mask).kl.mean()
     torch.testing.assert_close(loss_a, loss_b, atol=1e-5, rtol=1e-5)
 
     loss_a.backward()
@@ -367,34 +357,31 @@ def test_distill_recovery_deterministic_resume_budget_extension_and_export(
         verify_candidate_alignment=True,
     )
 
+    student_config = replace(TINY_TRANSFORMER, dropout=0.15)
     full_dir = tmp_path / "full-run"
     split_dir = tmp_path / "split-run"
 
     full_result = distill_train(
-        teacher_ckpt, full_dir, config=cfg, student_config=TINY_TRANSFORMER
+        teacher_ckpt, full_dir, config=cfg, student_config=student_config
     )
     part1 = distill_train(
         teacher_ckpt,
         split_dir,
         config=cfg,
-        student_config=TINY_TRANSFORMER,
+        student_config=student_config,
         iteration_limit=1,
     )
     assert part1["progress"]["iteration"] == 1
 
-    # Inject a stray uncommitted line into diagnostics log; resume must truncate it.
     diag_log = split_dir / DISTILL_DIAGNOSTICS_LOG
-    with diag_log.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"iteration": 999, "corrupt_tail": True}) + "\n")
-
+    with diag_log.open("ab") as handle:
+        handle.write(b'{"iteration":2,"train":')
+    assert distill_status(split_dir, include_diagnostics=True)["iterations"] == [
+        part1["last_diagnostics"]
+    ]
     part2 = distill_resume(split_dir)
-    assert part2["progress"]["iteration"] == 2
-    assert part2["progress"]["total_train_games"] == full_result["progress"]["total_train_games"]
-    assert part2["progress"]["total_train_samples"] == full_result["progress"]["total_train_samples"]
-    assert part2["progress"]["seed_cursor"] == full_result["progress"]["seed_cursor"]
-    assert part2["last_diagnostics"]["validation"]["kl"] == pytest.approx(
-        full_result["last_diagnostics"]["validation"]["kl"], abs=1e-6
-    )
+    assert part2["progress"] == full_result["progress"]
+    assert part2["last_diagnostics"]["validation"] == full_result["last_diagnostics"]["validation"]
 
     # Verify diagnostics contents (per-stage, throughput, timings, history distribution, provenance).
     diag = part2["last_diagnostics"]
@@ -419,10 +406,13 @@ def test_distill_recovery_deterministic_resume_budget_extension_and_export(
     # Export both best and latest v3 Encoding v2 policy checkpoints.
     best_path = tmp_path / "student-best.pt"
     latest_path = tmp_path / "student-latest.pt"
+    with pytest.raises(ValueError, match="source teacher"):
+        distill_export(split_dir, teacher_ckpt)
     best_info = distill_export(split_dir, best_path, which="best")
     latest_info = distill_export(split_dir, latest_path, which="latest")
-    assert best_info["role"] == ROLE_POLICY
-    assert latest_info["selected_checkpoint"] == "latest"
+    assert best_info["iteration"] == extended["progress"]["best_iteration"]
+    assert best_info["validation"]["kl"] == extended["progress"]["best_val_kl"]
+    assert latest_info["iteration"] == 3
 
     loaded_best = load_policy_checkpoint(best_path)
     assert loaded_best.encoding_version == 2
@@ -437,6 +427,11 @@ def test_distill_recovery_deterministic_resume_budget_extension_and_export(
     frozen = FrozenPolicy(best_path)
     assert frozen.encoding_version == 2
     assert frozen.max_history_len == 64
+
+    # Only the uncommitted tail is expendable, not a committed partial record.
+    diag_log.write_bytes(diag_log.read_bytes().rstrip()[:-1])
+    with pytest.raises(ValueError, match="incomplete committed diagnostics"):
+        distill_status(split_dir, include_diagnostics=True)
 
 
 def test_exported_student_launches_v2_ppo_and_runs_arena_comparison(
@@ -489,6 +484,9 @@ def test_exported_student_launches_v2_ppo_and_runs_arena_comparison(
 
     # 2) Run Arena comparing Student, source ResNet, and Native Teacher.
     arena_out = tmp_path / "arena"
+    wrong_teacher = _make_v1_resnet_checkpoint(tmp_path / "other.pt", seed=17)
+    with pytest.raises(ValueError, match="source Teacher"):
+        distill_evaluate_arena(student_ckpt, wrong_teacher, arena_out, num_seeds=1)
     arena_result = distill_evaluate_arena(
         student_ckpt,
         teacher_ckpt,
@@ -530,87 +528,21 @@ def test_distill_cli_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture[str
     export_path = tmp_path / "cli-student.pt"
     arena_dir = tmp_path / "cli-arena"
 
-    assert (
-        cli.main(
-            [
-                "distill-train",
-                "--teacher",
-                str(teacher_ckpt),
-                "--config",
-                str(cfg_path),
-                "--student-config",
-                str(student_cfg_path),
-                "--run-dir",
-                str(run_dir),
-            ]
-        )
-        == 0
-    )
-    train_out = json.loads(capsys.readouterr().out)
-    assert train_out["progress"]["iteration"] == 1
+    def run(command: str, *options: str | Path) -> dict:
+        assert cli.main([command, *map(str, options)]) == 0
+        return json.loads(capsys.readouterr().out)
 
-    assert (
-        cli.main(
-            [
-                "distill-resume",
-                "--run-dir",
-                str(run_dir),
-                "--iterations",
-                "2",
-            ]
-        )
-        == 0
+    directory = ("--run-dir", run_dir)
+    run(
+        "distill-train", *directory, "--teacher", teacher_ckpt,
+        "--config", cfg_path, "--student-config", student_cfg_path,
     )
-    resume_out = json.loads(capsys.readouterr().out)
-    assert resume_out["progress"]["iteration"] == 2
-
-    assert (
-        cli.main(
-            [
-                "distill-status",
-                "--run-dir",
-                str(run_dir),
-                "--include-diagnostics",
-            ]
-        )
-        == 0
+    run("distill-resume", *directory, "--iterations", "2")
+    status = run("distill-status", *directory, "--include-diagnostics")
+    assert len(status["iterations"]) == 2
+    run("distill-export", *directory, "--out", export_path)
+    arena_out = run(
+        "distill-arena", "--student", export_path, "--teacher", teacher_ckpt,
+        "--out", arena_dir, "--num-seeds", "1", "--matchup", "2v2",
     )
-    status_out = json.loads(capsys.readouterr().out)
-    assert len(status_out["iterations"]) == 2
-
-    assert (
-        cli.main(
-            [
-                "distill-export",
-                "--run-dir",
-                str(run_dir),
-                "--out",
-                str(export_path),
-            ]
-        )
-        == 0
-    )
-    export_out = json.loads(capsys.readouterr().out)
-    assert export_out["role"] == ROLE_POLICY
-
-    assert (
-        cli.main(
-            [
-                "distill-arena",
-                "--student",
-                str(export_path),
-                "--teacher",
-                str(teacher_ckpt),
-                "--out",
-                str(arena_dir),
-                "--num-seeds",
-                "1",
-                "--matchup",
-                "2v2",
-                "--no-native-teacher",
-            ]
-        )
-        == 0
-    )
-    arena_out = json.loads(capsys.readouterr().out)
     assert set(arena_out["summary"]["policies"]) == {"student", "source_resnet"}

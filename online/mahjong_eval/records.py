@@ -228,13 +228,20 @@ def load_checkpoint_with_identity(
     device: Any = "cpu",
 ) -> tuple[Any, dict[str, Any]]:
     """Load and hash the same bytes even if the path is later replaced."""
-    from mahjong_bc.checkpoint import load_checkpoint_bytes
-
     source = Path(path).resolve()
     try:
         data = source.read_bytes()
     except OSError as exc:
         raise RecordError(f"cannot read checkpoint {source}: {exc}") from exc
+    return load_checkpoint_bytes_with_identity(data, source, device=device)
+
+
+def load_checkpoint_bytes_with_identity(
+    data: bytes, source: Path, *, device: Any = "cpu"
+) -> tuple[Any, dict[str, Any]]:
+    """Identify the exact checkpoint bytes used for loading and persistence."""
+    from mahjong_bc.checkpoint import load_checkpoint_bytes
+
     loaded = load_checkpoint_bytes(data, path=source, device=device)
     return loaded, {
         "path": str(source),

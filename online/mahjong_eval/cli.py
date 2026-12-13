@@ -444,18 +444,64 @@ def _cmd_arena(args: argparse.Namespace) -> int:
     schedule = cfg.get("schedule", arena.DEFAULT_ARENA_SCHEDULE)
     if schedule != arena.DEFAULT_ARENA_SCHEDULE:
         raise arena.ArenaError("only fast_forward Arena plans can be executed")
-    batch_size = _require_positive("batch_size", option("batch_size", execution.DEFAULT_BATCH_SIZE))
-    concurrent_games = _require_positive(
-        "concurrent_games", option("concurrent_games", execution.DEFAULT_CONCURRENT_GAMES)
+    plan, registry, teacher_cache = prepare_arena(
+        policy_specs, matchup_dict, seeds, split,
+        explicit_games=explicit_games,
+        batch_size=option("batch_size", execution.DEFAULT_BATCH_SIZE),
+        concurrent_games=option("concurrent_games", execution.DEFAULT_CONCURRENT_GAMES),
+        decision_limit=option("decision_limit"),
+        teacher_cache_bytes=option("teacher_cache_bytes"),
+        device=option("device", "cpu"),
     )
-    raw_limit = option("decision_limit")
-    if raw_limit is not None and not 1 <= _require_positive("decision_limit", raw_limit) <= _U64_MAX:
+    run_result = arena.run_arena(
+        plan,
+        policies=registry,
+        out=args.out,
+        teacher_cache=teacher_cache,
+    )
+    _emit(
+        {
+            "command": "arena",
+            "matchup": matchup_mode,
+            "split": split,
+            "seeds": seeds,
+            "out": str(run_result.directory),
+            "plan": str(run_result.plan_path),
+            "records": str(run_result.records_path),
+            "costs": str(run_result.costs_path),
+            "summary": str(run_result.summary_path),
+            "result": run_result.summary,
+        }
+    )
+    return 0
+
+
+def prepare_arena(
+    policy_specs: Sequence[arena.PolicySpec],
+    matchup_dict: dict[str, Any],
+    seeds: Sequence[int],
+    split: str,
+    *,
+    batch_size: int,
+    concurrent_games: int,
+    device: str,
+    teacher_cache_bytes: int | None,
+    decision_limit: int | None = None,
+    explicit_games: tuple[execution.GameSpec, ...] | None = None,
+) -> tuple[arena.ArenaPlan, dict[str, execution.Selector | execution.NativeTeacher], Any]:
+    """Load policies once and expose their provenance before executing the plan."""
+    schedule = arena.DEFAULT_ARENA_SCHEDULE
+    _require_positive("batch_size", batch_size)
+    _require_positive("concurrent_games", concurrent_games)
+    if decision_limit is not None and _require_positive(
+        "decision_limit", decision_limit
+    ) > _U64_MAX:
         raise arena.ArenaError("--decision-limit must fit in an unsigned 64-bit integer")
-    raw_cache = option("teacher_cache_bytes")
-    if raw_cache is not None and _require_nonnegative("teacher_cache_bytes", raw_cache) > 2 * sys.maxsize + 1:
+    if teacher_cache_bytes is not None and _require_nonnegative(
+        "teacher_cache_bytes", teacher_cache_bytes
+    ) > 2 * sys.maxsize + 1:
         raise arena.ArenaError("--teacher-cache-bytes exceeds the native size range")
-    device_arg = option("device", "cpu")
-    if not isinstance(device_arg, str) or not device_arg.strip():
+    if not isinstance(device, str) or not device.strip():
         raise arena.ArenaError("--device must be a nonempty string")
 
     has_checkpoint = any(
@@ -478,20 +524,14 @@ def _cmd_arena(args: argparse.Namespace) -> int:
 
     import mahjong_eval
 
-    decision_limit = (
-        int(mahjong_eval.DEFAULT_DECISION_LIMIT)
-        if raw_limit is None
-        else int(raw_limit)
-    )
-    teacher_cache_bytes = (
-        int(mahjong_eval.DEFAULT_TEACHER_CACHE_BYTES)
-        if raw_cache is None
-        else int(raw_cache)
-    )
+    if decision_limit is None:
+        decision_limit = mahjong_eval.DEFAULT_DECISION_LIMIT
+    if teacher_cache_bytes is None:
+        teacher_cache_bytes = mahjong_eval.DEFAULT_TEACHER_CACHE_BYTES
 
     registry, policy_metadata, resolved_device = arena.load_arena_policies(
         policy_specs,
-        device=device_arg,
+        device=device,
         supported_encodings=supported_encodings,
     )
     used_encodings = sorted(
@@ -541,27 +581,7 @@ def _cmd_arena(args: argparse.Namespace) -> int:
         games=explicit_games,
     )
 
-    run_result = arena.run_arena(
-        plan,
-        policies=registry,
-        out=args.out,
-        teacher_cache=teacher_cache,
-    )
-    _emit(
-        {
-            "command": "arena",
-            "matchup": matchup_mode,
-            "split": split,
-            "seeds": seeds,
-            "out": str(run_result.directory),
-            "plan": str(run_result.plan_path),
-            "records": str(run_result.records_path),
-            "costs": str(run_result.costs_path),
-            "summary": str(run_result.summary_path),
-            "result": run_result.summary,
-        }
-    )
-    return 0
+    return plan, registry, teacher_cache
 
 
 def _cmd_finalize(args: argparse.Namespace) -> int:

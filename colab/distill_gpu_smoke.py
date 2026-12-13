@@ -1,24 +1,4 @@
-"""End-to-end Encoding v1 -> v2 policy distillation GPU smoke & small-scale entry point.
-
-Run on a bootstrapped Colab T4 VM with an uploaded v1 ResNet RL checkpoint:
-    colab upload -s mahjong artifacts/rl-baseline-v2/models/seed-7.pt content/teacher.pt
-    colab exec -s mahjong --timeout 900 -f colab/distill_gpu_smoke.py \
-      --env MAHJONG_DISTILL_TEACHER=/content/teacher.pt
-
-For a zero-upload GPU smoke test using a synthetic v1 suit-rank-resnet teacher:
-    colab exec -s mahjong --timeout 900 -f colab/distill_gpu_smoke.py \
-      --env MAHJONG_SYNTHETIC_TEACHER=1
-
-For small-scale distillation (larger budget, still exploratory):
-    colab exec -s mahjong --timeout 1800 -f colab/distill_gpu_smoke.py \
-      --env MAHJONG_DISTILL_TEACHER=/content/teacher.pt \
-      --env MAHJONG_DISTILL_MODE=small
-
-Or locally on any CUDA (or CPU with MAHJONG_ALLOW_CPU=1) machine:
-    MAHJONG_SMOKE_DIR=./runs/distill-smoke \
-      MAHJONG_DISTILL_TEACHER=./artifacts/rl-baseline-v2/models/seed-7.pt \
-      python colab/distill_gpu_smoke.py
-"""
+"""Run policy distillation, Arena and optional PPO handoff (see colab/README.md)."""
 
 from __future__ import annotations
 
@@ -60,18 +40,15 @@ def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> str:
 
 
 def _resolve_teacher(work: Path) -> Path:
-    from mahjong_bc import ROLE_POLICY, ModelConfig, build_policy, save_checkpoint
-
     raw = os.environ.get("MAHJONG_DISTILL_TEACHER", "").strip()
     if raw:
         teacher = Path(raw).resolve()
         if not teacher.is_file():
             raise SystemExit(f"MAHJONG_DISTILL_TEACHER does not exist: {teacher}")
         return teacher
-    default_teacher = Path("/content/teacher.pt")
-    if default_teacher.is_file():
-        return default_teacher.resolve()
     if os.environ.get("MAHJONG_SYNTHETIC_TEACHER") == "1":
+        from mahjong_bc import ROLE_POLICY, ModelConfig, build_policy, save_checkpoint
+
         synthetic = work / "synthetic-teacher-v1.pt"
         cfg = ModelConfig(
             architecture="suit-rank-resnet",
@@ -83,6 +60,9 @@ def _resolve_teacher(work: Path) -> Path:
         save_checkpoint(synthetic, model, role=ROLE_POLICY, metrics={"synthetic": True})
         print(f"Created synthetic v1 suit-rank-resnet teacher: {synthetic}", flush=True)
         return synthetic
+    default_teacher = Path("/content/teacher.pt")
+    if default_teacher.is_file():
+        return default_teacher.resolve()
     raise SystemExit(
         "Specify MAHJONG_DISTILL_TEACHER=/path/to/v1-resnet.pt "
         "(or set MAHJONG_SYNTHETIC_TEACHER=1 for a synthetic smoke test)"
@@ -135,8 +115,6 @@ def main() -> int:
     epochs = _env_int("MAHJONG_DISTILL_EPOCHS", 2)
     lr = _env_float("MAHJONG_DISTILL_LR", 3e-4)
     max_history_len = _env_int("MAHJONG_DISTILL_MAX_HISTORY_LEN", None)
-    history_cap = _env_int("MAHJONG_DISTILL_HISTORY_BATCH_CAPACITY", None)
-    candidate_cap = _env_int("MAHJONG_DISTILL_CANDIDATE_BATCH_CAPACITY", None)
     verify_alignment = os.environ.get(
         "MAHJONG_DISTILL_VERIFY_ALIGNMENT", "0" if is_small else "1"
     ) == "1"
@@ -154,24 +132,17 @@ def main() -> int:
         "minibatch_size": minibatch_size,
         "optimizer": {"lr": lr},
         "verify_candidate_alignment": verify_alignment,
+        "max_history_len": max_history_len,
+        "history_batch_capacity": _env_int("MAHJONG_DISTILL_HISTORY_BATCH_CAPACITY"),
+        "candidate_batch_capacity": _env_int("MAHJONG_DISTILL_CANDIDATE_BATCH_CAPACITY"),
     }
-    if max_history_len is not None:
-        distill_config["max_history_len"] = max_history_len
-    if history_cap is not None:
-        distill_config["history_batch_capacity"] = history_cap
-    if candidate_cap is not None:
-        distill_config["candidate_batch_capacity"] = candidate_cap
     config_path.write_text(json.dumps(distill_config, indent=2) + "\n", encoding="utf-8")
 
-    # Small TransformerConfig is the default Student architecture.
-    student_cfg = TransformerConfig(
-        d_model=_env_int("MAHJONG_V2_D_MODEL", 96),
-        layers=_env_int("MAHJONG_V2_LAYERS", 6),
-        heads=_env_int("MAHJONG_V2_HEADS", 4),
-        ffn_hidden=_env_int("MAHJONG_V2_FFN_HIDDEN", 256),
-        decoder_layers=_env_int("MAHJONG_V2_DECODER_LAYERS", 1),
-        dropout=0.0,
-    )
+    student_cfg = TransformerConfig(**{
+        name: value
+        for name in ("d_model", "layers", "heads", "ffn_hidden", "decoder_layers")
+        if (value := _env_int(f"MAHJONG_V2_{name.upper()}")) is not None
+    })
     student_config_path.write_text(
         json.dumps(student_cfg.to_dict(), indent=2) + "\n", encoding="utf-8"
     )
@@ -179,7 +150,6 @@ def main() -> int:
     env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     rl_cmd = [sys.executable, "-m", "mahjong_rl"]
 
-    # 1) Initial iteration commit.
     _run(
         [
             *rl_cmd,
@@ -199,15 +169,13 @@ def main() -> int:
         env=env,
     )
 
-    # 2) Resume remaining iterations (and exercise budget extension in smoke mode).
     resume_cmd = [*rl_cmd, "distill-resume", "--run-dir", str(run_dir)]
     if not is_small:
         resume_cmd.extend(["--iterations", str(iterations + 1)])
     _run(resume_cmd, cwd=work, env=env)
 
-    # 3) Status & export best Student as standard v3 Encoding v2 policy checkpoint.
     status_raw = _run(
-        [*rl_cmd, "distill-status", "--run-dir", str(run_dir), "--include-diagnostics"],
+        [*rl_cmd, "distill-status", "--run-dir", str(run_dir)],
         cwd=work,
         env=env,
     )
@@ -232,7 +200,6 @@ def main() -> int:
     assert policy.max_history_len == max_history_len
     assert policy.metrics is not None and "source_teacher" in policy.metrics
 
-    # 4) Arena comparison: Student vs source ResNet vs Native Teacher.
     _run(
         [
             *rl_cmd,
@@ -240,7 +207,7 @@ def main() -> int:
             "--student",
             str(export_path),
             "--teacher",
-            str(teacher_path),
+            str(run_dir / "teacher.pt"),
             "--out",
             str(arena_dir),
             "--split",
@@ -260,7 +227,6 @@ def main() -> int:
         env=env,
     )
 
-    # 5) Optional v2 PPO startup verification from exported distilled checkpoint.
     ppo_verified = False
     if run_ppo_smoke:
         ppo_cfg: dict = {

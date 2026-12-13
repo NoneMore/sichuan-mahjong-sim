@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import mahjong_eval
 import torch
-from mahjong_bc import resolve_device
 
-from .config import U64_MAX, AdamWConfig, ScheduleConfig, integer, number
+from .config import U64_MAX, AdamWConfig, ScheduleConfig, integer, number, training_device
 
 
 @dataclass(frozen=True)
@@ -24,7 +23,7 @@ class DistillConfig:
     val_games: int = 8
     concurrent_games: int = 64
     batch_size: int = 64
-    decision_limit: int = mahjong_eval.DEFAULT_DECISION_LIMIT
+    decision_limit: int = field(default_factory=lambda: mahjong_eval.DEFAULT_DECISION_LIMIT)
     device: str = "cpu"
     epochs: int = 2
     minibatch_size: int = 128
@@ -76,27 +75,8 @@ class DistillConfig:
             raise ValueError("max_grad_norm must be positive")
         object.__setattr__(self, "max_grad_norm", max_grad_norm)
 
-        if not isinstance(self.device, str):
-            raise TypeError("device must be a string")
-        device = resolve_device(self.device)
-        if device.type == "cpu":
-            device = torch.device("cpu")
-        elif device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
-        object.__setattr__(self, "device", str(device))
-        self.resolved_optimizer()
-
-    def resolved_optimizer(self) -> AdamWConfig:
-        options = self.optimizer
-        is_cuda = self.device.startswith("cuda:")
-        fused = options.fused
-        if fused is None:
-            fused = is_cuda and not options.foreach
-        if (fused or options.foreach) and not is_cuda:
-            raise ValueError("AdamW fused and foreach require CUDA")
-        if fused and options.foreach:
-            raise ValueError("AdamW fused and foreach are mutually exclusive")
-        return replace(options, fused=fused)
+        object.__setattr__(self, "device", training_device(self.device))
+        object.__setattr__(self, "optimizer", self.optimizer.resolve(self.device))
 
     @classmethod
     def from_dict(cls, values: dict[str, Any]) -> DistillConfig:
@@ -116,9 +96,7 @@ class DistillConfig:
         return cls(**resolved)
 
     def to_dict(self) -> dict[str, Any]:
-        result = asdict(self)
-        result["optimizer"] = asdict(self.resolved_optimizer())
-        return result
+        return asdict(self)
 
     def extend(self, total: int) -> DistillConfig:
         integer(total, "iterations")

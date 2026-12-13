@@ -9,32 +9,24 @@ and Arena comparison against the source ResNet and Native Teacher.
 
 from __future__ import annotations
 
-import copy
-import hashlib
-import io
 import json
+import os
 import re
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
 from uuid import uuid4
 
-import numpy as np
 import torch
 from mahjong_bc.checkpoint import (
     atomic_torch_save,
     atomic_write_bytes,
-    load_checkpoint_bytes,
     save_checkpoint,
 )
-from mahjong_bc.config import (
-    TransformerConfig,
-    collect_dependency_versions,
-)
+from mahjong_bc.config import TransformerConfig
 from mahjong_bc.constants import (
     ENCODING_VERSION,
     ROLE_BEST,
@@ -43,9 +35,11 @@ from mahjong_bc.constants import (
 )
 from mahjong_bc.policy import PolicyModel, build_policy
 from mahjong_bc.transformer import MahjongTransformerPolicy
-from mahjong_eval import cli as eval_cli
+from mahjong_eval import arena
+from mahjong_eval.cli import prepare_arena
+from mahjong_eval.records import load_checkpoint_bytes_with_identity
 
-from .config import integer
+from .config import U64_MAX, integer
 from .distill_collect import (
     CollectedDataset,
     DistillSample,
@@ -60,6 +54,7 @@ from .model import FiniteChecks, make_optimizer
 from .profiling import gpu_memory_snapshot
 from .recovery import (
     INITIAL_FIELDS,
+    compatibility,
     initial_identity,
     is_sha256,
     load_model_state,
@@ -100,27 +95,6 @@ _VAL_SEED_XOR = 0x517CC1B727220A95
 _SHUFFLE_SEED_XOR = 0x9E3779B97F4A7C15
 
 
-def _distill_compatibility(config: DistillConfig) -> dict[str, Any]:
-    sources = source_identity()
-    device = torch.device(config.device)
-    runtime: dict[str, Any] = {
-        "device": str(device),
-        "default_dtype": str(torch.get_default_dtype()),
-    }
-    if device.type == "cuda":
-        runtime["cuda"] = {
-            "device_name": torch.cuda.get_device_name(device),
-            "capability": list(torch.cuda.get_device_capability(device)),
-        }
-    dependencies = {
-        **collect_dependency_versions().to_dict(),
-        **{
-            name: version(name) for name in ("mahjong-rl", "mahjong-bc", "mahjong-eval")
-        },
-    }
-    return {"source": sources, "dependencies": dependencies, "runtime": runtime}
-
-
 @dataclass
 class _DistillStreams:
     sample: torch.Generator
@@ -156,8 +130,6 @@ def _val_generator(config: DistillConfig) -> torch.Generator:
 def _create_student(
     student_config: TransformerConfig, run_seed: int
 ) -> MahjongTransformerPolicy:
-    if not isinstance(student_config, TransformerConfig):
-        raise TypeError("student_config must be a TransformerConfig")
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
         torch.random.default_generator.manual_seed(run_seed)
         model = build_policy(student_config)
@@ -175,7 +147,7 @@ def _load_and_persist_teacher(
     except OSError as exc:
         raise ValueError(f"cannot read teacher checkpoint {resolved}: {exc}") from exc
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
-        loaded = load_checkpoint_bytes(data, path=resolved)
+        loaded, identity = load_checkpoint_bytes_with_identity(data, resolved)
     if loaded.role not in (ROLE_BEST, ROLE_POLICY):
         raise ValueError(
             f"distillation teacher {resolved} requires a best or policy checkpoint"
@@ -186,18 +158,6 @@ def _load_and_persist_teacher(
             f"got v{loaded.encoding_version}"
         )
     finite_state(loaded.model.state_dict(), "teacher weights")
-    digest = hashlib.sha256(data).hexdigest()
-    identity = {
-        "path": str(resolved),
-        "sha256": digest,
-        "size_bytes": len(data),
-        "role": loaded.role,
-        "package_version": loaded.package_version,
-        "checkpoint_format_version": loaded.checkpoint_format_version,
-        "model_format_version": loaded.model_config.model_format_version,
-        "encoding_version": loaded.encoding_version,
-        "model_config": loaded.model_config.to_dict(),
-    }
     destination = run_dir / DISTILL_TEACHER_NAME
     if destination.exists():
         if destination.read_bytes() != data:
@@ -213,10 +173,8 @@ def _reload_teacher(
 ) -> PolicyModel:
     teacher_path = run_dir / DISTILL_TEACHER_NAME
     loaded, actual_identity = read_checkpoint(teacher_path)
-    if (
-        actual_identity["sha256"] != expected_identity["sha256"]
-        or loaded.encoding_version != ENCODING_VERSION
-    ):
+    actual_identity["path"] = expected_identity["path"]
+    if initial_identity(actual_identity) != expected_identity:
         raise ValueError(
             f"persisted teacher integrity check failed at {teacher_path}"
         )
@@ -225,9 +183,21 @@ def _reload_teacher(
 
 def _cpu_state_dict(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     return {
-        name: tensor.detach().cpu().clone()
+        name: tensor.detach().to("cpu", copy=True)
         for name, tensor in model.state_dict().items()
     }
+
+
+@contextmanager
+def _dropout_rng(device: torch.device, seed: int) -> Iterator[None]:
+    # Dropout uses the default generator. Key it by iteration so retries replay
+    # the same masks without depending on (or advancing) the caller's RNG.
+    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+        if device.type == "cuda":
+            torch.cuda.manual_seed(seed)
+        else:
+            torch.random.default_generator.manual_seed(seed)
+        yield
 
 
 @contextmanager
@@ -259,12 +229,7 @@ def train_distill_epochs(
     if not samples:
         raise ValueError("cannot train distillation on an empty dataset")
     num_samples = len(samples)
-    kl_chunks: list[np.ndarray] = []
-    ce_chunks: list[np.ndarray] = []
-    t_ent_chunks: list[np.ndarray] = []
-    s_ent_chunks: list[np.ndarray] = []
-    agree_chunks: list[np.ndarray] = []
-    stage_chunks: list[np.ndarray] = []
+    batches = []
     grad_norms: list[float] = []
 
     student.train()
@@ -292,22 +257,9 @@ def train_distill_epochs(
                     student, optimizer, loss, max_grad_norm, checks=checks
                 )
                 grad_norms.append(float(grad_norm.item()))
-                kl_chunks.append(terms.kl.detach().cpu().numpy())
-                ce_chunks.append(terms.cross_entropy.detach().cpu().numpy())
-                t_ent_chunks.append(terms.teacher_entropy.detach().cpu().numpy())
-                s_ent_chunks.append(terms.student_entropy.detach().cpu().numpy())
-                agree_chunks.append(terms.top1_agree.detach().cpu().numpy())
-                stage_chunks.append(stages)
+                batches.append((terms.metrics(), stages))
 
-    metrics = aggregate_distill_metrics(
-        np.concatenate(kl_chunks),
-        np.concatenate(ce_chunks),
-        np.concatenate(t_ent_chunks),
-        np.concatenate(s_ent_chunks),
-        np.concatenate(agree_chunks),
-        np.concatenate(stage_chunks),
-    )
-    return metrics, grad_norms
+    return aggregate_distill_metrics(batches), grad_norms
 
 
 @torch.no_grad()
@@ -324,12 +276,7 @@ def evaluate_student(
         raise ValueError("cannot evaluate distillation on an empty dataset")
     was_training = student.training
     student.eval()
-    kl_chunks: list[np.ndarray] = []
-    ce_chunks: list[np.ndarray] = []
-    t_ent_chunks: list[np.ndarray] = []
-    s_ent_chunks: list[np.ndarray] = []
-    agree_chunks: list[np.ndarray] = []
-    stage_chunks: list[np.ndarray] = []
+    batches = []
     try:
         for start in range(0, len(samples), minibatch_size):
             batch_samples = samples[start : start + minibatch_size]
@@ -346,51 +293,43 @@ def evaluate_student(
                 validate=False,
             )
             checks.validate()
-            kl_chunks.append(terms.kl.detach().cpu().numpy())
-            ce_chunks.append(terms.cross_entropy.detach().cpu().numpy())
-            t_ent_chunks.append(terms.teacher_entropy.detach().cpu().numpy())
-            s_ent_chunks.append(terms.student_entropy.detach().cpu().numpy())
-            agree_chunks.append(terms.top1_agree.detach().cpu().numpy())
-            stage_chunks.append(stages)
+            batches.append((terms.metrics(), stages))
     finally:
-        if was_training:
-            student.train()
+        student.train(was_training)
 
-    return aggregate_distill_metrics(
-        np.concatenate(kl_chunks),
-        np.concatenate(ce_chunks),
-        np.concatenate(t_ent_chunks),
-        np.concatenate(s_ent_chunks),
-        np.concatenate(agree_chunks),
-        np.concatenate(stage_chunks),
-    )
+    return aggregate_distill_metrics(batches)
 
 
-def _read_diagnostics_log(run_dir: Path) -> list[dict[str, Any]]:
-    log_path = run_dir / DISTILL_DIAGNOSTICS_LOG
-    if not log_path.exists():
-        return []
-    entries: list[dict[str, Any]] = []
-    for line in log_path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            entries.append(json.loads(line))
+def _committed_diagnostics(
+    run_dir: Path, commit: dict[str, Any], *, repair: bool = False
+) -> list[dict[str, Any]]:
+    # The log is flushed before the atomic checkpoint. A crash can leave even
+    # a partial JSON line after the committed prefix; never decode that tail.
+    path = run_dir / DISTILL_DIAGNOSTICS_LOG
+    count = commit["progress"]["iteration"]
+    entries = []
+    with path.open("r+b" if repair else "rb") as handle:
+        for ordinal in range(1, count + 1):
+            line = handle.readline()
+            if not line.endswith(b"\n"):
+                raise ValueError(f"incomplete committed diagnostics at iteration {ordinal}")
+            entry = json.loads(line)
+            if not isinstance(entry, dict) or entry.get("iteration") != ordinal:
+                raise ValueError(f"invalid diagnostics at iteration {ordinal}")
+            entries.append(entry)
+        if entries and entries[-1] != commit["last_diagnostics"]:
+            raise ValueError("diagnostics do not match the distillation commit")
+        if repair and handle.tell() < os.fstat(handle.fileno()).st_size:
+            handle.truncate(handle.tell())
     return entries
 
 
-def _write_diagnostics_log(run_dir: Path, entries: Sequence[dict[str, Any]]) -> None:
-    log_path = run_dir / DISTILL_DIAGNOSTICS_LOG
-    content = "".join(
-        json.dumps(entry, sort_keys=True, allow_nan=False) + "\n" for entry in entries
-    )
-    atomic_write_bytes(log_path, content.encode("utf-8"))
-
-
 def _append_diagnostics_entry(run_dir: Path, entry: dict[str, Any]) -> None:
-    log_path = run_dir / DISTILL_DIAGNOSTICS_LOG
     encoded = json.dumps(entry, sort_keys=True, allow_nan=False) + "\n"
-    with log_path.open("a", encoding="utf-8") as handle:
-        handle.write(encoded)
+    with (run_dir / DISTILL_DIAGNOSTICS_LOG).open("ab") as handle:
+        handle.write(encoded.encode("utf-8"))
         handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _write_distill_commit(run_dir: Path, commit: dict[str, Any]) -> None:
@@ -437,6 +376,42 @@ def _iteration_limit(value: int | None) -> None:
         integer(value, "invocation iteration limit")
 
 
+def _collect_dataset(
+    teacher: PolicyModel,
+    config: DistillConfig,
+    generator: torch.Generator,
+    split: Literal["train", "validation"],
+    seed_cursor: int,
+) -> CollectedDataset:
+    device = torch.device(config.device)
+    with torch.autocast(device.type, enabled=False):
+        return collect_paired_dataset(
+            teacher,
+            device,
+            generator,
+            split=split,
+            seed_cursor=seed_cursor,
+            num_games=config.games_per_iteration if split == "train" else config.val_games,
+            concurrent_games=config.concurrent_games,
+            batch_size=config.batch_size,
+            decision_limit=config.decision_limit,
+            max_history_len=config.max_history_len,
+            history_batch_capacity=config.history_batch_capacity,
+            candidate_batch_capacity=config.candidate_batch_capacity,
+            verify_candidate_alignment=config.verify_candidate_alignment,
+        )
+
+
+def _validation_summary(dataset: CollectedDataset) -> dict[str, Any]:
+    return {
+        "games": dataset.games_count,
+        "samples": len(dataset.samples),
+        "forced_decisions": dataset.forced_decisions,
+        "seed_range": [f"{dataset.seeds[0]:016x}", f"{dataset.seeds[-1]:016x}"],
+        "history_length_distribution": dataset.history_length_distribution,
+    }
+
+
 def _run_distill_iterations(
     run_dir: Path,
     commit: dict[str, Any],
@@ -455,7 +430,6 @@ def _run_distill_iterations(
         history_batch_capacity=config.history_batch_capacity,
         candidate_batch_capacity=config.candidate_batch_capacity,
     )
-    completed = 0
     history_entries: list[dict[str, Any]] = []
 
     with (
@@ -465,7 +439,7 @@ def _run_distill_iterations(
         torch.autocast(device.type, enabled=False),
     ):
         while progress["iteration"] < config.iterations and (
-            iteration_limit is None or completed < iteration_limit
+            iteration_limit is None or len(history_entries) < iteration_limit
         ):
             step_index = progress["iteration"]
             ordinal = step_index + 1
@@ -475,37 +449,25 @@ def _run_distill_iterations(
                 torch.cuda.reset_peak_memory_stats(device)
             iter_start = perf_counter()
 
-            train_dataset = collect_paired_dataset(
-                teacher,
-                device,
-                streams.sample,
-                split="train",
-                seed_cursor=progress["seed_cursor"],
-                num_games=config.games_per_iteration,
-                concurrent_games=config.concurrent_games,
-                batch_size=config.batch_size,
-                decision_limit=config.decision_limit,
-                max_history_len=config.max_history_len,
-                history_batch_capacity=config.history_batch_capacity,
-                candidate_batch_capacity=config.candidate_batch_capacity,
-                verify_candidate_alignment=config.verify_candidate_alignment,
-                game_id_prefix=f"distill-{commit['run_id'][:8]}-iter-{ordinal:06d}",
+            train_dataset = _collect_dataset(
+                teacher, config, streams.sample, "train", progress["seed_cursor"]
             )
 
             lr = config.lr_schedule.value(config.optimizer.lr, step_index)
             train_start = perf_counter()
-            train_metrics, grad_norms = train_distill_epochs(
-                student,
-                optimizer,
-                train_dataset.samples,
-                v2_adapter,
-                device,
-                epochs=config.epochs,
-                minibatch_size=config.minibatch_size,
-                max_grad_norm=config.max_grad_norm,
-                shuffle_generator=streams.shuffle,
-                lr=lr,
-            )
+            with _dropout_rng(device, (config.run_seed + ordinal) & U64_MAX):
+                train_metrics, grad_norms = train_distill_epochs(
+                    student,
+                    optimizer,
+                    train_dataset.samples,
+                    v2_adapter,
+                    device,
+                    epochs=config.epochs,
+                    minibatch_size=config.minibatch_size,
+                    max_grad_norm=config.max_grad_norm,
+                    shuffle_generator=streams.shuffle,
+                    lr=lr,
+                )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             train_seconds = perf_counter() - train_start
@@ -534,8 +496,7 @@ def _run_distill_iterations(
             if improved:
                 progress["best_val_kl"] = val_kl
                 progress["best_iteration"] = ordinal
-                commit["best_model"] = _cpu_state_dict(student)
-                commit["best_validation"] = copy.deepcopy(val_metrics)
+                commit["best_validation"] = val_metrics
 
             progress = {
                 **progress,
@@ -598,13 +559,16 @@ def _run_distill_iterations(
             finite_state(diagnostics, "distillation diagnostics")
             commit["last_diagnostics"] = diagnostics
             commit["model"] = _cpu_state_dict(student)
+            if improved:
+                commit["best_model"] = commit["model"]
             commit["optimizer"] = optimizer.state_dict()
+            finite_state(commit["model"], "Student weights")
+            finite_state(commit["optimizer"], "distillation optimizer")
             commit["rng"] = streams.state()
 
             _append_diagnostics_entry(run_dir, diagnostics)
             _write_distill_commit(run_dir, commit)
             history_entries.append(diagnostics)
-            completed += 1
 
     return {**_distill_report(commit), "completed_this_invocation": history_entries}
 
@@ -633,44 +597,23 @@ def distill_train(
     if (directory / DISTILL_COMMIT_NAME).exists():
         raise ValueError("run already has a distillation commit; use distill_resume")
     directory.mkdir(parents=True, exist_ok=True)
+    log_path = directory / DISTILL_DIAGNOSTICS_LOG
+    if log_path.exists() and log_path.stat().st_size:
+        raise ValueError(f"refusing to overwrite existing diagnostics at {log_path}")
 
-    compat = _distill_compatibility(config)
+    compat = compatibility(config.device)
     device = torch.device(config.device)
     teacher, teacher_identity = _load_and_persist_teacher(
         Path(teacher_checkpoint), directory, device
     )
     student = _create_student(resolved_student_cfg, config.run_seed).to(device)
-    optimizer = make_optimizer(student, config.resolved_optimizer())
+    optimizer = make_optimizer(student, config.optimizer)
     streams = _DistillStreams.create(config)
 
     run_id = uuid4().hex
-    val_dataset = collect_paired_dataset(
-        teacher,
-        device,
-        _val_generator(config),
-        split="validation",
-        seed_cursor=config.val_seed_start,
-        num_games=config.val_games,
-        concurrent_games=config.concurrent_games,
-        batch_size=config.batch_size,
-        decision_limit=config.decision_limit,
-        max_history_len=config.max_history_len,
-        history_batch_capacity=config.history_batch_capacity,
-        candidate_batch_capacity=config.candidate_batch_capacity,
-        verify_candidate_alignment=config.verify_candidate_alignment,
-        game_id_prefix=f"distill-{run_id[:8]}-val",
+    val_dataset = _collect_dataset(
+        teacher, config, _val_generator(config), "validation", config.val_seed_start
     )
-    validation_summary = {
-        "games": val_dataset.games_count,
-        "samples": len(val_dataset.samples),
-        "forced_decisions": val_dataset.forced_decisions,
-        "seed_range": [
-            f"{val_dataset.seeds[0]:016x}",
-            f"{val_dataset.seeds[-1]:016x}",
-        ],
-        "history_length_distribution": val_dataset.history_length_distribution,
-    }
-
     initial_state = _cpu_state_dict(student)
     commit: dict[str, Any] = {
         "kind": DISTILL_KIND,
@@ -689,16 +632,16 @@ def distill_train(
             "best_val_kl": None,
             "best_iteration": 0,
         },
-        "validation_summary": validation_summary,
+        "validation_summary": _validation_summary(val_dataset),
         "last_diagnostics": None,
         "best_validation": None,
         "budget_extensions": [],
         "rng": streams.state(),
         "model": initial_state,
-        "best_model": copy.deepcopy(initial_state),
+        "best_model": initial_state,
         "optimizer": optimizer.state_dict(),
     }
-    _write_diagnostics_log(directory, [])
+    atomic_write_bytes(directory / DISTILL_DIAGNOSTICS_LOG, b"")
     _write_distill_commit(directory, commit)
     return _run_distill_iterations(
         directory,
@@ -752,15 +695,22 @@ def _validate_distill_commit(
         "distillation progress",
     )
     completed = integer(progress["iteration"], "completed iterations", 0, config.iterations)
-    integer(progress["total_train_games"], "total_train_games", 0)
+    if progress["total_train_games"] != completed * config.games_per_iteration:
+        raise ValueError("inconsistent distillation training game count")
     integer(progress["total_train_samples"], "total_train_samples", 0)
-    integer(progress["best_iteration"], "best_iteration", 0, completed)
+    integer(progress["best_iteration"], "best_iteration", int(completed > 0), completed)
     if completed == 0 and commit["last_diagnostics"] is not None:
         raise ValueError("initial distillation commit cannot have last_diagnostics")
     if completed > 0:
         last_diag = commit["last_diagnostics"]
         if not isinstance(last_diag, dict) or last_diag.get("iteration") != completed:
             raise ValueError("inconsistent distillation last_diagnostics metadata")
+        last_seed = int(last_diag["train_seed_range"][1], 16)
+        expected_cursor = last_seed + 1 if last_seed < U64_MAX else None
+        if progress["seed_cursor"] != expected_cursor:
+            raise ValueError("inconsistent distillation train seed cursor")
+    elif progress["seed_cursor"] != config.train_seed_start:
+        raise ValueError("inconsistent initial distillation train seed cursor")
     return student_config
 
 
@@ -789,58 +739,23 @@ def distill_resume(
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
         student = build_policy(student_config)
     assert isinstance(student, MahjongTransformerPolicy)
+    load_model_state(student, commit["best_model"], "best Student")
     load_model_state(student, commit["model"], "Student")
-    # Also validate best_model integrity before continuing.
-    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
-        best_probe = build_policy(student_config)
-    load_model_state(best_probe, commit["best_model"], "best Student")
-    del best_probe
-
     student.to(device)
-    optimizer = make_optimizer(student, config.resolved_optimizer())
+    optimizer = make_optimizer(student, config.optimizer)
     validate_optimizer(
         optimizer, commit["optimizer"], commit["progress"]["iteration"] > 0
     )
     streams = _DistillStreams.create(config)
     streams.restore(commit["rng"])
 
-    # Truncate any uncommitted tail in the diagnostics log.
     committed_count = commit["progress"]["iteration"]
-    logged = _read_diagnostics_log(directory)
-    if len(logged) < committed_count:
-        raise ValueError(
-            f"distillation diagnostics log has {len(logged)} entries, "
-            f"expected at least {committed_count}"
-        )
-    if len(logged) > committed_count:
-        _write_diagnostics_log(directory, logged[:committed_count])
-
-    val_dataset = collect_paired_dataset(
-        teacher,
-        device,
-        _val_generator(config),
-        split="validation",
-        seed_cursor=config.val_seed_start,
-        num_games=config.val_games,
-        concurrent_games=config.concurrent_games,
-        batch_size=config.batch_size,
-        decision_limit=config.decision_limit,
-        max_history_len=config.max_history_len,
-        history_batch_capacity=config.history_batch_capacity,
-        candidate_batch_capacity=config.candidate_batch_capacity,
-        verify_candidate_alignment=config.verify_candidate_alignment,
-        game_id_prefix=f"distill-{commit['run_id'][:8]}-val",
+    _committed_diagnostics(directory, commit, repair=True)
+    val_dataset = _collect_dataset(
+        teacher, config, _val_generator(config), "validation", config.val_seed_start
     )
-    expected_val = commit["validation_summary"]
-    actual_val_range = [
-        f"{val_dataset.seeds[0]:016x}",
-        f"{val_dataset.seeds[-1]:016x}",
-    ]
-    if (
-        val_dataset.games_count != expected_val["games"]
-        or actual_val_range != expected_val["seed_range"]
-    ):
-        raise ValueError("validation seed split mismatch during distillation resume")
+    if _validation_summary(val_dataset) != commit["validation_summary"]:
+        raise ValueError("validation dataset mismatch during distillation resume")
 
     if extended != config:
         commit["budget_extensions"].append(
@@ -876,8 +791,7 @@ def distill_status(
     commit = _read_distill_commit(directory)
     result = _distill_report(commit)
     if include_diagnostics:
-        committed = commit["progress"]["iteration"]
-        result["iterations"] = _read_diagnostics_log(directory)[:committed]
+        result["iterations"] = _committed_diagnostics(directory, commit)
     return result
 
 
@@ -902,18 +816,18 @@ def distill_export(
     commit = _read_distill_commit(directory)
     student_config = TransformerConfig.from_dict(commit["student_config"])
     progress = commit["progress"]
-    if which == "best" and progress["best_iteration"] > 0:
+    if dest == Path(commit["teacher_checkpoint"]["path"]):
+        raise ValueError("export destination would overwrite the source teacher")
+    if progress["iteration"] == 0:
+        raise ValueError("cannot export before the first distillation iteration")
+    if which == "best":
         state = commit["best_model"]
         selected_iteration = progress["best_iteration"]
         val_metrics = commit["best_validation"]
     else:
         state = commit["model"]
         selected_iteration = progress["iteration"]
-        val_metrics = (
-            None
-            if commit["last_diagnostics"] is None
-            else commit["last_diagnostics"]["validation"]
-        )
+        val_metrics = commit["last_diagnostics"]["validation"]
 
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
         model = build_policy(student_config).eval()
@@ -961,59 +875,40 @@ def distill_evaluate_arena(
     if seeds is None:
         resolved_seeds, _ = scan_split_seeds(split, seed_start, num_seeds)
     else:
-        resolved_seeds = tuple(int(s) for s in seeds)
+        resolved_seeds = tuple(sorted(integer(s, "seed", 0, U64_MAX) for s in seeds))
         if not resolved_seeds:
             raise ValueError("seeds cannot be empty")
-    student_path = str(Path(student_checkpoint).resolve())
-    teacher_path = str(Path(teacher_checkpoint).resolve())
-    out_path = Path(out_dir).resolve()
-
-    argv = [
-        "arena",
-        "--policy",
-        f"student=checkpoint:{student_path}",
-        "--policy",
-        f"source_resnet=checkpoint:{teacher_path}",
+    specs = [
+        arena.PolicySpec("student", arena.POLICY_KIND_CHECKPOINT, Path(student_checkpoint)),
+        arena.PolicySpec("source_resnet", arena.POLICY_KIND_CHECKPOINT, Path(teacher_checkpoint)),
     ]
-    if include_native_teacher:
-        argv.extend(["--policy", "native_teacher=native_teacher"])
-    elif matchup == "round_robin":
+    if matchup not in ("round_robin", "2v2"):
+        raise ValueError(f"unsupported distillation matchup {matchup!r}")
+    if matchup == "round_robin" and include_native_teacher:
+        specs.append(arena.PolicySpec("native_teacher", arena.POLICY_KIND_TEACHER))
+    else:
         matchup = "2v2"
-    argv.extend(
-        [
-            "--matchup",
-            matchup,
-            "--split",
-            split,
-            "--seeds",
-            ",".join(str(s) for s in resolved_seeds),
-            "--out",
-            str(out_path),
-            "--batch-size",
-            str(batch_size),
-            "--concurrent-games",
-            str(concurrent_games),
-            "--device",
-            device,
-        ]
+    placements, _ = arena.build_matchup(matchup, [spec.policy_id for spec in specs])
+    plan, registry, cache = prepare_arena(
+        specs, placements, resolved_seeds, split,
+        batch_size=batch_size,
+        concurrent_games=concurrent_games,
+        device=device,
+        teacher_cache_bytes=teacher_cache_bytes,
     )
-    if teacher_cache_bytes is not None:
-        argv.extend(["--teacher-cache-bytes", str(teacher_cache_bytes)])
-
-    out_buf = io.StringIO()
-    err_buf = io.StringIO()
-    with redirect_stdout(out_buf), redirect_stderr(err_buf):
-        exit_code = eval_cli.main(argv)
-    if exit_code != 0:
-        detail = err_buf.getvalue().strip() or out_buf.getvalue().strip()
-        raise RuntimeError(
-            f"Arena evaluation failed with exit code {exit_code}: {detail}"
-        )
-    summary = json.loads((out_path / "summary.json").read_text(encoding="utf-8"))
+    student = plan.policies["student"]["checkpoint"]
+    teacher = plan.policies["source_resnet"]["checkpoint"]
+    metrics = student["metrics"] or {}
+    if (
+        metrics.get("source_kind") != "policy-distillation"
+        or metrics.get("source_teacher", {}).get("sha256") != teacher["sha256"]
+    ):
+        raise ValueError("Arena requires the distilled Student and its source Teacher")
+    result = arena.run_arena(plan, policies=registry, out=out_dir, teacher_cache=cache)
     return {
-        "out_dir": str(out_path),
+        "out_dir": str(result.directory),
         "matchup": matchup,
         "split": split,
         "seeds": list(resolved_seeds),
-        "summary": summary,
+        "summary": result.summary,
     }

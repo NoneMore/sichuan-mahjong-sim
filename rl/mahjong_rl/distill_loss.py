@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
@@ -20,10 +19,10 @@ from mahjong_bc.encoding_v2 import (
     TILE_TOKEN_COUNT,
     VOCABS,
 )
-from mahjong_bc.policy import _masked_log_softmax, greedy_indices
+from mahjong_bc.policy import _masked_log_softmax
 from torch import Tensor
 
-from .model import FiniteChecks, require_finite
+from .model import FiniteChecks
 
 _SUIT_NAMES = tuple(
     name
@@ -51,15 +50,18 @@ _V2_TILE_NA = VOCABS["tile"].not_applicable
 CanonicalCandidate = tuple[str, tuple[int, ...], str | None]
 
 
-@dataclass(frozen=True)
-class DistillationTerms:
+class DistillationTerms(NamedTuple):
     """Per-decision distillation metrics over masked legal candidate distributions."""
 
     kl: Tensor
     cross_entropy: Tensor
     teacher_entropy: Tensor
     student_entropy: Tensor
-    top1_agree: Tensor
+    top1_agreement: Tensor
+
+    def metrics(self) -> np.ndarray:
+        """Transfer all per-decision diagnostics in one batch, without the graph."""
+        return torch.stack(self).detach().cpu().numpy()
 
 
 def _validate_masked_inputs(
@@ -113,107 +115,53 @@ def masked_kl_terms(
         _validate_masked_inputs(student_logits, teacher_log_probs, mask)
 
     student_log_probs = _masked_log_softmax(student_logits, mask)
+    teacher_logs = teacher_log_probs.detach().masked_fill(~mask, float("-inf"))
     safe_student_logs = student_log_probs.masked_fill(~mask, 0.0)
-    teacher_logs = teacher_log_probs.detach()
     safe_teacher_logs = teacher_logs.masked_fill(~mask, 0.0)
-    teacher_probs = teacher_logs.masked_fill(~mask, float("-inf")).exp()
-    student_probs = student_log_probs.exp()
-
-    if checks is None:
-        require_finite(safe_student_logs, "student legal log probabilities")
-        require_finite(safe_teacher_logs, "teacher legal log probabilities")
-    else:
-        checks.add(
-            student_log_probs, "student legal log probabilities must be finite", mask=mask
-        )
-        checks.add(
-            teacher_logs, "teacher legal log probabilities must be finite", mask=mask
-        )
-
+    teacher_probs = teacher_logs.exp()
     kl = (teacher_probs * (safe_teacher_logs - safe_student_logs)).sum(dim=1)
-    cross_entropy = -(teacher_probs * safe_student_logs).sum(dim=1)
-    teacher_entropy = -(teacher_probs * safe_teacher_logs).sum(dim=1)
-    student_entropy = -(student_probs * safe_student_logs).sum(dim=1)
 
+    finite = checks if checks is not None else FiniteChecks()
+    finite.add(safe_student_logs, "student legal log probabilities must be finite")
+    finite.add(safe_teacher_logs, "teacher legal log probabilities must be finite")
+    finite.add(kl, "distillation KL must be finite")
     if checks is None:
-        require_finite(kl, "distillation KL")
-        require_finite(cross_entropy, "distillation cross entropy")
-    else:
-        checks.add(kl, "distillation KL must be finite")
-        checks.add(cross_entropy, "distillation cross entropy must be finite")
+        finite.validate()
 
-    student_top1 = greedy_indices(
-        student_logits.detach().float(), mask, check_finite=False
-    )
-    teacher_top1 = greedy_indices(teacher_logs.float(), mask, check_finite=False)
-    top1_agree = student_top1 == teacher_top1
+    with torch.no_grad():
+        cross_entropy = -(teacher_probs * safe_student_logs).sum(dim=1)
+        teacher_entropy = -(teacher_probs * safe_teacher_logs).sum(dim=1)
+        student_entropy = -(student_log_probs.exp() * safe_student_logs).sum(dim=1)
+        # argmax picks the first maximum, matching Arena's canonical tie-break.
+        student_top1 = student_logits.masked_fill(~mask, float("-inf")).argmax(dim=1)
+        top1_agree = student_top1 == teacher_logs.argmax(dim=1)
     return DistillationTerms(
         kl=kl,
         cross_entropy=cross_entropy,
         teacher_entropy=teacher_entropy,
         student_entropy=student_entropy,
-        top1_agree=top1_agree,
+        top1_agreement=top1_agree,
     )
 
 
-def masked_kl_loss(
-    student_logits: Tensor,
-    teacher_log_probs: Tensor,
-    mask: Tensor,
-    *,
-    checks: FiniteChecks | None = None,
-    validate: bool = True,
-) -> Tensor:
-    """Return batch-mean Teacher -> Student masked KL divergence."""
-    return masked_kl_terms(
-        student_logits,
-        teacher_log_probs,
-        mask,
-        checks=checks,
-        validate=validate,
-    ).kl.mean()
-
-
 def aggregate_distill_metrics(
-    kl: np.ndarray,
-    cross_entropy: np.ndarray,
-    teacher_entropy: np.ndarray,
-    student_entropy: np.ndarray,
-    top1_agree: np.ndarray,
-    stages: np.ndarray,
+    batches: list[tuple[np.ndarray, np.ndarray]],
 ) -> dict[str, Any]:
     """Summarize overall and per-stage distillation quality metrics."""
-    count = int(len(stages))
-    if count == 0:
-        raise ValueError("cannot aggregate distillation metrics over zero samples")
+    values, codes = zip(*batches)
+    metrics = np.concatenate(values, axis=1)
+    stages = np.concatenate(codes)
+    names = DistillationTerms._fields
 
-    def _summary(mask: np.ndarray) -> dict[str, Any]:
-        sub_count = int(mask.sum())
-        if sub_count == 0:
-            return {
-                "count": 0,
-                "kl": None,
-                "cross_entropy": None,
-                "teacher_entropy": None,
-                "student_entropy": None,
-                "top1_agreement": None,
-            }
-        return {
-            "count": sub_count,
-            "kl": float(kl[mask].mean()),
-            "cross_entropy": float(cross_entropy[mask].mean()),
-            "teacher_entropy": float(teacher_entropy[mask].mean()),
-            "student_entropy": float(student_entropy[mask].mean()),
-            "top1_agreement": float(top1_agree[mask].mean()),
-        }
+    def summary(rows: np.ndarray) -> dict[str, Any]:
+        count = rows.shape[1]
+        means = rows.mean(axis=1, dtype=np.float64).tolist() if count else [None] * len(names)
+        return {"count": count, **dict(zip(names, means, strict=True))}
 
-    all_mask = np.ones(count, dtype=bool)
-    overall = _summary(all_mask)
     by_stage = {
-        name: _summary(stages == stage_idx)
-        for stage_idx, name in enumerate(STAGE_NAMES)
+        name: summary(metrics[:, stages == index]) for index, name in enumerate(STAGE_NAMES)
     }
-    return {**overall, "by_stage": by_stage}
+    return {**summary(metrics), "by_stage": by_stage}
 
 
 def decode_v1_candidates(

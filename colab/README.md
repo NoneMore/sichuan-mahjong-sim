@@ -93,3 +93,7 @@ with `MAHJONG_DISTILL_ITERATIONS`, `MAHJONG_DISTILL_GAMES_PER_ITER`,
 `MAHJONG_DISTILL_VAL_GAMES`, `MAHJONG_DISTILL_LR`,
 `MAHJONG_DISTILL_MAX_HISTORY_LEN`, `MAHJONG_ARENA_SEEDS`, or
 `MAHJONG_RUN_PPO_SMOKE=0`.
+
+For a local run, set `MAHJONG_SMOKE_DIR` to a fresh directory and run
+`python colab/distill_gpu_smoke.py` with the same Teacher settings. Set
+`MAHJONG_ALLOW_CPU=1` to allow a CPU fallback when CUDA is unavailable.
