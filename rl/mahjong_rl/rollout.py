@@ -32,6 +32,7 @@ from mahjong_eval.execution import (
 )
 from torch.profiler import record_function
 
+from ._cuda_graphs import CUDAGraphV2Runner
 from .config import MODES, TrainConfig
 from .encoding import (
     Behavior,
@@ -65,6 +66,9 @@ class LearnerSelector:
         max_history_len: int | None = None,
         history_batch_capacity: int | None = None,
         candidate_batch_capacity: int | None = None,
+        amp: bool = False,
+        actor_runner: CUDAGraphV2Runner | None = None,
+        critic_runner: CUDAGraphV2Runner | None = None,
         profiler: IterationProfile | None = None,
     ) -> None:
         self.actor = actor
@@ -72,6 +76,9 @@ class LearnerSelector:
         self.device = device
         self.generator = generator
         self.version = version
+        self.amp = amp
+        self.actor_runner = actor_runner
+        self.critic_runner = critic_runner
         self.profiler = profiler
         self.adapter = adapter_for_encoding(
             actor.encoding_version,
@@ -104,18 +111,54 @@ class LearnerSelector:
             inputs = inputs.to(self.device)
         checks = FiniteChecks()
         with section("learner_actor"):
-            logs = legal_log_probs(self.actor, inputs, checks=checks, validate=False)
+            logs = legal_log_probs(
+                self.actor,
+                inputs,
+                checks=checks,
+                validate=False,
+                amp=self.amp,
+                runner=self.actor_runner,
+            )
         with section("learner_critic"):
             values = critic_values(
-                self.critic, inputs, checks=checks, validate=False
+                self.critic,
+                inputs,
+                checks=checks,
+                validate=False,
+                amp=self.amp,
+                runner=self.critic_runner,
             )
-        with section("learner_sample"):
-            checks.validate()
-            indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
-            selected = logs.gather(1, indices).squeeze(1)
-        with section("learner_readback"):
-            chosen = indices.squeeze(1).tolist()
-            log_probs, estimates = torch.stack((selected, values), dim=0).tolist()
+        if self.device.type == "cuda":
+            with section("learner_sample"):
+                valid_flag = checks.all_finite_tensor()
+                safe_probs = torch.where(
+                    valid_flag, logs.exp(), inputs.mask.to(logs.dtype)
+                )
+                indices = torch.multinomial(safe_probs, 1, generator=self.generator)
+                selected = logs.gather(1, indices).squeeze(1)
+            with section("learner_readback"):
+                n = len(requests)
+                packed = torch.cat(
+                    (
+                        indices.squeeze(1).to(torch.float32),
+                        selected,
+                        values,
+                        valid_flag.to(torch.float32).unsqueeze(0),
+                    )
+                ).tolist()
+                if packed[-1] != 1.0:
+                    checks.validate()
+                chosen = [int(value) for value in packed[:n]]
+                log_probs = packed[n : 2 * n]
+                estimates = packed[2 * n : 3 * n]
+        else:
+            with section("learner_sample"):
+                checks.validate()
+                indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
+                selected = logs.gather(1, indices).squeeze(1)
+            with section("learner_readback"):
+                chosen = indices.squeeze(1).tolist()
+                log_probs, estimates = torch.stack((selected, values), dim=0).tolist()
         return [
             Choice(
                 index, Behavior(decision_key(request), self.version, index, log_prob, value)

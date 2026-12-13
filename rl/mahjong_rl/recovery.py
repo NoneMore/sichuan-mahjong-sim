@@ -207,6 +207,8 @@ class Models:
     reference: PolicyModel
     actor_optimizer: torch.optim.AdamW
     critic_optimizer: torch.optim.AdamW
+    actor_scaler: torch.amp.GradScaler
+    critic_scaler: torch.amp.GradScaler
 
     @classmethod
     def create(cls, actor: PolicyModel, config: TrainConfig) -> Models:
@@ -217,12 +219,15 @@ class Models:
         actor.to(config.device).eval().requires_grad_(True)
         critic.eval().requires_grad_(True)
         reference = frozen(actor)
+        scaler_device = "cuda" if config.amp else "cpu"
         return cls(
             actor,
             critic,
             reference,
             make_optimizer(actor, config.resolved_optimizer("actor_optimizer")),
             make_optimizer(critic, config.resolved_optimizer("critic_optimizer")),
+            torch.amp.GradScaler(scaler_device, enabled=config.amp),
+            torch.amp.GradScaler(scaler_device, enabled=config.amp),
         )
 
     def capture(self, commit: dict) -> None:
@@ -235,6 +240,13 @@ class Models:
             "actor": self.actor_optimizer.state_dict(),
             "critic": self.critic_optimizer.state_dict(),
         }
+        if self.actor_scaler.is_enabled():
+            commit["grad_scalers"] = {
+                "actor": self.actor_scaler.state_dict(),
+                "critic": self.critic_scaler.state_dict(),
+            }
+        else:
+            commit.pop("grad_scalers", None)
 
     @classmethod
     def restore(cls, commit: dict, config: TrainConfig) -> Models:
@@ -254,6 +266,15 @@ class Models:
             optimizers["critic"],
             commit["progress"]["version"] > 0,
         )
+        if config.amp:
+            if "grad_scalers" not in commit:
+                raise ValueError("AMP recovery state is missing grad_scalers")
+            scalers = commit["grad_scalers"]
+            require_keys(scalers, {"actor", "critic"}, "grad_scalers")
+            models.actor_scaler.load_state_dict(scalers["actor"])
+            models.critic_scaler.load_state_dict(scalers["critic"])
+        elif "grad_scalers" in commit:
+            raise ValueError("unexpected grad_scalers in non-AMP recovery state")
         return models
 
 
@@ -326,9 +347,15 @@ def validate_encoding_config(
     if encoding_version not in SUPPORTED_ENCODING_VERSIONS:
         raise ValueError(f"unsupported RL encoding version {encoding_version!r}")
     if encoding_version == ENCODING_VERSION:
-        if config.max_history_len is not None or config.history_batch_capacity is not None:
+        if (
+            config.max_history_len is not None
+            or config.history_batch_capacity is not None
+            or config.length_bucketing
+            or config.cuda_graphs
+        ):
             raise ValueError(
-                "max_history_len and history_batch_capacity require Encoding v2"
+                "max_history_len, history_batch_capacity, length_bucketing, and "
+                "cuda_graphs require Encoding v2"
             )
         return
     if checkpoint_window is not None and config.max_history_len != checkpoint_window:
@@ -546,7 +573,10 @@ def read_commit(directory: Path) -> dict:
     # verification and export available without weakening new manifest checks.
     if isinstance(commit.get("config"), dict) and "frozen_opponents" not in commit["config"]:
         commit.setdefault("frozen_opponents", [])
-    require_keys(commit, COMMIT_FIELDS, "commit")
+    expected_fields = set(COMMIT_FIELDS)
+    if "grad_scalers" in commit:
+        expected_fields.add("grad_scalers")
+    require_keys(commit, expected_fields, "commit")
     if not isinstance(commit["budget_extensions"], list):
         raise TypeError("invalid PPO budget extension history")
     return commit

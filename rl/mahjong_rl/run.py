@@ -12,9 +12,10 @@ import mahjong_eval
 import torch
 from mahjong_bc.checkpoint import save_checkpoint
 from mahjong_bc.config import AnyModelConfig
-from mahjong_bc.constants import ROLE_POLICY, SPLIT_ALGORITHM
+from mahjong_bc.constants import ENCODING_V2_VERSION, ROLE_POLICY, SPLIT_ALGORITHM
 from mahjong_bc.policy import PolicyModel
 
+from ._cuda_graphs import CUDAGraphV2Runner
 from ._optimize_runtime import OptimizeRuntime
 from ._rollout_runtime import RolloutRuntime
 from .config import TrainConfig, integer
@@ -142,7 +143,9 @@ def _run_iterations(
         torch.enable_grad(),
         torch.device("cpu"),
         torch.cuda.device(device) if device.type == "cuda" else nullcontext(),
-        torch.autocast(device.type, enabled=False),
+        nullcontext()
+        if config.amp
+        else torch.autocast(device.type, enabled=False),
     ):
         runtime = RolloutRuntime(
             models.actor,
@@ -152,6 +155,27 @@ def _run_iterations(
             max_history_len=config.max_history_len,
             history_batch_capacity=config.history_batch_capacity,
             candidate_batch_capacity=config.candidate_batch_capacity,
+            amp=config.amp,
+            cuda_graphs=config.cuda_graphs,
+        )
+        use_learner_graphs = (
+            config.cuda_graphs
+            and device.type == "cuda"
+            and models.actor.encoding_version == ENCODING_V2_VERSION
+        )
+        learner_actor_runner = (
+            CUDAGraphV2Runner(
+                models.actor, is_critic=False, amp=config.amp, device=device
+            )
+            if use_learner_graphs
+            else None
+        )
+        learner_critic_runner = (
+            CUDAGraphV2Runner(
+                models.critic, is_critic=True, amp=config.amp, device=device
+            )
+            if use_learner_graphs
+            else None
         )
         optimizer = OptimizeRuntime(models, config)
         for snapshot in tuple(initial_history):
@@ -193,6 +217,9 @@ def _run_iterations(
                         max_history_len=config.max_history_len,
                         history_batch_capacity=config.history_batch_capacity,
                         candidate_batch_capacity=config.candidate_batch_capacity,
+                        amp=config.amp,
+                        actor_runner=learner_actor_runner,
+                        critic_runner=learner_critic_runner,
                         profiler=measured,
                     )
                     rollout, execution = collect(

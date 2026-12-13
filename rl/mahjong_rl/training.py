@@ -92,24 +92,26 @@ def prepare_targets(
 
 def policy_terms(
     logs: Tensor,
-    reference_logs: Tensor,
+    reference_logs: Tensor | None,
     mask: Tensor,
     selected: Tensor,
     old_logs: Tensor,
     *,
     checks: FiniteChecks,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor]:
     zero_padded_logs = logs.masked_fill(~mask, 0)
-    reference_logs = reference_logs.masked_fill(~mask, 0)
     probabilities = logs.exp()
     new_logs = logs.gather(1, selected[:, None]).squeeze(1)
     checks.add(new_logs, "selected log probabilities must be finite")
     delta = new_logs - old_logs
     ratio = delta.exp()
     checks.add(ratio, "PPO ratios must be finite")
-    kl = (probabilities * (zero_padded_logs - reference_logs)).sum(dim=1)
+    kl: Tensor | None = None
+    if reference_logs is not None:
+        ref_zero = reference_logs.masked_fill(~mask, 0)
+        kl = (probabilities * (zero_padded_logs - ref_zero)).sum(dim=1)
+        checks.add(kl, "reference KL must be finite")
     entropy = -(probabilities * zero_padded_logs).sum(dim=1)
-    checks.add(kl, "reference KL must be finite")
     checks.add(entropy, "entropy must be finite")
     return ratio, delta, kl, entropy
 
@@ -117,7 +119,7 @@ def policy_terms(
 def actor_loss(
     ratio: Tensor,
     advantages: Tensor,
-    kl: Tensor,
+    kl: Tensor | None,
     entropy: Tensor,
     config: TrainConfig,
     entropy_coef: float | Tensor,
@@ -126,7 +128,12 @@ def actor_loss(
     surrogate = torch.minimum(
         ratio * advantages, ratio.clamp(1 - epsilon, 1 + epsilon) * advantages
     )
-    return (-surrogate + config.kl_coef * kl - entropy_coef * entropy).mean()
+    objective = -surrogate - entropy_coef * entropy
+    if config.kl_coef > 0.0:
+        if kl is None:
+            raise ValueError("kl terms are required when kl_coef > 0")
+        objective = objective + config.kl_coef * kl
+    return objective.mean()
 
 
 def _floating_tensors(value: object) -> Iterator[Tensor]:
@@ -174,20 +181,40 @@ def update(
     *,
     checks: FiniteChecks,
     section: _Section = nullcontext,
+    scaler: torch.amp.GradScaler | None = None,
+    defer_checks: bool = False,
 ) -> Tensor:
     with section("check"):
         checks.add(loss, "training loss must be finite")
-        checks.validate()
+        if not defer_checks:
+            checks.validate()
+    use_scaler = scaler is not None and scaler.is_enabled()
     # No gradients survive an update, including when backward or clipping fails.
     try:
-        with section("backward"):
-            loss.backward()
-        with section("clip"):
-            norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), maximum, error_if_nonfinite=True
-            )
-        with section("step"):
-            optimizer.step()
+        if use_scaler:
+            assert scaler is not None
+            with section("backward"):
+                scaler.scale(loss).backward()
+            with section("clip"):
+                scaler.unscale_(optimizer)
+                norm = torch.nn.utils.clip_grad_norm_(
+                    model.parameters(), maximum, error_if_nonfinite=False
+                )
+            with section("step"):
+                scaler.step(optimizer)
+                scaler.update()
+            # GradScaler skips stepping when FP16 backward overflows; keep a finite
+            # logged norm for skipped steps without introducing a per-step host sync.
+            norm = torch.where(torch.isfinite(norm), norm, norm.new_zeros(()))
+        else:
+            with section("backward"):
+                loss.backward()
+            with section("clip"):
+                norm = torch.nn.utils.clip_grad_norm_(
+                    model.parameters(), maximum, error_if_nonfinite=True
+                )
+            with section("step"):
+                optimizer.step()
     finally:
         optimizer.zero_grad(set_to_none=True)
     return norm.detach()

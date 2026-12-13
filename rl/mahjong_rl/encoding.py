@@ -59,6 +59,39 @@ def _pad_steps(
     return torch.from_numpy(padded), torch.from_numpy(mask)
 
 
+def bucketed_minibatches(
+    lengths: Sequence[int],
+    minibatch_size: int,
+    generator: torch.Generator,
+    *,
+    num_buckets: int = 3,
+) -> list[Tensor]:
+    """Partition into coarse length-quantile buckets, then shuffle within and across buckets.
+
+    Coarse quantile bucketing (default 3 buckets) eliminates most history and
+    opening-exchange candidate padding waste while keeping early stages mixed
+    enough to preserve SGD learning dynamics. Every sample is visited exactly
+    once per epoch without truncating history.
+    """
+    n = len(lengths)
+    perm = torch.randperm(n, generator=generator).tolist()
+    perm.sort(key=lengths.__getitem__)
+    buckets = max(1, min(num_buckets, (n + minibatch_size - 1) // minibatch_size))
+    chunks: list[list[int]] = []
+    for b in range(buckets):
+        lo = (b * n) // buckets
+        hi = ((b + 1) * n) // buckets
+        sub = perm[lo:hi]
+        if not sub:
+            continue
+        sub_order = torch.randperm(len(sub), generator=generator).tolist()
+        shuffled = [sub[i] for i in sub_order]
+        for start in range(0, len(shuffled), minibatch_size):
+            chunks.append(shuffled[start : start + minibatch_size])
+    chunk_order = torch.randperm(len(chunks), generator=generator).tolist()
+    return [torch.tensor(chunks[i], dtype=torch.int64) for i in chunk_order]
+
+
 @dataclass(frozen=True, slots=True)
 class Behavior:
     key: tuple[str, int, int]
@@ -236,6 +269,39 @@ class V2Adapter:
         self.candidate_batch_capacity = candidate_batch_capacity
 
     def pad_decisions(self, decisions: Sequence[object]) -> DecisionInputsV2:
+        if decisions and all(type(d) is mahjong_eval.DecisionV2 for d in decisions):
+            if self.max_history_len is None:
+                histories = [d.history for d in decisions]
+            else:
+                limit = self.max_history_len
+                histories = [
+                    d.history[max(0, len(d.history) - limit) :] for d in decisions
+                ]
+            history, history_mask = _pad_steps(
+                histories, _HISTORY_PAD_NP, self.history_batch_capacity
+            )
+            candidates, candidate_mask = _pad_steps(
+                [d.candidates for d in decisions],
+                _CANDIDATE_PAD_NP,
+                self.candidate_batch_capacity,
+            )
+            return DecisionInputsV2(
+                tiles=torch.from_numpy(np.stack([d.tiles for d in decisions])),
+                players=torch.from_numpy(np.stack([d.players for d in decisions])),
+                player_scores=torch.from_numpy(
+                    np.stack([d.player_scores for d in decisions])
+                ),
+                global_features=torch.from_numpy(
+                    np.stack([d.global_features for d in decisions])
+                ),
+                history_lengths=torch.tensor(
+                    [d.history_len for d in decisions], dtype=torch.int32
+                ),
+                history=history,
+                history_mask=history_mask,
+                candidates=candidates,
+                candidate_mask=candidate_mask,
+            )
         return pad_decision_inputs_v2(
             decisions,
             max_history_len=self.max_history_len,
