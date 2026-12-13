@@ -15,16 +15,13 @@ fixed seeds, and real game-collected inputs.
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import os
 import platform
-import shutil
 import statistics
 import subprocess
-import sys
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import fields, replace
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -33,30 +30,30 @@ import mahjong_eval
 import numpy as np
 import torch
 from mahjong_bc import (
-    MahjongTransformerPolicy,
     MahjongValueNetwork,
     TransformerConfig,
     build_policy,
-    load_policy_checkpoint,
     pad_decision_inputs_v2,
 )
-from mahjong_eval.execution import GameSpec, NativeTeacher, execute_games
+from mahjong_eval.execution import GameSpec, execute_games
+from mahjong_eval.records import load_checkpoint_with_identity
 from mahjong_rl import run as rl_run
 from mahjong_rl import training
+from mahjong_rl._optimize_batches import PolicyBatch
+from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl.config import AdamWConfig, TrainConfig
 from mahjong_rl.distill import distill_train
 from mahjong_rl.distill_collect import (
-    CollectedDataset,
-    DistillSample,
     collate_distill_batch,
     collect_paired_dataset,
     scan_split_seeds,
 )
 from mahjong_rl.distill_config import DistillConfig
 from mahjong_rl.distill_loss import masked_kl_terms
-from mahjong_rl.encoding import V2Adapter
-from mahjong_rl.model import FiniteChecks, critic_values, legal_log_probs
+from mahjong_rl.encoding import V2Adapter, shuffled_minibatches
+from mahjong_rl.model import FiniteChecks, amp_context, critic_values, legal_log_probs
 from mahjong_rl.profiling import ProfileOptions, gpu_memory_snapshot
+from mahjong_rl.recovery import Models
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TEACHER = REPO_ROOT / "artifacts" / "rl-baseline-v2" / "models" / "seed-7.pt"
@@ -71,7 +68,7 @@ def _git_rev() -> str:
             ["git", "status", "--porcelain"], cwd=REPO_ROOT, text=True
         ).strip()
         return f"{out}{'-dirty' if dirty else ''}"
-    except Exception:
+    except (OSError, subprocess.CalledProcessError):
         return "unknown"
 
 
@@ -119,61 +116,6 @@ def _peak_mem_mib(device: torch.device) -> dict[str, float] | None:
     }
 
 
-def _collect_real_samples(
-    teacher_path: Path,
-    device: torch.device,
-    *,
-    num_games: int = 24,
-    seed: int = 7,
-) -> CollectedDataset:
-    loaded = load_policy_checkpoint(teacher_path, device=device)
-    teacher = loaded.model.eval().requires_grad_(False)
-    gen = torch.Generator(device=device).manual_seed(seed)
-    return collect_paired_dataset(
-        teacher,
-        device,
-        gen,
-        split="train",
-        seed_cursor=0,
-        num_games=num_games,
-        concurrent_games=min(num_games, 64),
-        batch_size=64,
-        decision_limit=mahjong_eval.DEFAULT_DECISION_LIMIT,
-        max_history_len=None,
-    )
-
-
-def _build_batches(
-    samples: tuple[DistillSample, ...],
-    batch_size: int,
-    *,
-    bucketed: bool,
-    seed: int = 7,
-    max_batches: int = 24,
-) -> list[list[DistillSample]]:
-    rng = np.random.default_rng(seed)
-    n = len(samples)
-    if bucketed:
-        order = sorted(range(n), key=lambda i: len(samples[i].history))
-        buckets = 3
-        chunks = []
-        for b in range(buckets):
-            lo = (b * n) // buckets
-            hi = ((b + 1) * n) // buckets
-            sub = order[lo:hi]
-            rng.shuffle(sub)
-            for i in range(0, len(sub), batch_size):
-                if i + batch_size <= len(sub):
-                    chunks.append(sub[i : i + batch_size])
-        rng.shuffle(chunks)
-        selected = chunks[:max_batches]
-    else:
-        order = rng.permutation(n).tolist()
-        chunks = [order[i : i + batch_size] for i in range(0, n, batch_size)]
-        selected = [c for c in chunks if len(c) == batch_size][:max_batches]
-    return [[samples[i] for i in idx] for idx in selected]
-
-
 def _time_cuda_op(
     device: torch.device,
     fn,
@@ -181,8 +123,6 @@ def _time_cuda_op(
     warmup: int = 5,
     iters: int = 20,
 ) -> dict[str, Any]:
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
     _cuda_sync(device)
     w_start = perf_counter()
     for i in range(warmup):
@@ -210,228 +150,183 @@ def _time_cuda_op(
 
 def bench_model(args: argparse.Namespace) -> dict[str, Any]:
     device = torch.device(args.device)
-    dataset = _collect_real_samples(
-        Path(args.teacher), device, num_games=args.sample_games, seed=args.seed
+    loaded, teacher = load_checkpoint_with_identity(args.teacher, device=device)
+    dataset = collect_paired_dataset(
+        loaded.model.eval().requires_grad_(False),
+        device,
+        torch.Generator(device=device).manual_seed(args.seed),
+        split="train",
+        seed_cursor=0,
+        num_games=args.sample_games,
+        concurrent_games=min(args.sample_games, 64),
+        batch_size=64,
+        decision_limit=mahjong_eval.DEFAULT_DECISION_LIMIT,
     )
-    adapter = V2Adapter(max_history_len=None)
-    batch_sizes = [int(x) for x in args.batch_sizes.split(",")]
-    use_amp = args.amp and device.type == "cuda"
-    autocast_ctx = (
-        (lambda: torch.autocast("cuda", dtype=torch.float16))
-        if use_amp
-        else (lambda: torch.autocast(device.type, enabled=False))
+    lengths = [len(s.history) for s in dataset.samples] if args.bucketed else None
+    optimizer = AdamWConfig(
+        lr=3e-4,
+        fused=args.optimizer == "fused" and device.type == "cuda",
+        foreach=args.optimizer == "foreach" and device.type == "cuda",
     )
-
-    results: list[dict[str, Any]] = []
-    for bs in batch_sizes:
-        raw_batches = _build_batches(
-            dataset.samples, bs, bucketed=args.bucketed, seed=args.seed, max_batches=32
-        )
-        if not raw_batches:
-            continue
-        collated = [collate_distill_batch(b, adapter, device) for b in raw_batches]
-        valid_h = sum(int(inp.history_mask.sum().item()) for inp, _, _ in collated)
-        padded_h = sum(inp.history_mask.numel() for inp, _, _ in collated)
-        valid_c = sum(int(inp.candidate_mask.sum().item()) for inp, _, _ in collated)
-        padded_c = sum(inp.candidate_mask.numel() for inp, _, _ in collated)
-        mean_h_cap = statistics.mean(inp.history_capacity for inp, _, _ in collated)
-        mean_c_cap = statistics.mean(inp.candidate_count for inp, _, _ in collated)
-
-        actor = build_policy(TransformerConfig(), seed=args.seed).to(device)
-        reference = copy.deepcopy(actor).eval().requires_grad_(False)
-        critic = MahjongValueNetwork.from_policy(actor).to(device)
-
-        opt_kwargs: dict[str, Any] = {"lr": 3e-4}
-        if args.optimizer == "fused" and device.type == "cuda":
-            opt_kwargs["fused"] = True
-        elif args.optimizer == "foreach" and device.type == "cuda":
-            opt_kwargs["foreach"] = True
-            opt_kwargs["fused"] = False
-        else:
-            opt_kwargs["fused"] = False
-            opt_kwargs["foreach"] = False
-        actor_opt = torch.optim.AdamW(actor.parameters(), **opt_kwargs)
-        critic_opt = torch.optim.AdamW(critic.parameters(), **opt_kwargs)
-        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-
-        # Synthetic PPO targets matching real batch shapes
-        ppo_meta = []
-        with torch.no_grad(), autocast_ctx():
-            for inp, _, _ in collated:
-                logits = actor(inp, validate=False).float()
-                logs = torch.log_softmax(logits.masked_fill(~inp.mask, float("-inf")), dim=-1)
-                sel = torch.zeros(bs, dtype=torch.int64, device=device)
-                old_l = logs.gather(1, sel[:, None]).squeeze(1).detach()
-                adv = torch.randn(bs, device=device)
-                ret = torch.randn(bs, device=device)
-                ppo_meta.append((sel, old_l, adv, ret))
-
-        n_b = len(collated)
-
-        # 1) Actor inference
-        actor.eval()
-        def actor_inf(i: int) -> None:
-            inp, _, _ = collated[i % n_b]
-            with torch.no_grad(), autocast_ctx():
-                logits = actor(inp, validate=False)
-            _ = torch.log_softmax(logits.float().masked_fill(~inp.mask, float("-inf")), dim=-1)
-
-        t_actor_inf = _time_cuda_op(device, actor_inf, warmup=args.warmup, iters=args.iters)
-
-        # 2) Critic inference
-        critic.eval()
-        def critic_inf(i: int) -> None:
-            inp, _, _ = collated[i % n_b]
-            with torch.no_grad(), autocast_ctx():
-                _ = critic(inp, validate=False).float()
-
-        t_critic_inf = _time_cuda_op(device, critic_inf, warmup=args.warmup, iters=args.iters)
-
-        # 3) Distill fwd+bwd+step
-        actor.train()
-        def distill_step(i: int) -> None:
-            inp, t_logs, _ = collated[i % n_b]
-            actor_opt.zero_grad(set_to_none=True)
-            with autocast_ctx():
-                logits = actor(inp, validate=False)
-            terms = masked_kl_terms(logits.float(), t_logs, inp.candidate_mask, validate=False)
-            loss = terms.kl.mean()
-            if use_amp:
-                scaler.scale(loss).backward()
-                scaler.unscale_(actor_opt)
-                torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
-                scaler.step(actor_opt)
-                scaler.update()
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0, error_if_nonfinite=True)
-                actor_opt.step()
-
-        t_distill = _time_cuda_op(device, distill_step, warmup=args.warmup, iters=args.iters)
-
-        # 4) PPO Actor fwd (+ ref) + bwd + step
-        actor.eval()
-        def ppo_actor_step(i: int, with_ref: bool) -> None:
-            inp, _, _ = collated[i % n_b]
-            sel, old_l, adv, _ = ppo_meta[i % n_b]
-            actor_opt.zero_grad(set_to_none=True)
-            with autocast_ctx():
-                logits = actor(inp, validate=False)
-                ref_logits = None
-                if with_ref:
-                    with torch.no_grad():
-                        ref_logits = reference(inp, validate=False)
-            logs = torch.log_softmax(logits.float().masked_fill(~inp.mask, float("-inf")), dim=-1)
-            new_l = logs.gather(1, sel[:, None]).squeeze(1)
-            ratio = (new_l - old_l).exp()
-            surr = torch.minimum(ratio * adv, ratio.clamp(0.8, 1.2) * adv)
-            probs = logs.exp()
-            z_logs = logs.masked_fill(~inp.mask, 0.0)
-            ent = -(probs * z_logs).sum(dim=1)
-            if with_ref and ref_logits is not None:
-                ref_logs = torch.log_softmax(
-                    ref_logits.float().masked_fill(~inp.mask, float("-inf")), dim=-1
-                ).masked_fill(~inp.mask, 0.0)
-                kl = (probs * (z_logs - ref_logs)).sum(dim=1)
-                loss = (-surr + 0.02 * kl - 0.01 * ent).mean()
-            else:
-                loss = (-surr - 0.01 * ent).mean()
-            if use_amp:
-                scaler.scale(loss).backward()
-                scaler.unscale_(actor_opt)
-                torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.5)
-                scaler.step(actor_opt)
-                scaler.update()
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(actor.parameters(), 0.5, error_if_nonfinite=True)
-                actor_opt.step()
-
-        t_ppo_actor_ref = _time_cuda_op(
-            device, lambda i: ppo_actor_step(i, True), warmup=args.warmup, iters=args.iters
-        )
-        t_ppo_actor_noref = _time_cuda_op(
-            device, lambda i: ppo_actor_step(i, False), warmup=args.warmup, iters=args.iters
-        )
-
-        # 5) Critic fwd + bwd + step
-        def critic_step(i: int) -> None:
-            inp, _, _ = collated[i % n_b]
-            _, _, _, ret = ppo_meta[i % n_b]
-            critic_opt.zero_grad(set_to_none=True)
-            with autocast_ctx():
-                vals = critic(inp, validate=False)
-            loss = torch.nn.functional.huber_loss(vals.float(), ret, delta=1.0)
-            if use_amp:
-                scaler.scale(loss).backward()
-                scaler.unscale_(critic_opt)
-                torch.nn.utils.clip_grad_norm_(critic.parameters(), 0.5)
-                scaler.step(critic_opt)
-                scaler.update()
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(critic.parameters(), 0.5, error_if_nonfinite=True)
-                critic_opt.step()
-
-        t_critic_step = _time_cuda_op(device, critic_step, warmup=args.warmup, iters=args.iters)
-
-        # 6) Isolated optimizer step (gradients already populated)
-        inp0, t_logs0, _ = collated[0]
-        actor_opt.zero_grad(set_to_none=True)
-        loss0 = masked_kl_terms(actor(inp0, validate=False).float(), t_logs0, inp0.candidate_mask, validate=False).kl.mean()
-        loss0.backward()
-        _cuda_sync(device)
-        t_opt_only = _time_cuda_op(
-            device, lambda _: actor_opt.step(), warmup=args.warmup, iters=args.iters
-        )
-        actor_opt.zero_grad(set_to_none=True)
-
-        results.append(
-            {
-                "batch_size": bs,
-                "amp": use_amp,
-                "bucketed": args.bucketed,
-                "optimizer": args.optimizer,
-                "mean_history_cap": round(mean_h_cap, 1),
-                "mean_candidate_cap": round(mean_c_cap, 1),
-                "history_fill_ratio": round(valid_h / max(1, padded_h), 4),
-                "candidate_fill_ratio": round(valid_c / max(1, padded_c), 4),
-                "actor_inference": {
-                    **t_actor_inf,
-                    "rows_per_sec": round(bs * 1000.0 / t_actor_inf["steady_median_ms"], 1),
-                },
-                "critic_inference": {
-                    **t_critic_inf,
-                    "rows_per_sec": round(bs * 1000.0 / t_critic_inf["steady_median_ms"], 1),
-                },
-                "distill_step": {
-                    **t_distill,
-                    "rows_per_sec": round(bs * 1000.0 / t_distill["steady_median_ms"], 1),
-                },
-                "ppo_actor_with_ref_step": {
-                    **t_ppo_actor_ref,
-                    "rows_per_sec": round(bs * 1000.0 / t_ppo_actor_ref["steady_median_ms"], 1),
-                },
-                "ppo_actor_no_ref_step": {
-                    **t_ppo_actor_noref,
-                    "rows_per_sec": round(bs * 1000.0 / t_ppo_actor_noref["steady_median_ms"], 1),
-                },
-                "critic_step": {
-                    **t_critic_step,
-                    "rows_per_sec": round(bs * 1000.0 / t_critic_step["steady_median_ms"], 1),
-                },
-                "optimizer_step_only": t_opt_only,
-            }
-        )
-
+    cfg = TrainConfig(
+        device=str(device),
+        run_seed=args.seed,
+        amp=args.amp,
+        actor_optimizer=optimizer,
+        critic_optimizer=optimizer,
+    )
+    results = [
+        _bench_batch_size(args, cfg, dataset.samples, lengths, bs)
+        for bs in map(int, args.batch_sizes.split(","))
+    ]
     return {
         "suite": "model",
         "system": _system_info(device),
+        "teacher_checkpoint": teacher,
         "sample_games": dataset.games_count,
         "sample_count": len(dataset.samples),
         "history_length_distribution": dataset.history_length_distribution,
         "results": results,
     }
+
+
+def _bench_batch_size(args, cfg, samples, lengths, bs):
+    device = torch.device(cfg.device)
+    adapter = V2Adapter()
+    if not 0 < bs <= len(samples):
+        raise ValueError(f"cannot form a batch of {bs} from {len(samples)} samples")
+    batches = shuffled_minibatches(
+        len(samples),
+        bs,
+        torch.Generator().manual_seed(args.seed),
+        history_lengths=lengths,
+    )
+    full_batches = [positions for positions in batches if len(positions) == bs]
+    collated = [
+        collate_distill_batch([samples[i] for i in positions.tolist()], adapter, device)
+        for positions in full_batches[:32]
+    ]
+    valid_h = sum(int(inp.history_mask.sum().item()) for inp, _, _ in collated)
+    padded_h = sum(inp.history_mask.numel() for inp, _, _ in collated)
+    valid_c = sum(int(inp.candidate_mask.sum().item()) for inp, _, _ in collated)
+    padded_c = sum(inp.candidate_mask.numel() for inp, _, _ in collated)
+    mean_h_cap = statistics.mean(inp.history_capacity for inp, _, _ in collated)
+    mean_c_cap = statistics.mean(inp.candidate_count for inp, _, _ in collated)
+
+    models = Models.create(build_policy(TransformerConfig(), seed=args.seed), cfg)
+    actor, critic = models.actor, models.critic
+    actor_opt = models.actor_optimizer
+    n_b = len(collated)
+    # Fixed synthetic advantages and returns, with old logs from the initial actor.
+    rng = torch.Generator(device=device).manual_seed(args.seed)
+    policies, returns = [], []
+    with torch.no_grad():
+        for inp, _, _ in collated:
+            logs = legal_log_probs(actor, inp, validate=False, amp=args.amp)
+            policies.append(
+                PolicyBatch(
+                    inp,
+                    torch.zeros(bs, dtype=torch.int64, device=device),
+                    logs[:, 0],
+                    torch.randn(bs, device=device, generator=rng),
+                )
+            )
+            returns.append(torch.randn(bs, device=device, generator=rng))
+
+    def measure(fn):
+        timing = _time_cuda_op(device, fn, warmup=args.warmup, iters=args.iters)
+        timing["rows_per_sec"] = round(bs * 1000 / timing["steady_median_ms"], 1)
+        return timing
+
+    @torch.no_grad()
+    def actor_inf(i: int) -> None:
+        legal_log_probs(actor, collated[i % n_b][0], validate=False, amp=args.amp)
+
+    @torch.no_grad()
+    def critic_inf(i: int) -> None:
+        critic_values(critic, collated[i % n_b][0], validate=False, amp=args.amp)
+
+    def distill_step(i: int) -> None:
+        inp, teacher_logs, _ = collated[i % n_b]
+        checks = FiniteChecks()
+        with amp_context(device, args.amp):
+            logits = actor(inp, validate=False)
+        terms = masked_kl_terms(
+            logits.float(), teacher_logs, inp.mask, checks=checks, validate=False
+        )
+        training.update(
+            actor,
+            actor_opt,
+            terms.kl.mean(),
+            1.0,
+            checks=checks,
+            scaler=models.actor_scaler,
+        )
+
+    def measure_actor(kl_coef: float):
+        # Compare KL settings from the same weights, AdamW moments and loss scale.
+        actor.load_state_dict(models.reference.state_dict())
+        actor_opt.state.clear()
+        models.actor_scaler = training.make_grad_scaler(args.amp)
+        runtime = OptimizeRuntime(models, replace(cfg, kl_coef=kl_coef))
+
+        def step(i: int) -> None:
+            checks = FiniteChecks()
+            loss = runtime._actor_loss(
+                policies[i % n_b], checks, cfg.entropy_coef, nullcontext
+            )
+            training.update(
+                actor,
+                actor_opt,
+                loss,
+                cfg.actor_max_grad_norm,
+                checks=checks,
+                scaler=models.actor_scaler,
+            )
+
+        return measure(step)
+
+    runtime = OptimizeRuntime(models, cfg)
+
+    def critic_step(i: int) -> None:
+        checks = FiniteChecks()
+        loss = runtime._critic_loss(collated[i % n_b][0], returns[i % n_b], checks)
+        training.update(
+            critic,
+            models.critic_optimizer,
+            loss,
+            cfg.critic_max_grad_norm,
+            checks=checks,
+            scaler=models.critic_scaler,
+        )
+
+    result = {
+        "batch_size": bs,
+        "amp": args.amp,
+        "bucketed": args.bucketed,
+        "optimizer": args.optimizer if device.type == "cuda" else "default",
+        "mean_history_cap": round(mean_h_cap, 1),
+        "mean_candidate_cap": round(mean_c_cap, 1),
+        "history_fill_ratio": round(valid_h / max(1, padded_h), 4),
+        "candidate_fill_ratio": round(valid_c / max(1, padded_c), 4),
+        "actor_inference": measure(actor_inf),
+        "critic_inference": measure(critic_inf),
+    }
+    actor.train()
+    result["distill_step"] = measure(distill_step)
+    actor.eval()
+    result["ppo_actor_with_ref_step"] = measure_actor(0.02)
+    result["ppo_actor_no_ref_step"] = measure_actor(0.0)
+    result["critic_step"] = measure(critic_step)
+
+    # Isolate AdamW without an extra full-precision backward on AMP workloads.
+    for parameter in actor.parameters():
+        parameter.grad = torch.ones_like(parameter)
+    result["optimizer_step_only"] = _time_cuda_op(
+        device, lambda _: actor_opt.step(), warmup=args.warmup, iters=args.iters
+    )
+    actor_opt.zero_grad(set_to_none=True)
+    return result
 
 
 def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
@@ -442,8 +337,10 @@ def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     # 1) Native simulator + Encoding v2 (dummy first-candidate selector)
     class _FirstV2Selector:
         encoding_version = 2
+
         def __init__(self) -> None:
             self.decisions: list[Any] = []
+
         def select(self, requests):
             self.decisions.extend(r.decision for r in requests)
             return [0] * len(requests)
@@ -463,6 +360,7 @@ def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     # 2) Native simulator + Paired v1/v2 (dummy selector)
     class _FirstPairedSelector:
         paired_encoding = True
+
         def select(self, requests):
             return [0] * len(requests)
 
@@ -478,7 +376,7 @@ def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     paired_sim_s = perf_counter() - t0
 
     # 3) Teacher v1 collection sweep across (concurrent_games, batch_size)
-    loaded = load_policy_checkpoint(Path(args.teacher), device=device)
+    loaded, identity = load_checkpoint_with_identity(args.teacher, device=device)
     teacher = loaded.model.eval().requires_grad_(False)
     teacher_sweep = []
     for cg, bs in [(16, 32), (32, 64), (64, 64), (64, 128), (128, 128)]:
@@ -528,12 +426,18 @@ def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     batch_ops = {}
     for bs in (32, 64, 128, 256):
         dec_batches = [
-            raw_decisions[i : i + bs]
-            for i in range(0, len(raw_decisions) - bs + 1, bs)
+            raw_decisions[i : i + bs] for i in range(0, len(raw_decisions) - bs + 1, bs)
         ]
+        s_batches = [samples[i : i + bs] for i in range(0, len(samples) - bs + 1, bs)]
+        if not dec_batches or not s_batches:
+            continue
         t0 = perf_counter()
         cpu_batches = [pad_decision_inputs_v2(b) for b in dec_batches]
         pad_s = perf_counter() - t0
+        t0 = perf_counter()
+        for batch in dec_batches:
+            adapter.pad_decisions(batch)
+        native_pad_s = perf_counter() - t0
 
         # H2D blocking vs pinned non-blocking
         _cuda_sync(device)
@@ -545,12 +449,9 @@ def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
 
         h2d_nb_s = None
         if device.type == "cuda":
-            from dataclasses import fields
-            from mahjong_bc.encoding_v2 import DecisionInputsV2
-
             pinned = [
-                DecisionInputsV2(
-                    **{f.name: getattr(cb, f.name).pin_memory() for f in fields(cb)}
+                replace(
+                    cb, **{f.name: getattr(cb, f.name).pin_memory() for f in fields(cb)}
                 )
                 for cb in cpu_batches
             ]
@@ -562,9 +463,6 @@ def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
             h2d_nb_s = perf_counter() - t0
 
         # Collate samples (CPU + H2D)
-        s_batches = [
-            samples[i : i + bs] for i in range(0, min(len(samples), 2048) - bs + 1, bs)
-        ]
         _cuda_sync(device)
         t0 = perf_counter()
         for sb in s_batches:
@@ -574,17 +472,25 @@ def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
 
         batch_ops[str(bs)] = {
             "num_batches": len(dec_batches),
-            "pad_decision_inputs_v2_ms_per_batch": round(pad_s * 1000.0 / len(dec_batches), 3),
-            "h2d_default_ms_per_batch": round(h2d_sync_s * 1000.0 / len(dec_batches), 3),
+            "native_pad_ms_per_batch": round(native_pad_s * 1000 / len(dec_batches), 3),
+            "pad_decision_inputs_v2_ms_per_batch": round(
+                pad_s * 1000.0 / len(dec_batches), 3
+            ),
+            "h2d_default_ms_per_batch": round(
+                h2d_sync_s * 1000.0 / len(dec_batches), 3
+            ),
             "h2d_pinned_nb_ms_per_batch": None
             if h2d_nb_s is None
             else round(h2d_nb_s * 1000.0 / len(dec_batches), 3),
-            "collate_distill_ms_per_batch": round(collate_s * 1000.0 / len(s_batches), 3),
+            "collate_distill_ms_per_batch": round(
+                collate_s * 1000.0 / len(s_batches), 3
+            ),
         }
 
     return {
         "suite": "pipeline",
         "system": _system_info(device),
+        "teacher_checkpoint": identity,
         "num_games": num_games,
         "native_v2_sim": {
             "total_seconds": round(v2_sim_s, 4),
@@ -605,12 +511,38 @@ def bench_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _steady_summary(
+    iterations: list[dict], stages: tuple[str, ...], rates: dict[str, int]
+):
+    # The first iteration is warmup, never its own steady-state comparison.
+    steady = iterations[1:]
+    if not steady:
+        return None
+    summary = {"count": len(steady)}
+    for stage in stages:
+        key = f"{stage}_seconds"
+        summary[f"mean_{key}"] = round(
+            statistics.mean(it.get("timings", it)[key] for it in steady), 3
+        )
+    for rate, digits in rates.items():
+        summary[f"mean_{rate}_per_sec"] = round(
+            statistics.mean(it["throughput"][f"{rate}_per_second"] for it in steady),
+            digits,
+        )
+    for metric in ("max_allocated", "max_reserved"):
+        summary[f"{metric}_mib"] = (
+            round(
+                max(it["gpu_memory"][f"{metric}_bytes"] for it in steady) / 1024**2, 2
+            )
+            if steady[0]["gpu_memory"] is not None
+            else None
+        )
+    return summary
+
+
 def bench_distill(args: argparse.Namespace) -> dict[str, Any]:
     device = torch.device(args.device)
     out_dir = Path(args.work_dir).resolve()
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     cfg_kwargs: dict[str, Any] = {
         "run_seed": args.seed,
@@ -624,20 +556,12 @@ def bench_distill(args: argparse.Namespace) -> dict[str, Any]:
         "device": str(device),
         "epochs": args.epochs,
         "minibatch_size": args.minibatch_size,
-        "optimizer": AdamWConfig(lr=3e-4),
         "max_history_len": None,
         "verify_candidate_alignment": False,
     }
     if args.extra_config:
         cfg_kwargs.update(json.loads(args.extra_config))
-    cfg = DistillConfig.from_dict(
-        {
-            **cfg_kwargs,
-            "optimizer": asdict(cfg_kwargs["optimizer"])
-            if isinstance(cfg_kwargs["optimizer"], AdamWConfig)
-            else cfg_kwargs["optimizer"],
-        }
-    )
+    cfg = DistillConfig.from_dict(cfg_kwargs)
 
     t0 = perf_counter()
     res = distill_train(
@@ -648,51 +572,19 @@ def bench_distill(args: argparse.Namespace) -> dict[str, Any]:
     )
     total_wall_s = perf_counter() - t0
     iters = res["completed_this_invocation"]
-    steady = iters[1:] if len(iters) > 1 else iters
     return {
         "suite": "distill",
-        "system": _system_info(device),
+        "system": _system_info(torch.device(cfg.device)),
         "config": cfg.to_dict(),
         "total_wall_seconds": round(total_wall_s, 3),
         "validation_summary": res["validation_summary"],
-        "warmup_iteration": iters[0] if iters else None,
-        "steady_state_summary": {
-            "count": len(steady),
-            "mean_collection_seconds": round(
-                statistics.mean(it["timings"]["collection_seconds"] for it in steady), 3
-            ),
-            "mean_train_seconds": round(
-                statistics.mean(it["timings"]["train_seconds"] for it in steady), 3
-            ),
-            "mean_val_seconds": round(
-                statistics.mean(it["timings"]["val_seconds"] for it in steady), 3
-            ),
-            "mean_iteration_seconds": round(
-                statistics.mean(it["timings"]["iteration_seconds"] for it in steady), 3
-            ),
-            "mean_train_samples_per_sec": round(
-                statistics.mean(
-                    it["throughput"]["train_samples_per_second"] for it in steady
-                ),
-                1,
-            ),
-            "mean_iteration_games_per_sec": round(
-                statistics.mean(
-                    it["throughput"]["iteration_games_per_second"] for it in steady
-                ),
-                2,
-            ),
-            "max_allocated_mib": round(
-                max(it["gpu_memory"]["max_allocated_bytes"] for it in steady) / (1024**2), 2
-            )
-            if device.type == "cuda"
-            else None,
-            "max_reserved_mib": round(
-                max(it["gpu_memory"]["max_reserved_bytes"] for it in steady) / (1024**2), 2
-            )
-            if device.type == "cuda"
-            else None,
-        },
+        "teacher_checkpoint": res["teacher_checkpoint"],
+        "warmup_iteration": iters[0],
+        "steady_state_summary": _steady_summary(
+            iters,
+            ("collection", "train", "val", "iteration"),
+            {"train_samples": 1, "iteration_games": 2},
+        ),
         "iterations": [
             {
                 "iteration": it["iteration"],
@@ -717,9 +609,6 @@ def bench_distill(args: argparse.Namespace) -> dict[str, Any]:
 def bench_ppo(args: argparse.Namespace) -> dict[str, Any]:
     device = torch.device(args.device)
     out_dir = Path(args.work_dir).resolve()
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     cfg_dict: dict[str, Any] = {
         "run_seed": args.seed,
@@ -755,87 +644,56 @@ def bench_ppo(args: argparse.Namespace) -> dict[str, Any]:
     unprof_wall_s = perf_counter() - t0
     unprof_perf = res_unprof["performance"]
     ppo_unprof = [p for p in unprof_perf if p["phase"] == "ppo"]
-    steady_ppo = ppo_unprof[1:] if len(ppo_unprof) > 1 else ppo_unprof
 
     # 2) Profiled run (same config & seed, profiling the last PPO iteration)
     profile_data = None
     prof_overhead_pct = None
     if args.with_profile:
         prof_dir = out_dir / "profile"
-        skip_iters = args.warmup_iters + max(0, args.ppo_iters - 1)
-        t0 = perf_counter()
+        last_ord = cfg.warmup_iterations + cfg.ppo_iterations
         res_prof = rl_run.train(
             None,
             out_dir / "ppo-profiled",
             config=cfg,
             model_config=TransformerConfig(),
-            profiling=ProfileOptions(prof_dir, skip=skip_iters, iterations=1, trace=False),
+            profiling=ProfileOptions(
+                prof_dir, skip=last_ord - 1, iterations=1, trace=False
+            ),
         )
-        _ = perf_counter() - t0
-        last_ord = args.warmup_iters + args.ppo_iters
         profile_data = json.loads(
             (prof_dir / f"iteration-{last_ord:06d}.json").read_text(encoding="utf-8")
         )
         unprof_last_s = unprof_perf[-1]["iteration_seconds"]
         prof_last_s = res_prof["performance"][-1]["iteration_seconds"]
-        prof_overhead_pct = round((prof_last_s - unprof_last_s) / unprof_last_s * 100.0, 2)
+        prof_overhead_pct = round(
+            (prof_last_s - unprof_last_s) / unprof_last_s * 100.0, 2
+        )
 
     return {
         "suite": "ppo",
-        "system": _system_info(device),
+        "system": _system_info(torch.device(cfg.device)),
         "config": cfg.to_dict(),
         "unprofiled_wall_seconds": round(unprof_wall_s, 3),
         "profiling_overhead_pct": prof_overhead_pct,
-        "steady_ppo_summary": {
-            "count": len(steady_ppo),
-            "mean_rollout_seconds": round(
-                statistics.mean(p["rollout_seconds"] for p in steady_ppo), 3
-            ),
-            "mean_optimize_seconds": round(
-                statistics.mean(p["optimize_seconds"] for p in steady_ppo), 3
-            ),
-            "mean_iteration_seconds": round(
-                statistics.mean(p["iteration_seconds"] for p in steady_ppo), 3
-            ),
-            "mean_rollout_games_per_sec": round(
-                statistics.mean(p["throughput"]["rollout_games_per_second"] for p in steady_ppo), 2
-            ),
-            "mean_rollout_decisions_per_sec": round(
-                statistics.mean(
-                    p["throughput"]["rollout_decisions_per_second"] for p in steady_ppo
-                ),
-                1,
-            ),
-            "mean_optimize_decisions_per_sec": round(
-                statistics.mean(
-                    p["throughput"]["optimize_decisions_per_second"] for p in steady_ppo
-                ),
-                1,
-            ),
-            "mean_iteration_games_per_sec": round(
-                statistics.mean(
-                    p["throughput"]["iteration_games_per_second"] for p in steady_ppo
-                ),
-                2,
-            ),
-            "max_allocated_mib": round(
-                max(p["gpu_memory"]["max_allocated_bytes"] for p in steady_ppo) / (1024**2), 2
-            )
-            if device.type == "cuda"
-            else None,
-            "max_reserved_mib": round(
-                max(p["gpu_memory"]["max_reserved_bytes"] for p in steady_ppo) / (1024**2), 2
-            )
-            if device.type == "cuda"
-            else None,
-        },
+        "steady_ppo_summary": _steady_summary(
+            ppo_unprof,
+            ("rollout", "optimize", "iteration"),
+            {
+                "rollout_games": 2,
+                "rollout_decisions": 1,
+                "optimize_decisions": 1,
+                "iteration_games": 2,
+            },
+        ),
         "unprofiled_iterations": unprof_perf,
         "profile_last_ppo": profile_data,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Transformer 3-tier performance benchmark")
+    parser = argparse.ArgumentParser(
+        description="Transformer 3-tier performance benchmark"
+    )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--teacher", default=str(DEFAULT_TEACHER))
@@ -847,7 +705,9 @@ def main(argv: list[str] | None = None) -> int:
     p_model.add_argument("--batch-sizes", default="64,128,256,512")
     p_model.add_argument("--amp", action="store_true")
     p_model.add_argument("--bucketed", action="store_true")
-    p_model.add_argument("--optimizer", choices=("fused", "foreach", "default"), default="fused")
+    p_model.add_argument(
+        "--optimizer", choices=("fused", "foreach", "default"), default="fused"
+    )
     p_model.add_argument("--warmup", type=int, default=5)
     p_model.add_argument("--iters", type=int, default=20)
 
@@ -855,33 +715,33 @@ def main(argv: list[str] | None = None) -> int:
     p_pipe.add_argument("--games", type=int, default=32)
 
     p_distill = sub.add_parser("distill")
-    p_distill.add_argument("--work-dir", required=True)
-    p_distill.add_argument("--iterations", type=int, default=3)
-    p_distill.add_argument("--games-per-iter", type=int, default=32)
-    p_distill.add_argument("--val-games", type=int, default=8)
-    p_distill.add_argument("--concurrent-games", type=int, default=64)
-    p_distill.add_argument("--batch-size", type=int, default=64)
-    p_distill.add_argument("--minibatch-size", type=int, default=128)
-    p_distill.add_argument("--epochs", type=int, default=2)
-    p_distill.add_argument("--extra-config", default="")
-
     p_ppo = sub.add_parser("ppo")
-    p_ppo.add_argument("--work-dir", required=True)
+    for command in (p_distill, p_ppo):
+        command.add_argument("--work-dir", required=True, help="New or empty directory")
+        command.add_argument("--games-per-iter", type=int, default=32)
+        command.add_argument("--concurrent-games", type=int, default=64)
+        command.add_argument("--batch-size", type=int, default=64)
+        command.add_argument("--minibatch-size", type=int, default=128)
+        command.add_argument("--epochs", type=int, default=2)
+        command.add_argument("--extra-config", default="")
+    p_distill.add_argument("--iterations", type=int, default=3)
+    p_distill.add_argument("--val-games", type=int, default=8)
     p_ppo.add_argument("--warmup-iters", type=int, default=1)
     p_ppo.add_argument("--ppo-iters", type=int, default=3)
-    p_ppo.add_argument("--games-per-iter", type=int, default=32)
-    p_ppo.add_argument("--concurrent-games", type=int, default=64)
-    p_ppo.add_argument("--batch-size", type=int, default=64)
-    p_ppo.add_argument("--minibatch-size", type=int, default=128)
-    p_ppo.add_argument("--epochs", type=int, default=2)
     p_ppo.add_argument("--kl-coef", type=float, default=0.02)
     p_ppo.add_argument("--teacher-cache-bytes", type=int, default=0)
     p_ppo.add_argument("--with-profile", action="store_true")
-    p_ppo.add_argument("--extra-config", default="")
 
     args = parser.parse_args(argv)
-    os.environ.setdefault("OMP_NUM_THREADS", "1")
-    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    if args.suite == "model" and (args.warmup < 0 or args.iters < 1):
+        parser.error("model requires nonnegative warmup and positive iterations")
+    if args.out is not None and args.out.exists():
+        parser.error(f"refusing to overwrite {args.out}")
+    if args.suite in ("ppo", "distill"):
+        directory = Path(args.work_dir)
+        if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+            parser.error(f"use a new or empty work directory: {directory}")
+    torch.set_num_threads(1)
 
     handlers = {
         "model": bench_model,
@@ -890,10 +750,14 @@ def main(argv: list[str] | None = None) -> int:
         "ppo": bench_ppo,
     }
     report = handlers[args.suite](args)
+    report["arguments"] = {
+        k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
+    }
     encoded = json.dumps(report, indent=2)
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(encoded + "\n", encoding="utf-8")
+        with args.out.open("x", encoding="utf-8") as output:
+            output.write(encoded + "\n")
     print(encoded)
     return 0
 

@@ -1,8 +1,10 @@
 # Transformer Training Performance Benchmark & Optimization
 
-Reproducible 3-tier performance baseline, optimization ablations, correctness
-verification, and GPU-hour projections for Encoding v2 `MahjongTransformerPolicy`
-Distillation and PPO training on Turing-architecture GPUs (RTX 2070 / Colab T4).
+The three tiers separate model execution, simulation and data movement, and
+end-to-end training. The measurements below are **historical RTX 2070 results**
+reported in PR #68 (`119ce33`), relative to `38a3779`. They predate the
+single-tail minibatch planner, pre-backward AMP checks and benchmark changes
+below. Re-measure before using them to size a run; no T4 timings were collected.
 
 ## Environment & Model
 
@@ -21,10 +23,16 @@ Distillation and PPO training on Turing-architecture GPUs (RTX 2070 / Colab T4).
 ## Reproducible Benchmark Commands
 
 All tiers run through [benchmark_transformer.py](../scripts/benchmark_transformer.py)
-with fixed seed (`--seed 7`), full history, and real game-collected inputs
-(`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`):
+with seed 7 by default. Install the [RL dependencies](../rl/README.md) first.
+Model, pipeline and distillation need a local Encoding v1 policy checkpoint.
+The default `artifacts/rl-baseline-v2/models/seed-7.pt` is not in Git; pass
+`--teacher PATH` **before** the subcommand to use another. Reports include
+the checkpoint hash, arguments and revision. PPO starts from random weights.
+Use a new or empty `--work-dir` and a fresh `--out FILE` for each run.
 
 ```sh
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+
 # Tier 1: Model microbenchmarks (inference, forward/backward, optimizer step)
 python scripts/benchmark_transformer.py model --batch-sizes 32,64,128,256,512
 python scripts/benchmark_transformer.py model --batch-sizes 64,128,256,512 --amp --bucketed
@@ -32,7 +40,7 @@ python scripts/benchmark_transformer.py model --batch-sizes 128 --optimizer defa
 python scripts/benchmark_transformer.py model --batch-sizes 128 --optimizer foreach
 
 # Tier 2: Pipeline microbenchmarks (simulator, encoding, Teacher collection, padding, H2D)
-python scripts/benchmark_transformer.py pipeline --games 32
+python scripts/benchmark_transformer.py pipeline --games 128
 
 # Tier 3: End-to-end Distillation (warmup iter 1 vs steady-state iters 2-3)
 python scripts/benchmark_transformer.py distill --work-dir runs/bench-distill \
@@ -47,6 +55,16 @@ python scripts/benchmark_transformer.py ppo --work-dir runs/bench-ppo \
   --kl-coef 0.0 --with-profile \
   --extra-config '{"amp":true,"length_bucketing":true,"cuda_graphs":true,"history_capacity":8}'
 ```
+
+For a paired comparison, fix the checkpoint, seed, game and minibatch counts,
+KL coefficient, optimizer and profiling settings. Toggle only the option under
+study. Model timings use synchronized, full batches and synthetic PPO targets;
+the pipeline skips batch sizes and concurrency levels larger than the workload.
+Training summaries omit the first distillation or PPO iteration, in addition to
+any critic-only warmup. A single iteration has no steady-state summary.
+Distillation iteration timing covers collection, training and validation, not
+checkpoint writes. PPO iteration timing includes its commit. Use the reported
+wall time for the full invocation. `--with-profile` runs PPO twice.
 
 ## Baseline Findings & Bottleneck Analysis
 
@@ -85,9 +103,10 @@ Small-batch rollout inference (`MahjongTransformerPolicy`, eager vs CUDA Graph):
 - `backend="inductor"`: unavailable on Windows without Triton (`TritonMissing`); available on Linux Colab T4.
 - `backend="cudagraphs"`: `2,516.5 ms` first-compile cost, `6.99 ms` steady-state (vs `11.03 ms` eager), but dynamic `(B, H, C)` shapes trigger repeated recompilations/recaptures.
 - `backend="aot_eager"`: `2,704.3 ms` compile cost, `19.47 ms` steady-state (slower than eager).
-- **Decision**: Do not enable `torch.compile` by default; use a lightweight bucketed static-shape CUDA Graph runner (`cuda_graphs=True`) for rollout inference, which works cleanly on both Windows and Linux with negligible capture overhead and a single shared memory pool.
+These exploratory timings used separate probes, not the current model command.
+The rollout path uses explicit CUDA graphs, not `torch.compile`.
 
-### Tier 2 — Pipeline Microbenchmarks (32 Games, Full History)
+### Tier 2 — Pipeline Microbenchmarks (Full History)
 
 - Native Rust v2 simulator + encoding: **1,549 games/s** (`85,115 decisions/s`, `0.021 s` total) — not a bottleneck.
 - Native Rust paired v1/v2 simulator: **1,284 games/s** (`0.025 s` total).
@@ -95,17 +114,27 @@ Small-batch rollout inference (`MahjongTransformerPolicy`, eager vs CUDA Graph):
 - Baseline Python padding vs collation: `pad_decision_inputs_v2` took `4.49 ms/batch` (`B=64`) and `9.74 ms/batch` (`B=128`), vs `0.94 ms` / `2.06 ms` for `V2Adapter.collate_steps`. Adding a trusted native `DecisionV2` NumPy fast path to `V2Adapter.pad_decisions` reduced PPO rollout `learner_pad` from `0.501 s` (64g) to `0.050 s` (128g, `~20x` faster per row).
 - H2D transfer (`B=64..256`): `0.44–0.50 ms/batch` default vs `0.13–0.20 ms/batch` pre-pinned `non_blocking=True` (minor relative to compute).
 
-## Implemented Optimizations & Tradeoffs
+## Training options and tradeoffs
 
-1. **AMP FP16 + `GradScaler` (`amp=True`)**: Runs forward/backward GEMMs and SDPA in FP16 while keeping masked log-softmax, KL, entropy, PPO ratios, Huber loss, sampling, `FiniteChecks`, and master weights/AdamW states in FP32. Uses `cache_enabled=False` and drops the outer `autocast(enabled=False)` guard when `amp=True` so FP16 weight caches never go stale across optimizer steps. Persists `GradScaler` state in both PPO and Distillation recovery commits.
-2. **Coarse 3-Quantile History Length Bucketing (`length_bucketing=True`)**: Partitions each epoch into 3 equal-size length-quantile buckets, shuffles uniformly within each bucket, splits into minibatches, and shuffles minibatch execution order. Preserves **100% full history** (`truncated_decisions=0`) and visits every sample exactly once. Crucially, unlike strict length sorting (which isolated `H=0` Exchange and `H=1` MissingSuit into pure single-stage batches and degraded 12-iteration Distillation `val_kl` from `1.230` to `1.301`), 3-quantile intra-bucket shuffling maintains stage mixing and matches FP32 learning curves while raising PPO Optimize history fill from `43.8% → 68.7%` and candidate fill from `18.8% → 26.6%`. Evaluation passes also sort by history length when enabled (exact, permutation-invariant).
-3. **Skip Reference Forward when `kl_coef == 0` (always enabled)**: Avoids redundant frozen Reference forward passes inside PPO `_actor_loss` while retaining exact `reference_kl` reporting in `_evaluate`.
-4. **Reduced GPU/CPU Synchronization & Fast Native v2 Padding (always enabled)**:
-   - Native `DecisionV2` fast path in `V2Adapter.pad_decisions`.
-   - Distillation batches `grad_norm` and per-decision metric tensors on GPU and transfers once after the epoch instead of twice per minibatch.
-   - Rollout selectors (`LearnerSelector`, `_HistorySelector`, `TeacherDistillSelector`) combine finiteness guard and readback into a single D2H sync per batch.
-   - Under `amp=True`, `FiniteChecks` are accumulated across minibatches and validated once per epoch while `GradScaler` protects every optimizer step without per-step host syncs.
-5. **Bucketed Static-Shape CUDA Graph Rollout Inference (`cuda_graphs=True`)**: Lazily captures `(B, H, C)` static-shape graphs over a shared memory pool for Learner Actor/Critic and a single shared template model for historical v2 snapshots (`torch._foreach_copy_` weight swap in ~0.01 ms). Directly eliminates the `2.81 s` (52% of rollout) small-batch `history_select` dispatch bottleneck.
+- **`amp`**: CUDA FP16 autocast is limited to forward passes. Sampling,
+  masked distributions, loss arithmetic, weights and AdamW state stay FP32.
+  The distillation teacher stays FP32. A nonfinite forward term aborts before
+  backward; gradient overflow instead skips that update and reduces the loss
+  scale. Each optimizer has an independent saved scaler. Skipped norms are
+  logged as zero; use the cumulative `optimizer_steps` (PPO: `actor_optimizer_steps`,
+  `critic_optimizer_steps`) to distinguish successful updates from attempts.
+- **`length_bucketing`**: group by stored history length in up to three
+  quantiles, shuffle within and across them, then form and shuffle minibatches.
+  Splitting once preserves the usual number of updates and at most one partial
+  batch. Every row is used once per epoch. Only `max_history_len` truncates
+  history. Sorting evaluation rows does not change their target alignment.
+- **`cuda_graphs`**: cache fixed-shape v2 rollout forwards per runner. A new
+  shape incurs capture cost; oversized inputs use eager execution. Historical
+  snapshots share a template, while external opponents can have different
+  architectures. Capture is not used during optimization.
+- With `kl_coef=0` PPO skips the frozen reference only during training and
+  still evaluates `reference_kl`. Changing the coefficient **changes the
+  objective**; it is not a transparent performance option.
 
 ## End-to-End Results (RTX 2070, Full History, Seed 7)
 
@@ -132,38 +161,27 @@ Small-batch rollout inference (`MahjongTransformerPolicy`, eager vs CUDA Graph):
 | **+ AMP + Bucketing + CG (`kl=0.0`, B=256)** | 64 | **4.92** | **1.42** | **3.30** | **45.06 g/s (3.22x)** | **864.8 d/s (3.00x)** | **13.02 g/s (3.00x)** | 1,550 |
 | **+ Prod 128g (`cg=128, bs=128, B=256, hist=8, kl=0.0`)** | 128 | **9.68** | **2.53** | **6.94** | **50.80 g/s (3.63x)** | **824.5 d/s (2.86x)** | **13.24 g/s (3.05x)** | 1,568 |
 
-Profiling overhead (without trace): `+11.3%` on baseline PPO (`15.26 s → 16.98 s`), `+4–10%` on optimized PPO (`9.68 s → 10.11 s` at 128g). Warmup/CUDA Graph capture cost occurs once in iteration 1 (`~0.5–1.0 s` extra across bucket captures) and amortizes to zero in steady-state iterations.
+The ratios compare against the first row of each table, not isolated effects.
+The 128-game runs also change concurrency, minibatch size or pool settings.
+The original three-quantile code could make multiple short batches per epoch,
+so equal minibatch sizes did not guarantee equal optimizer step counts.
 
-## Speedup Summary
+### Short-run observations (one seed, not a convergence test)
 
-| Stage | Baseline | Optimized (Same 64g) | Optimized (Prod 128g) |
-| --- | ---: | ---: | ---: |
-| **Distillation Train** | 1,500.6 samples/s | 4,113.1 samples/s (**2.74x**) | 4,236.2 samples/s (**2.82x**) |
-| **Distillation End-to-End** | 14.02 games/s | 31.84 games/s (**2.27x**) | 34.87 games/s (**2.49x**) |
-| **PPO Rollout** | 14.01 games/s | 45.06 games/s (**3.22x**) | 50.80 games/s (**3.63x**) |
-| **PPO Optimize** | 288.6 dec/s | 864.8 dec/s (**3.00x**) | 824.5 dec/s (**2.86x**) |
-| **PPO End-to-End (`kl=0.02`)** | 4.34 games/s | 11.62 games/s (**2.68x**) | — |
-| **PPO End-to-End (`kl=0.0`)** | 4.34 games/s | 13.02 games/s (**3.00x**) | 13.24 games/s (**3.05x**) |
+- In 12 distillation iterations (64 games, B=128), FP32 reached validation
+  KL 1.2298 and top-1 agreement 0.4622. AMP with coarse bucketing reached
+  1.2476 and 0.4818; strict sorting reached 1.3006 and 0.3906. Strict sorting
+  can isolate opening stages into homogeneous minibatches.
+- In 1 warmup + 8 PPO iterations (64 games, zero KL coefficient), FP32 reached
+  explained variance 0.1066 and entropy 1.6476; optimized B=128 reached
+  0.1845 and 1.6213. These diagnostics do not measure playing strength.
 
-## Correctness & Learning Curve Verification
+See [optimization tests](../rl/tests/test_v2_perf_optimizations.py) for padding,
+rollout/recomputation parity, overflow and recovery checks.
 
-All invariants are enforced by automated tests in
-[test_v2_perf_optimizations.py](../rl/tests/test_v2_perf_optimizations.py) and
-the existing Python/RL suites:
+## Example configuration fragments
 
-- **Legal action distribution & padding mask**: Padded entries remain `-inf` in log-probs (`0` probability mass) and receive zero gradient; CUDA Graph FP16 outputs match eager FP16 (`atol=2e-3`) and eager FP32 (`atol=1e-2`). Fast native `V2Adapter.pad_decisions` matches `pad_decision_inputs_v2` bit-for-bit across `H=0`, full-history, windowed, and static-capacity batches.
-- **FP16 numerical stability**: Real full-history Distillation and PPO runs remain finite with zero unexpected scale collapse; synthetic gradient overflow is caught by `GradScaler` without modifying weights while decreasing loss scale; regression test verifies `cache_enabled=False` prevents stale FP16 weight caching even inside outer `autocast(enabled=False)`.
-- **Rollout vs PPO recomputation parity**: Before update under `amp=True, cuda_graphs=True, length_bucketing=True`, `clipping_fraction == 0.0` and `|approx_old_new_kl| < 1e-4`.
-- **Update semantics**: `kl_coef == 0.0` invokes `models.reference` zero times during `_actor_loss`, reports exact `reference_kl` in `_evaluate`, and produces bit-for-bit identical weights and losses. Bucketed evaluation matches unbucketed metrics (`atol=1e-5`).
-- **Checkpoint recovery**: Both Distillation (`amp=True, length_bucketing=True`) and PPO (`amp=True, length_bucketing=True, cuda_graphs=True`) persist and restore `GradScaler` state across interrupt/resume, budget extension, `verify-history`, and v3 policy export.
-- **Encoding v1 non-regression**: `TrainConfig` rejects v2-only `length_bucketing` / `cuda_graphs` on v1; all existing v1 and mixed v1/v2 tests pass unchanged.
-- **Short-run learning curves (seed 7, full history)**:
-  - *12-iter Distillation (64g/iter, `lr=3e-4`, `B=128` equal step count)*: Baseline FP32 reaches `val_kl=1.2298, top1=0.4622` (`67.2 s`); `amp + 3-quantile bucketing` reaches `val_kl=1.2476, top1=0.4818` (`38.4 s`) — no degradation (contrast strict length sorting which degraded to `val_kl=1.3006, top1=0.3906`).
-  - *1+8-iter PPO (64g/iter, `kl_coef=0.0`)*: Baseline FP32 reaches `ev=0.1066, ent=1.6476` (`141.6 s`); optimized `B=128` reaches `ev=0.1845, ent=1.6213` (`65.0 s`), and optimized `B=256` reaches `ent=1.6303, clip=0.0479, ref_kl=0.0078` (`48.5 s`; note doubling `minibatch_size` halves gradient steps per iteration unless `lr` or `epochs` is adjusted).
-
-## Recommended Training Configurations & Colab T4 Migration
-
-### Recommended RTX 2070 Distillation Config
+### Distillation
 
 ```json
 {
@@ -181,7 +199,7 @@ the existing Python/RL suites:
 }
 ```
 
-### Recommended RTX 2070 PPO Config (RL Baseline v2 Scale)
+### PPO (zero KL experiment)
 
 ```json
 {
@@ -203,27 +221,22 @@ the existing Python/RL suites:
 }
 ```
 
-> [!TIP]
-> If matching exact per-iteration optimizer step counts of `minibatch_size=128` matters during early convergence, keep `minibatch_size=128` (still `1.66x` Distillation / `2.12x` PPO speedup at `<1 GiB` VRAM) or scale `lr` mildly (`~1.2–1.4x`) / use `games_per_iteration=128` with `minibatch_size=256`.
+### GPU-hour estimates and migration
 
-### Colab T4 Migration Notes
+For planning, divide games by measured games/s and 3,600. The table uses the
+historical 64-game baselines and optimized 128-game throughput above (34.87
+games/s distillation, 13.24 games/s PPO at zero KL). It excludes startup,
+interruptions and any external evaluation. The last column is a sensitivity
+range (1–1.25× the optimized time), **not** a T4 prediction. On Colab, verify
+PyTorch/CUDA compatibility and measure the same workload locally on the VM;
+SDPA backend, CPU availability and GPU power limits can differ.
 
-1. **Architecture parity**: Both RTX 2070 and Tesla T4 are Turing SM 7.5 (`FP16` Tensor Cores + `EFFICIENT_ATTENTION`, no BF16/TF32/FlashAttention-2). Peak VRAM (`~1.25–1.6 GiB` allocated, `<3 GiB` reserved) fits effortlessly inside T4's `15 GiB` VRAM.
-2. **TDP vs Driver tradeoff**: T4 has `40 SMs` (vs `36` on RTX 2070) but a `70 W` TDP cap and `320 GB/s` bandwidth (vs `115 W` / `448 GB/s`), whereas Linux native CUDA drivers avoid Windows WDDM kernel-launch latency. Expect T4 wall-clock times within `~0.9–1.25x` of the local RTX 2070 measurements.
-3. **PyTorch version on Colab**: Verify `SDPA EFFICIENT_ATTENTION` is active on Colab's preinstalled PyTorch version (older PyTorch 2.4–2.5 builds can fall back to `MATH` attention for FP16 odd `kv_len`; our CUDA Graph history buckets are multiples of 32 so inference stays aligned, and training lengths can be checked with a quick smoke run).
-4. **CPU threads & concurrency**: Colab T4 VMs typically expose 2 vCPUs. Keep `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1` and `concurrent_games=128, batch_size=128` — Rust simulation takes `<0.06 s` per 128 games even on 1 CPU core.
-5. **Recovery portability**: Because `amp`, `length_bucketing`, and `cuda_graphs` are part of the resolved config (and `GradScaler` states are committed when `amp=True`), keep these flags consistent across `train`/`resume` invocations.
-
-## Formal Training GPU-Hour Estimates
-
-Projected from steady-state RTX 2070 throughput (`Distillation: 34.87 games/s`; `PPO 128g kl=0.0: 13.24 games/s`), with a conservative `1.0x–1.25x` range for Colab T4:
-
-| Workload | Total Games | Baseline RTX 2070 | Optimized RTX 2070 | Estimated Colab T4 |
+| Workload | Total Games | Baseline RTX 2070 | Optimized RTX 2070 | 1–1.25× scenario |
 | --- | ---: | ---: | ---: | ---: |
 | Distillation small (78 iters × 128g, ~465K samples) | 10,000 | 0.20 h | **0.08 h** (~5 min) | 0.08–0.10 h |
 | Distillation formal (781 iters × 128g, ~4.65M samples) | 100,000 | 1.98 h | **0.80 h** (~48 min) | 0.80–1.00 h |
 | Distillation large (1,953 iters × 128g, ~11.6M samples) | 250,000 | 4.95 h | **1.99 h** | 2.0–2.5 h |
 | PPO Baseline-v2 scale (2W + 320P × 128g, 1 seed) | 41,216 | 2.64 h | **0.86 h** (~52 min) | 0.86–1.08 h |
-| PPO Baseline-v2 panel (3 seeds × 320P × 128g) | 123,648 | 7.91 h | **2.59 h** | 2.6–3.2 h |
+| PPO Baseline-v2 panel (3 seeds × (2W + 320P) × 128g) | 123,648 | 7.91 h | **2.59 h** | 2.6–3.2 h |
 | PPO Extended scaling (2W + 768P × 128g, 1 seed) | 98,560 | 6.31 h | **2.07 h** | 2.1–2.6 h |
-| PPO Extended panel (3 seeds × 768P × 128g) | 295,680 | 18.93 h | **6.20 h** | 6.2–7.8 h |
+| PPO Extended panel (3 seeds × (2W + 768P) × 128g) | 295,680 | 18.93 h | **6.20 h** | 6.2–7.8 h |

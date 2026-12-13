@@ -20,7 +20,6 @@ from time import perf_counter
 from typing import Any, Literal
 from uuid import uuid4
 
-import numpy as np
 import torch
 from mahjong_bc.checkpoint import (
     atomic_torch_save,
@@ -50,7 +49,7 @@ from .distill_collect import (
 )
 from .distill_config import DistillConfig
 from .distill_loss import aggregate_distill_metrics, masked_kl_terms
-from .encoding import V2Adapter, bucketed_minibatches
+from .encoding import V2Adapter, shuffled_minibatches
 from .model import FiniteChecks, amp_context, make_optimizer
 from .profiling import gpu_memory_snapshot
 from .recovery import (
@@ -61,10 +60,12 @@ from .recovery import (
     load_model_state,
     read_checkpoint,
     require_keys,
+    restore_scaler,
+    scaler_state,
     source_identity,
     validate_optimizer,
 )
-from .training import finite_state, update
+from .training import finite_state, make_grad_scaler, optimizer_steps, update
 
 DISTILL_COMMIT_NAME = "distill_last.pt"
 DISTILL_TEACHER_NAME = "teacher.pt"
@@ -225,50 +226,33 @@ def train_distill_epochs(
     max_grad_norm: float,
     shuffle_generator: torch.Generator,
     lr: float | None = None,
-    amp: bool = False,
     length_bucketing: bool = False,
     scaler: torch.amp.GradScaler | None = None,
 ) -> tuple[dict[str, Any], list[float]]:
     """Train Student on collected paired samples via masked KL divergence."""
     if not samples:
         raise ValueError("cannot train distillation on an empty dataset")
-    num_samples = len(samples)
-    metric_tensors: list[torch.Tensor] = []
-    stage_arrays: list[np.ndarray] = []
+    batches = []
     grad_norm_tensors: list[torch.Tensor] = []
-    use_amp = amp and device.type == "cuda"
-    active_scaler = scaler
-    if use_amp and active_scaler is None:
-        active_scaler = torch.amp.GradScaler("cuda", enabled=True)
-    defer_checks = use_amp
+    amp = scaler is not None and scaler.is_enabled()
     history_lengths = [len(s.history) for s in samples] if length_bucketing else None
 
     student.train()
     lr_ctx = _scheduled_lr(optimizer, lr) if lr is not None else nullcontext()
     with lr_ctx:
         for _ in range(epochs):
-            epoch_checks = FiniteChecks() if defer_checks else None
-            if length_bucketing:
-                assert history_lengths is not None
-                minibatches = [
-                    idxs.tolist()
-                    for idxs in bucketed_minibatches(
-                        history_lengths, minibatch_size, shuffle_generator
-                    )
-                ]
-            else:
-                order = torch.randperm(num_samples, generator=shuffle_generator).tolist()
-                minibatches = [
-                    order[start : start + minibatch_size]
-                    for start in range(0, num_samples, minibatch_size)
-                ]
-            for batch_indices in minibatches:
-                batch_samples = [samples[idx] for idx in batch_indices]
+            for positions in shuffled_minibatches(
+                len(samples),
+                minibatch_size,
+                shuffle_generator,
+                history_lengths=history_lengths,
+            ):
+                batch_samples = [samples[idx] for idx in positions.tolist()]
                 inputs, teacher_logs, stages = collate_distill_batch(
                     batch_samples, v2_adapter, device
                 )
-                checks = epoch_checks if epoch_checks is not None else FiniteChecks()
-                with amp_context(device, use_amp):
+                checks = FiniteChecks()
+                with amp_context(device, amp):
                     logits = student(inputs, validate=False)
                 terms = masked_kl_terms(
                     logits.float(),
@@ -284,19 +268,12 @@ def train_distill_epochs(
                     loss,
                     max_grad_norm,
                     checks=checks,
-                    scaler=active_scaler,
-                    defer_checks=defer_checks,
+                    scaler=scaler,
                 )
                 grad_norm_tensors.append(grad_norm)
-                metric_tensors.append(torch.stack(terms).detach())
-                stage_arrays.append(stages)
-            if epoch_checks is not None:
-                epoch_checks.validate()
+                batches.append((torch.stack(terms).detach(), stages))
 
-    grad_norms = [float(x) for x in torch.stack(grad_norm_tensors).tolist()]
-    all_metrics = torch.cat(metric_tensors, dim=1).cpu().numpy()
-    all_stages = np.concatenate(stage_arrays)
-    return aggregate_distill_metrics([(all_metrics, all_stages)]), grad_norms
+    return aggregate_distill_metrics(batches), torch.stack(grad_norm_tensors).tolist()
 
 
 @torch.no_grad()
@@ -315,9 +292,7 @@ def evaluate_student(
         raise ValueError("cannot evaluate distillation on an empty dataset")
     was_training = student.training
     student.eval()
-    use_amp = amp and device.type == "cuda"
-    metric_tensors: list[torch.Tensor] = []
-    stage_arrays: list[np.ndarray] = []
+    batches = []
     checks = FiniteChecks()
     ordered = (
         sorted(samples, key=lambda s: len(s.history))
@@ -330,7 +305,7 @@ def evaluate_student(
             inputs, teacher_logs, stages = collate_distill_batch(
                 batch_samples, v2_adapter, device
             )
-            with amp_context(device, use_amp):
+            with amp_context(device, amp):
                 logits = student(inputs, validate=False)
             terms = masked_kl_terms(
                 logits.float(),
@@ -339,15 +314,12 @@ def evaluate_student(
                 checks=checks,
                 validate=False,
             )
-            metric_tensors.append(torch.stack(terms).detach())
-            stage_arrays.append(stages)
+            batches.append((torch.stack(terms), stages))
         checks.validate()
     finally:
         student.train(was_training)
 
-    all_metrics = torch.cat(metric_tensors, dim=1).cpu().numpy()
-    all_stages = np.concatenate(stage_arrays)
-    return aggregate_distill_metrics([(all_metrics, all_stages)])
+    return aggregate_distill_metrics(batches)
 
 
 def _committed_diagnostics(
@@ -398,9 +370,9 @@ def _read_distill_commit(run_dir: Path) -> dict[str, Any]:
         or commit.get("schema_version") != DISTILL_SCHEMA_VERSION
     ):
         raise ValueError(f"{path} is not a supported distillation recovery checkpoint")
-    expected_fields = set(_COMMIT_FIELDS)
-    if "grad_scaler" in commit:
-        expected_fields.add("grad_scaler")
+    expected_fields = _COMMIT_FIELDS
+    if isinstance(commit.get("config"), dict) and commit["config"].get("amp"):
+        expected_fields = _COMMIT_FIELDS | {"grad_scaler"}
     require_keys(commit, expected_fields, "distillation commit")
     if not isinstance(commit["budget_extensions"], list):
         raise ValueError("invalid distillation budget_extensions")
@@ -490,9 +462,7 @@ def _run_distill_iterations(
         torch.enable_grad(),
         torch.device("cpu"),
         torch.cuda.device(device) if device.type == "cuda" else nullcontext(),
-        nullcontext()
-        if config.amp
-        else torch.autocast(device.type, enabled=False),
+        torch.autocast(device.type, enabled=False),
     ):
         while progress["iteration"] < config.iterations and (
             iteration_limit is None or len(history_entries) < iteration_limit
@@ -523,7 +493,6 @@ def _run_distill_iterations(
                     max_grad_norm=config.max_grad_norm,
                     shuffle_generator=streams.shuffle,
                     lr=lr,
-                    amp=config.amp,
                     length_bucketing=config.length_bucketing,
                     scaler=scaler,
                 )
@@ -617,16 +586,15 @@ def _run_distill_iterations(
                     "validation": val_dataset.history_length_distribution,
                 },
             }
+            if config.amp:
+                diagnostics["optimizer_steps"] = optimizer_steps(optimizer)
+                commit["grad_scaler"] = scaler_state(scaler)
             finite_state(diagnostics, "distillation diagnostics")
             commit["last_diagnostics"] = diagnostics
             commit["model"] = _cpu_state_dict(student)
             if improved:
                 commit["best_model"] = commit["model"]
             commit["optimizer"] = optimizer.state_dict()
-            if scaler.is_enabled():
-                commit["grad_scaler"] = scaler.state_dict()
-            else:
-                commit.pop("grad_scaler", None)
             finite_state(commit["model"], "Student weights")
             finite_state(commit["optimizer"], "distillation optimizer")
             commit["rng"] = streams.state()
@@ -673,7 +641,7 @@ def distill_train(
     )
     student = _create_student(resolved_student_cfg, config.run_seed).to(device)
     optimizer = make_optimizer(student, config.optimizer)
-    scaler = torch.amp.GradScaler("cuda" if config.amp else "cpu", enabled=config.amp)
+    scaler = make_grad_scaler(config.amp)
     streams = _DistillStreams.create(config)
 
     run_id = uuid4().hex
@@ -707,8 +675,8 @@ def distill_train(
         "best_model": initial_state,
         "optimizer": optimizer.state_dict(),
     }
-    if scaler.is_enabled():
-        commit["grad_scaler"] = scaler.state_dict()
+    if config.amp:
+        commit["grad_scaler"] = scaler_state(scaler)
     atomic_write_bytes(directory / DISTILL_DIAGNOSTICS_LOG, b"")
     _write_distill_commit(directory, commit)
     return _run_distill_iterations(
@@ -812,20 +780,21 @@ def distill_resume(
     load_model_state(student, commit["model"], "Student")
     student.to(device)
     optimizer = make_optimizer(student, config.optimizer)
+    committed_count = commit["progress"]["iteration"]
     validate_optimizer(
-        optimizer, commit["optimizer"], commit["progress"]["iteration"] > 0
+        optimizer,
+        commit["optimizer"],
+        committed_count > 0,
+        amp_steps=commit["last_diagnostics"]["optimizer_steps"]
+        if config.amp and committed_count
+        else None,
     )
-    scaler = torch.amp.GradScaler("cuda" if config.amp else "cpu", enabled=config.amp)
+    scaler = make_grad_scaler(config.amp)
     if config.amp:
-        if "grad_scaler" not in commit:
-            raise ValueError("AMP distillation recovery state is missing grad_scaler")
-        scaler.load_state_dict(commit["grad_scaler"])
-    elif "grad_scaler" in commit:
-        raise ValueError("unexpected grad_scaler in non-AMP distillation recovery state")
+        restore_scaler(scaler, commit["grad_scaler"])
     streams = _DistillStreams.create(config)
     streams.restore(commit["rng"])
 
-    committed_count = commit["progress"]["iteration"]
     _committed_diagnostics(directory, commit, repair=True)
     val_dataset = _collect_dataset(
         teacher, config, _val_generator(config), "validation", config.val_seed_start

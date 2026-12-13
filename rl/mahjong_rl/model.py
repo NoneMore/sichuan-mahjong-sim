@@ -45,9 +45,10 @@ class FiniteChecks:
             finite = finite | ~mask
         self._checks.append((finite.all(), message))
 
-    def all_finite_tensor(self) -> Tensor:
-        """Return a 0-d bool tensor on the checks device without host sync."""
-        return torch.stack([flag for flag, _ in self._checks]).all()
+    def sample(self, logs: Tensor, generator: torch.Generator) -> Tensor:
+        # Reject invalid policy or value outputs before advancing the sampling RNG.
+        self.validate()
+        return torch.multinomial(logs.exp(), 1, generator=generator).squeeze(1)
 
     def validate(self) -> None:
         if not self._checks:
@@ -102,10 +103,8 @@ def amp_context(device: torch.device, enabled: bool):
     ``cache_enabled=False`` prevents stale FP16 weight caching across optimizer
     steps even when called inside an outer ``torch.autocast(..., enabled=False)``.
     """
-    if enabled and device.type == "cuda":
-        return torch.autocast(
-            "cuda", dtype=torch.float16, enabled=True, cache_enabled=False
-        )
+    if device.type == "cuda" and enabled:
+        return torch.autocast("cuda", dtype=torch.float16, cache_enabled=False)
     return nullcontext()
 
 
@@ -120,7 +119,7 @@ def legal_log_probs(
 ) -> Tensor:
     if runner is not None:
         assert isinstance(inputs, DecisionInputsV2)
-        logits = runner(inputs).float()
+        logits = runner(inputs)
     else:
         device = inputs.mask.device
         with amp_context(device, amp):
@@ -149,7 +148,7 @@ def critic_values(
     if isinstance(critic, MahjongValueNetwork):
         assert isinstance(inputs, DecisionInputsV2)
         if runner is not None:
-            values = runner(inputs).float()
+            values = runner(inputs)
         else:
             with amp_context(inputs.tiles.device, amp):
                 values = critic(inputs, validate=validate)
@@ -161,7 +160,7 @@ def critic_values(
         return values
     states = inputs.states if isinstance(inputs, DecisionInputs) else inputs
     with amp_context(states.device, amp):
-        values = critic(states, checks=None if checks is None else checks)
+        values = critic(states, checks=checks)
     return values.float()
 
 

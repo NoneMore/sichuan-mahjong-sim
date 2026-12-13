@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,6 +20,26 @@ if TYPE_CHECKING:
     from .planning import FrozenOpponent, PlannedGame, Snapshot
 
 
+class _SnapshotGraph:
+    """Share one set of graph addresses across compatible rotating snapshots."""
+
+    def __init__(self, actor: PolicyModel, device: torch.device, amp: bool) -> None:
+        template = frozen(actor)
+        self.runner = CUDAGraphV2Runner(
+            template, is_critic=False, amp=amp, device=device
+        )
+        self.params = list(template.parameters())
+        self.loaded: list[torch.Tensor] | None = None
+
+    def __call__(
+        self, params: list[torch.Tensor], inputs: DecisionInputsV2
+    ) -> torch.Tensor:
+        if self.loaded is not params:
+            torch._foreach_copy_(self.params, params)
+            self.loaded = params
+        return self.runner(inputs)
+
+
 class _HistorySelector:
     def __init__(
         self,
@@ -30,7 +51,7 @@ class _HistorySelector:
         history_batch_capacity: int | None = None,
         candidate_batch_capacity: int | None = None,
         amp: bool = False,
-        runner_fn=None,
+        runner_fn: Callable[[DecisionInputsV2], torch.Tensor] | None = None,
     ) -> None:
         self.actor = actor
         self.device = device
@@ -63,19 +84,7 @@ class _HistorySelector:
             amp=self.amp,
             runner=self._runner_fn,
         )
-        if self.device.type == "cuda":
-            valid_flag = checks.all_finite_tensor()
-            safe_probs = torch.where(
-                valid_flag, logs.exp(), inputs.mask.to(logs.dtype)
-            )
-            indices = torch.multinomial(safe_probs, 1, generator=self.generator).squeeze(1)
-            packed = torch.cat((indices, valid_flag.to(indices.dtype).unsqueeze(0))).tolist()
-            if packed[-1] != 1:
-                checks.validate()
-            return packed[:-1]
-        checks.validate()
-        indices = torch.multinomial(logs.exp(), 1, generator=self.generator).squeeze(1)
-        return indices.tolist()
+        return checks.sample(logs, self.generator).tolist()
 
 
 class RolloutRuntime:
@@ -102,40 +111,11 @@ class RolloutRuntime:
         self._history_batch_capacity = history_batch_capacity
         self._candidate_batch_capacity = candidate_batch_capacity
         self._amp = amp
-        self._cuda_graphs = (
-            cuda_graphs
-            and device.type == "cuda"
-            and actor.encoding_version == ENCODING_V2_VERSION
+        self._snapshot_graph = (
+            _SnapshotGraph(actor, device, amp) if cuda_graphs else None
         )
-        self._shared_graph_model: PolicyModel | None = None
-        self._shared_graph_params: list[torch.Tensor] = []
-        self._shared_graph_runner: CUDAGraphV2Runner | None = None
-        self._loaded_snapshot_actor: PolicyModel | None = None
-        if self._cuda_graphs:
-            self._shared_graph_model = frozen(actor)
-            self._shared_graph_params = list(self._shared_graph_model.parameters())
-            self._shared_graph_runner = CUDAGraphV2Runner(
-                self._shared_graph_model,
-                is_critic=False,
-                amp=amp,
-                device=device,
-            )
         self.history: dict[Snapshot, _HistorySelector] = {}
         self.frozen: dict[FrozenOpponent, _HistorySelector] = {}
-
-    def _make_shared_runner(self, actor: PolicyModel):
-        if self._shared_graph_runner is None:
-            return None
-        src_params = list(actor.parameters())
-
-        def run(inputs: DecisionInputsV2) -> torch.Tensor:
-            assert self._shared_graph_runner is not None
-            if self._loaded_snapshot_actor is not actor:
-                torch._foreach_copy_(self._shared_graph_params, src_params)
-                self._loaded_snapshot_actor = actor
-            return self._shared_graph_runner(inputs)
-
-        return run
 
     def _make_selector(
         self,
@@ -149,15 +129,13 @@ class RolloutRuntime:
         else:
             actor = source.to(self.device).eval().requires_grad_(False)
         runner_fn = None
-        if use_shared_graph:
-            runner_fn = self._make_shared_runner(actor)
-        elif (
-            self._cuda_graphs
-            and actor.encoding_version == ENCODING_V2_VERSION
-        ):
-            runner_fn = CUDAGraphV2Runner(
-                actor, is_critic=False, amp=self._amp, device=self.device
-            )
+        if self._snapshot_graph is not None:
+            if use_shared_graph:
+                runner_fn = partial(self._snapshot_graph, list(actor.parameters()))
+            elif actor.encoding_version == ENCODING_V2_VERSION:
+                runner_fn = CUDAGraphV2Runner(
+                    actor, is_critic=False, amp=self._amp, device=self.device
+                )
         return _HistorySelector(
             actor,
             self.device,
@@ -174,8 +152,9 @@ class RolloutRuntime:
         if len(self.history) == self._capacity:
             selector = self.history.pop(next(iter(self.history)))
             selector.actor.load_state_dict(source.state_dict())
-            if self._loaded_snapshot_actor is selector.actor:
-                self._loaded_snapshot_actor = None
+            if self._snapshot_graph is not None:
+                # The slot keeps its parameter identities but has new weights.
+                self._snapshot_graph.loaded = None
         else:
             selector = self._make_selector(
                 source,

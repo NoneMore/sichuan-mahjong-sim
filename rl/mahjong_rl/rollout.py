@@ -128,37 +128,13 @@ class LearnerSelector:
                 amp=self.amp,
                 runner=self.critic_runner,
             )
-        if self.device.type == "cuda":
-            with section("learner_sample"):
-                valid_flag = checks.all_finite_tensor()
-                safe_probs = torch.where(
-                    valid_flag, logs.exp(), inputs.mask.to(logs.dtype)
-                )
-                indices = torch.multinomial(safe_probs, 1, generator=self.generator)
-                selected = logs.gather(1, indices).squeeze(1)
-            with section("learner_readback"):
-                n = len(requests)
-                packed = torch.cat(
-                    (
-                        indices.squeeze(1).to(torch.float32),
-                        selected,
-                        values,
-                        valid_flag.to(torch.float32).unsqueeze(0),
-                    )
-                ).tolist()
-                if packed[-1] != 1.0:
-                    checks.validate()
-                chosen = [int(value) for value in packed[:n]]
-                log_probs = packed[n : 2 * n]
-                estimates = packed[2 * n : 3 * n]
-        else:
-            with section("learner_sample"):
-                checks.validate()
-                indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
-                selected = logs.gather(1, indices).squeeze(1)
-            with section("learner_readback"):
-                chosen = indices.squeeze(1).tolist()
-                log_probs, estimates = torch.stack((selected, values), dim=0).tolist()
+        with section("learner_sample"):
+            indices = checks.sample(logs, self.generator)
+            selected = logs.gather(1, indices[:, None]).squeeze(1)
+        with section("learner_readback"):
+            chosen_cpu = indices.to("cpu", non_blocking=True)
+            log_probs, estimates = torch.stack((selected, values)).tolist()
+            chosen = chosen_cpu.tolist()
         return [
             Choice(
                 index, Behavior(decision_key(request), self.version, index, log_prob, value)

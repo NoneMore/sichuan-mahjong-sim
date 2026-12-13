@@ -98,26 +98,10 @@ class TeacherDistillSelector:
         inputs = self.v1_adapter.pad_decisions(v1_decisions).to(self.device)
         checks = FiniteChecks()
         logs = legal_log_probs(self.teacher, inputs, checks=checks, validate=False)
-        if self.device.type == "cuda":
-            valid_flag = checks.all_finite_tensor()
-            safe_probs = torch.where(
-                valid_flag, logs.exp(), inputs.mask.to(logs.dtype)
-            )
-            indices = torch.multinomial(safe_probs, 1, generator=self.generator).squeeze(1)
-            # Transfer indices, validity flag, and log-probs together.
-            packed_meta = torch.cat(
-                (indices, valid_flag.to(indices.dtype).unsqueeze(0))
-            ).to(device="cpu", non_blocking=True)
-            logs_cpu = logs.detach().to(device="cpu", dtype=torch.float32).numpy()
-            meta_list = packed_meta.tolist()
-            if meta_list[-1] != 1:
-                checks.validate()
-            chosen = meta_list[:-1]
-        else:
-            checks.validate()
-            indices = torch.multinomial(logs.exp(), 1, generator=self.generator).squeeze(1)
-            chosen = indices.tolist()
-            logs_cpu = logs.detach().to(device="cpu", dtype=torch.float32).numpy()
+        indices = checks.sample(logs, self.generator).to("cpu", non_blocking=True)
+        # The blocking log transfer also completes the index copy on this stream.
+        logs_cpu = logs.cpu().numpy()
+        chosen = indices.tolist()
 
         choices: list[Choice] = []
         for row, (request, index) in enumerate(zip(requests, chosen, strict=True)):
