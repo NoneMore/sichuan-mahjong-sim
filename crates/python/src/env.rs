@@ -97,6 +97,7 @@ pub(super) struct Env {
     game: Option<Game>,
     decision_limit: u64,
     seat_encodings: [u32; 4],
+    paired: bool,
     generation: u32,
     seed: u64,
     sequence: u32,
@@ -223,9 +224,10 @@ impl Env {
             .checked_add(1)
             .ok_or_else(|| PyRuntimeError::new_err("environment reset generation exhausted"))?;
         let seat_encodings = self.seat_encodings;
+        let paired = self.paired;
         let (game, opening) = py
             .allow_threads(|| {
-                let mut game = if seat_encodings.contains(&ENCODING_V2_VERSION) {
+                let mut game = if paired || seat_encodings.contains(&ENCODING_V2_VERSION) {
                     Game::with_history(seed)
                 } else {
                     Game::new(seed)
@@ -235,11 +237,10 @@ impl Env {
                     let decision = game
                         .next_player_decision()
                         .ok_or(NativeError::MissingOpeningDecision)?;
-                    Some(EncodedSnapshot::capture(
-                        &decision,
-                        decision_id,
-                        seat_encodings,
-                    ))
+                    Some(
+                        EncodedSnapshot::capture(&decision, decision_id, seat_encodings, paired)
+                            .map_err(NativeError::Rule)?,
+                    )
                 } else {
                     None
                 };
@@ -277,7 +278,8 @@ impl Env {
                 let game = self.game.as_mut().expect("game is present");
                 match game.next_player_decision() {
                     Some(next) if expose_next => Ok(NextOutcome::Decision(
-                        EncodedSnapshot::capture(&next, next_id, self.seat_encodings),
+                        EncodedSnapshot::capture(&next, next_id, self.seat_encodings, self.paired)
+                            .map_err(NativeError::Rule)?,
                     )),
                     Some(_) => Ok(NextOutcome::Unexposed),
                     None => game
@@ -295,19 +297,27 @@ impl Env {
 #[pymethods]
 impl Env {
     /// Creates a handle with a per-game decision safety bound and explicit
-    /// encoding version (`1` or `2`, or per-seat `seat_encoding_versions`).
+    /// encoding version (`1` or `2`, per-seat `seat_encoding_versions`, or
+    /// `paired=True` for simultaneous Encoding v1 + v2 snapshots).
     #[new]
     #[pyo3(signature = (
         decision_limit = DEFAULT_DECISION_LIMIT,
         encoding_version = ENCODING_VERSION,
         seat_encoding_versions = None,
+        paired = false,
     ))]
     fn new(
         decision_limit: u64,
         encoding_version: u32,
         seat_encoding_versions: Option<[u32; 4]>,
+        paired: bool,
     ) -> PyResult<Self> {
         let version = validate_encoding_version(encoding_version)?;
+        if paired && (seat_encoding_versions.is_some() || encoding_version != ENCODING_VERSION) {
+            return Err(PyValueError::new_err(
+                "paired=True cannot be combined with seat_encoding_versions or a non-default encoding_version",
+            ));
+        }
         let seat_encodings = match seat_encoding_versions {
             Some(seats) => {
                 for seat_version in seats {
@@ -321,6 +331,7 @@ impl Env {
             game: None,
             decision_limit,
             seat_encodings,
+            paired,
             generation: 0,
             seed: 0,
             sequence: DECISION_ID_FIRST_SEQUENCE,
@@ -336,14 +347,23 @@ impl Env {
         self.decision_limit
     }
 
-    /// Uniform encoding version (`1` or `2`), or `None` when seats mix versions.
+    /// Uniform encoding version (`1` or `2`), or `None` when seats mix versions or paired mode is active.
     #[getter]
     fn encoding_version(&self) -> Option<u32> {
+        if self.paired {
+            return None;
+        }
         let first = self.seat_encodings[0];
         self.seat_encodings
             .iter()
             .all(|&v| v == first)
             .then_some(first)
+    }
+
+    /// Whether this handle emits paired Encoding v1 + v2 decisions.
+    #[getter]
+    fn paired(&self) -> bool {
+        self.paired
     }
 
     /// Per-seat encoding versions in seat order `(seat0, seat1, seat2, seat3)`.
@@ -478,11 +498,15 @@ impl Env {
                         self.counters.record_teacher(seat.index(), elapsed);
                         continue;
                     }
-                    return Ok(NextOutcome::Decision(EncodedSnapshot::capture(
-                        &decision,
-                        decision_id,
-                        self.seat_encodings,
-                    )));
+                    return Ok(NextOutcome::Decision(
+                        EncodedSnapshot::capture(
+                            &decision,
+                            decision_id,
+                            self.seat_encodings,
+                            self.paired,
+                        )
+                        .map_err(NativeError::Rule)?,
+                    ));
                 }
             })
             .map_err(NativeError::into_py_err)?;
@@ -539,10 +563,11 @@ impl Env {
 
     fn __repr__(&self) -> String {
         format!(
-            "Env(started={}, decision_limit={}, encoding_version={:?}, seed={}, accepted={})",
+            "Env(started={}, decision_limit={}, encoding_version={:?}, paired={}, seed={}, accepted={})",
             self.game.is_some(),
             self.decision_limit,
             self.encoding_version(),
+            self.paired,
             self.seed,
             self.accepted()
         )
@@ -669,5 +694,39 @@ mod tests {
         };
         assert_eq!(encode(&dup_decision).candidates.len(), 1);
         assert_eq!(sole_action(&dup_decision), Some(Action::Pass));
+    }
+
+    #[test]
+    fn verify_paired_candidates_rejects_count_order_and_action_mismatches() {
+        use sichuan_mahjong_neural::encoding_v2::encode_decision as encode_decision_v2;
+
+        use crate::snapshot::verify_paired_candidates;
+
+        let mut game = Game::with_history(7);
+        let decision = game.next_player_decision().expect("opening decision");
+        let v1 = encode(&decision.as_v1_decision());
+        let v2 = encode_decision_v2(&decision);
+        assert!(v1.candidates.len() >= 2);
+        verify_paired_candidates(&v1, &v2, 1).expect("identical candidates pass");
+
+        let mut truncated = v2.clone();
+        truncated.candidates.pop();
+        let err = verify_paired_candidates(&v1, &truncated, 1).unwrap_err();
+        assert!(err.contains("count mismatch"), "unexpected error: {err}");
+
+        let mut swapped = v2.clone();
+        swapped.candidates.swap(0, 1);
+        let err = verify_paired_candidates(&v1, &swapped, 1).unwrap_err();
+        assert!(
+            err.contains("candidate mismatch"),
+            "unexpected error: {err}"
+        );
+
+        let mut empty_v1 = v1.clone();
+        let mut empty_v2 = v2.clone();
+        empty_v1.candidates.clear();
+        empty_v2.candidates.clear();
+        let err = verify_paired_candidates(&empty_v1, &empty_v2, 1).unwrap_err();
+        assert!(err.contains("zero candidates"), "unexpected error: {err}");
     }
 }

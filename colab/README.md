@@ -73,3 +73,27 @@ colab exec -s mahjong --timeout 900 -f colab/v2_gpu_smoke.py
 Override defaults with `--env` variables such as `MAHJONG_V2_CHECKPOINT`,
 `MAHJONG_V1_OPPONENT`, `MAHJONG_RL_GAMES_PER_ITER`, `MAHJONG_RL_MAX_HISTORY_LEN`,
 `MAHJONG_RL_HISTORY_BATCH_CAPACITY`, or `MAHJONG_RL_CANDIDATE_BATCH_CAPACITY`.
+
+## Policy distillation GPU smoke and small-scale run
+
+Distill an uploaded Encoding v1 ResNet RL checkpoint into a Small Encoding v2
+Mahjong Transformer on a bootstrapped Colab GPU VM (with resume, budget
+extension, v3 export, 3-way Arena comparison against the source ResNet and
+Native Teacher, and Encoding v2 PPO startup check):
+
+```sh
+colab upload -s mahjong artifacts/rl-baseline-v2/models/seed-7.pt content/teacher.pt
+colab exec -s mahjong --timeout 900 -f colab/distill_gpu_smoke.py \
+  --env MAHJONG_DISTILL_TEACHER=/content/teacher.pt
+```
+
+Set `MAHJONG_DISTILL_MODE=small` for a small-scale distillation preset, or set
+`MAHJONG_SYNTHETIC_TEACHER=1` for a zero-upload smoke test. Override budgets
+with `MAHJONG_DISTILL_ITERATIONS`, `MAHJONG_DISTILL_GAMES_PER_ITER`,
+`MAHJONG_DISTILL_VAL_GAMES`, `MAHJONG_DISTILL_LR`,
+`MAHJONG_DISTILL_MAX_HISTORY_LEN`, `MAHJONG_ARENA_SEEDS`, or
+`MAHJONG_RUN_PPO_SMOKE=0`.
+
+For a local run, set `MAHJONG_SMOKE_DIR` to a fresh directory and run
+`python colab/distill_gpu_smoke.py` with the same Teacher settings. Set
+`MAHJONG_ALLOW_CPU=1` to allow a CPU fallback when CUDA is unavailable.

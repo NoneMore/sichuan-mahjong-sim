@@ -338,6 +338,7 @@ def test_observation_surface_is_isolated_and_hidden_information_free() -> None:
         "commit",
         "decision_limit",
         "encoding_version",
+        "paired",
         "reset",
         "reset_fast",
         "seat_encoding_versions",

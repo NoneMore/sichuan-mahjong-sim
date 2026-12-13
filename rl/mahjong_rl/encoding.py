@@ -87,8 +87,8 @@ class Step:
 
 
 @dataclass(frozen=True, slots=True)
-class StepV2:
-    """Eligible Encoding v2 learner step; compatible with ``pad_decision_inputs_v2``."""
+class SnapshotV2:
+    """Owned Encoding v2 inputs with the original, pre-window history length."""
 
     tiles: np.ndarray
     players: np.ndarray
@@ -98,7 +98,6 @@ class StepV2:
     candidates: np.ndarray
     history_len: int
     stage: int
-    behavior: Behavior
 
     @property
     def encoding_version(self) -> int:
@@ -107,6 +106,11 @@ class StepV2:
     @property
     def candidate_count(self) -> int:
         return int(self.candidates.shape[0])
+
+
+@dataclass(frozen=True, slots=True)
+class StepV2(SnapshotV2):
+    behavior: Behavior
 
 
 RolloutStep = Step | StepV2
@@ -260,6 +264,11 @@ class V2Adapter:
     def extract_step(
         self, decision: Any, behavior: Behavior, *, trusted_native: bool
     ) -> StepV2:
+        return StepV2(
+            **self.snapshot_fields(decision, trusted_native=trusted_native), behavior=behavior
+        )
+
+    def snapshot_fields(self, decision: Any, *, trusted_native: bool) -> dict[str, Any]:
         owned = trusted_native and type(decision) is mahjong_eval.DecisionV2
         if not owned:
             self.validate_forced_decision(decision)
@@ -277,7 +286,7 @@ class V2Adapter:
         length = int(getattr(decision, "history_len", len(history)))
         if self.max_history_len is not None and len(history) > self.max_history_len:
             history = history[len(history) - self.max_history_len :]
-        return StepV2(
+        return dict(
             tiles=snapshot(decision.tiles),
             players=snapshot(decision.players),
             player_scores=snapshot(decision.player_scores),
@@ -286,7 +295,6 @@ class V2Adapter:
             candidates=snapshot(decision.candidates),
             history_len=length,
             stage=decision.stage,
-            behavior=behavior,
         )
 
     def action_kinds_for_steps(self, steps: Sequence[StepV2]) -> np.ndarray:
@@ -295,7 +303,7 @@ class V2Adapter:
 
     def collate_steps(
         self,
-        steps: Sequence[StepV2],
+        steps: Sequence[SnapshotV2],
         device: torch.device,
         *,
         include_candidates: bool,
@@ -329,7 +337,7 @@ class V2Adapter:
         return inputs, inputs if include_candidates else None
 
     def history_length_distribution(
-        self, steps: Sequence[StepV2]
+        self, steps: Sequence[SnapshotV2]
     ) -> dict[str, Any]:
         lengths = np.fromiter(
             (step.history_len for step in steps), dtype=np.int64, count=len(steps)

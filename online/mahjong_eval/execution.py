@@ -563,11 +563,10 @@ def execute_games(
                     for seat, policy in enumerate(spec.seat_policies)
                     if policy in teachers
                 )
-            seat_encodings = (
-                _seat_encoding_versions(spec, registry, teachers)
-                if native_env
-                else None
-            )
+            seat_encodings = None
+            paired = False
+            if native_env:
+                seat_encodings, paired = _seat_encoding_mode(spec, registry, teachers)
             game = _start_game(
                 spec,
                 env_factory,
@@ -576,6 +575,7 @@ def execute_games(
                 stats,
                 teacher_mask=teacher_mask,
                 seat_encodings=seat_encodings,
+                paired=paired,
             )
             next_game += 1
             if advance(game):
@@ -702,12 +702,31 @@ def _game_error(
     )
 
 
-def _seat_encoding_versions(
+def _seat_encoding_mode(
     spec: GameSpec,
     registry: Mapping[str, Selector | NativeTeacher],
     teachers: set[str],
-) -> tuple[int, int, int, int]:
-    """Resolve per-seat native encoding versions for one game."""
+) -> tuple[tuple[int, int, int, int] | None, bool]:
+    """Resolve per-seat native encoding versions or paired v1+v2 mode for one game."""
+
+    paired_flags = {}
+    for policy in spec.seat_policies:
+        if policy in teachers:
+            continue
+        flag = getattr(registry[policy], "paired_encoding", False)
+        if type(flag) is not bool:
+            raise _game_error(
+                spec,
+                f"policy {policy!r} declared non-boolean paired_encoding {flag!r}",
+            )
+        paired_flags[policy] = flag
+    if any(paired_flags.values()):
+        if not all(paired_flags.values()):
+            raise _game_error(
+                spec,
+                "paired_encoding selectors cannot be mixed with non-paired selectors in one game",
+            )
+        return None, True
 
     versions = {}
     for policy in spec.seat_policies:
@@ -722,7 +741,7 @@ def _seat_encoding_versions(
         versions[policy] = version
     # Teacher snapshots follow a uniform table in trace mode; mixed tables use v1.
     teacher_version = 2 if set(versions.values()) == {2} else 1
-    return tuple(versions.get(p, teacher_version) for p in spec.seat_policies)
+    return tuple(versions.get(p, teacher_version) for p in spec.seat_policies), False
 
 
 def _start_game(
@@ -734,9 +753,12 @@ def _start_game(
     *,
     teacher_mask: int | None,
     seat_encodings: tuple[int, int, int, int] | None = None,
+    paired: bool = False,
 ) -> _RunningGame:
     try:
-        if seat_encodings is None or seat_encodings == (1, 1, 1, 1):
+        if paired:
+            env = env_factory(decision_limit=decision_limit, paired=True)
+        elif seat_encodings is None or seat_encodings == (1, 1, 1, 1):
             env = env_factory(decision_limit=decision_limit)
         else:
             env = env_factory(

@@ -31,7 +31,7 @@ mod env;
 mod snapshot;
 
 use env::{limit_error, make_decision_id, Env};
-use snapshot::{action_dict, set_terminal_fields, Decision, DecisionV2, Terminal};
+use snapshot::{action_dict, set_terminal_fields, Decision, DecisionV2, PairedDecision, Terminal};
 
 create_exception!(mahjong_eval._native, MahjongEvalError, PyException);
 create_exception!(
@@ -272,6 +272,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Env>()?;
     module.add_class::<Decision>()?;
     module.add_class::<DecisionV2>()?;
+    module.add_class::<PairedDecision>()?;
     module.add_class::<Terminal>()?;
     module.add_class::<TeacherCache>()?;
     module.add_function(wrap_pyfunction!(native_teacher_replay, module)?)?;

@@ -36,6 +36,17 @@ def number(value: object, name: str) -> float:
     return result
 
 
+def training_device(name: str) -> str:
+    if not isinstance(name, str):
+        raise TypeError("device must be a string")
+    device = resolve_device(name)
+    if device.type == "cpu":
+        return "cpu"
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return str(device)
+
+
 @dataclass(frozen=True)
 class AdamWConfig:
     lr: float
@@ -70,6 +81,17 @@ class AdamWConfig:
         for name in ("differentiable", "maximize"):
             if getattr(self, name) is not False:
                 raise ValueError(f"AdamW {name} must be false")
+
+    def resolve(self, device: str) -> AdamWConfig:
+        is_cuda = device.startswith("cuda:")
+        fused = self.fused
+        if fused is None:
+            fused = is_cuda and not self.foreach
+        if (fused or self.foreach) and not is_cuda:
+            raise ValueError("AdamW fused and foreach require CUDA")
+        if fused and self.foreach:
+            raise ValueError("AdamW fused and foreach are mutually exclusive")
+        return replace(self, fused=fused)
 
 
 @dataclass(frozen=True)
@@ -221,28 +243,12 @@ class TrainConfig:
         ):
             raise ValueError("gradient norm limits and huber_delta must be positive")
 
-        if not isinstance(self.device, str):
-            raise TypeError("device must be a string")
-        device = resolve_device(self.device)
-        if device.type == "cpu":
-            device = torch.device("cpu")
-        elif device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
-        object.__setattr__(self, "device", str(device))
+        object.__setattr__(self, "device", training_device(self.device))
         for name in ("actor_optimizer", "critic_optimizer"):
             self.resolved_optimizer(name)
 
     def resolved_optimizer(self, name: str) -> AdamWConfig:
-        options = getattr(self, name)
-        is_cuda = self.device.startswith("cuda:")
-        fused = options.fused
-        if fused is None:
-            fused = is_cuda and not options.foreach
-        if (fused or options.foreach) and not is_cuda:
-            raise ValueError("AdamW fused and foreach require CUDA")
-        if fused and options.foreach:
-            raise ValueError("AdamW fused and foreach are mutually exclusive")
-        return replace(options, fused=fused)
+        return getattr(self, name).resolve(self.device)
 
     @classmethod
     def from_dict(cls, values: dict) -> TrainConfig:
