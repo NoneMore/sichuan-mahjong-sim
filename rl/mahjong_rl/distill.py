@@ -230,8 +230,6 @@ def train_distill_epochs(
     scaler: torch.amp.GradScaler | None = None,
 ) -> tuple[dict[str, Any], list[float]]:
     """Train Student on collected paired samples via masked KL divergence."""
-    if not samples:
-        raise ValueError("cannot train distillation on an empty dataset")
     batches = []
     grad_norm_tensors: list[torch.Tensor] = []
     amp = scaler is not None and scaler.is_enabled()
@@ -280,7 +278,6 @@ def train_distill_epochs(
 def _evaluate_prepacked(
     student: MahjongTransformerPolicy,
     prepacked: PrepackedDistillDataset,
-    device: torch.device,
     *,
     minibatch_size: int,
     amp: bool = False,
@@ -290,11 +287,9 @@ def _evaluate_prepacked(
     batches = []
     checks = FiniteChecks()
     try:
-        for start in range(0, prepacked.size, minibatch_size):
-            end = min(start + minibatch_size, prepacked.size)
-            positions = torch.arange(start, end, dtype=torch.int64)
+        for positions in torch.arange(prepacked.size, device="cpu").split(minibatch_size):
             inputs, teacher_logs, stages = prepacked.batch(positions)
-            with amp_context(device, amp):
+            with amp_context(prepacked.device, amp):
                 logits = student(inputs, validate=False)
             terms = masked_kl_terms(
                 logits.float(),
@@ -311,7 +306,6 @@ def _evaluate_prepacked(
     return aggregate_distill_metrics(batches)
 
 
-@torch.no_grad()
 def evaluate_student(
     student: MahjongTransformerPolicy,
     samples: Sequence[DistillSample],
@@ -323,21 +317,10 @@ def evaluate_student(
     length_bucketing: bool = False,
 ) -> dict[str, Any]:
     """Evaluate Student against Teacher soft labels without modifying weights."""
-    if not samples:
-        raise ValueError("cannot evaluate distillation on an empty dataset")
-    ordered = (
-        sorted(samples, key=lambda s: len(s.history))
-        if length_bucketing
-        else samples
+    prepacked = PrepackedDistillDataset(
+        samples, v2_adapter, device, sort_by_history=length_bucketing
     )
-    prepacked = PrepackedDistillDataset(ordered, v2_adapter, device)
-    return _evaluate_prepacked(
-        student,
-        prepacked,
-        device,
-        minibatch_size=minibatch_size,
-        amp=amp,
-    )
+    return _evaluate_prepacked(student, prepacked, minibatch_size=minibatch_size, amp=amp)
 
 
 def _committed_diagnostics(
@@ -482,15 +465,8 @@ def _run_distill_iterations(
         torch.cuda.device(device) if device.type == "cuda" else nullcontext(),
         torch.autocast(device.type, enabled=False),
     ):
-        val_ordered = (
-            sorted(val_dataset.samples, key=lambda s: len(s.history))
-            if config.length_bucketing
-            else val_dataset.samples
-        )
-        val_prepacked = (
-            PrepackedDistillDataset(val_ordered, v2_adapter, device)
-            if val_ordered
-            else None
+        val_prepacked = PrepackedDistillDataset(
+            val_dataset.samples, v2_adapter, device, sort_by_history=config.length_bucketing
         )
         while progress["iteration"] < config.iterations and (
             iteration_limit is None or len(history_entries) < iteration_limit
@@ -529,12 +505,9 @@ def _run_distill_iterations(
             train_seconds = perf_counter() - train_start
 
             val_start = perf_counter()
-            if val_prepacked is None:
-                raise ValueError("cannot evaluate distillation on an empty dataset")
             val_metrics = _evaluate_prepacked(
                 student,
                 val_prepacked,
-                device,
                 minibatch_size=config.minibatch_size,
                 amp=config.amp,
             )

@@ -211,6 +211,8 @@ def test_policy_and_value_training_on_all_stages(snapshots):
 def test_transformer_checkpoint_roundtrip_and_version_isolation(tmp_path, snapshots):
     config = replace(SMALL, decoder_layers=2, dropout=0.1, norm_eps=1e-5)
     policy = build_policy(config, seed=19).eval()
+    # Derived index and scale buffers must not change the v3 checkpoint schema.
+    assert set(policy.state_dict()) == set(dict(policy.named_parameters()))
     batch = pad_decision_inputs_v2(snapshots)
     path = tmp_path / "policy.pt"
     save_checkpoint(path, policy, role=ROLE_BEST, training={"completed_epochs": 3})
@@ -253,33 +255,27 @@ def test_cuda_fp16_and_sdpa_compatibility(snapshots):
         assert torch.isfinite(policy(batch)[batch.mask]).all()
 
 
-def test_rmsnorm_qkv_and_nonpersistent_buffers_parity():
-    from mahjong_bc.transformer import MultiHeadAttention, RMSNorm
+def test_rmsnorm_matches_fp32_formula_and_gradients():
+    from mahjong_bc.transformer import RMSNorm
 
-    # Index and scale helper buffers must not leak into saved state_dicts.
-    policy = build_policy(SMALL, seed=11)
-    assert set(policy.state_dict().keys()) == {
-        name for name, _ in policy.named_parameters()
-    }
-
-    # Fused RMSNorm matches the explicit FP32 reference formula and gradients.
     norm = RMSNorm(32, eps=1e-6)
     with torch.no_grad():
         norm.weight.uniform_(0.5, 1.5)
     x_ref = torch.randn(4, 17, 32, requires_grad=True)
     x_opt = x_ref.detach().clone().requires_grad_(True)
     y_opt = norm(x_opt)
-    x_fp32 = x_ref.float()
-    y_ref = (
-        x_fp32 * torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + norm.eps)
-    ).to(dtype=x_ref.dtype) * norm.weight.to(dtype=x_ref.dtype)
+    y_ref = x_ref * torch.rsqrt(x_ref.square().mean(dim=-1, keepdim=True) + norm.eps)
+    y_ref = y_ref * norm.weight
     torch.testing.assert_close(y_opt, y_ref, atol=1e-6, rtol=1e-6)
     g_opt = torch.autograd.grad(y_opt.square().mean(), (x_opt, norm.weight))
     g_ref = torch.autograd.grad(y_ref.square().mean(), (x_ref, norm.weight))
     for a, b in zip(g_opt, g_ref, strict=True):
         torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)
 
-    # Fused self-attention QKV matches separate q/k/v projections and gradients.
+
+def test_self_attention_matches_separate_projections_and_gradients():
+    from mahjong_bc.transformer import MultiHeadAttention
+
     attn = MultiHeadAttention(32, heads=4, dropout=0.0)
     h_self = torch.randn(3, 11, 32, requires_grad=True)
     h_cross = h_self.detach().clone().requires_grad_(True)
@@ -288,7 +284,7 @@ def test_rmsnorm_qkv_and_nonpersistent_buffers_parity():
     out_fused = attn(h_self, h_self, key_mask=key_mask)
     out_sep = attn(h_cross, h_cross.clone(), key_mask=key_mask)
     torch.testing.assert_close(out_fused, out_sep, atol=1e-6, rtol=1e-6)
-    params = (attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.out_proj.weight)
+    params = tuple(attn.parameters())
     grads_fused = torch.autograd.grad(out_fused.square().mean(), (h_self, *params))
     grads_sep = torch.autograd.grad(out_sep.square().mean(), (h_cross, *params))
     for a, b in zip(grads_fused, grads_sep, strict=True):

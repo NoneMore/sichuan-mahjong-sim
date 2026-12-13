@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from contextlib import nullcontext
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 
 import mahjong_eval
@@ -135,7 +135,16 @@ def test_prepacked_distill_dataset_matches_collate_bit_for_bit(
         concurrent_games=2,
         batch_size=16,
         decision_limit=mahjong_eval.DEFAULT_DECISION_LIMIT,
+        max_history_len=8,
     )
+    first, second = ds.samples[:2]
+    with pytest.raises(ValueError, match="per candidate"):
+        PrepackedDistillDataset(
+            [replace(first, teacher_log_probs=first.teacher_log_probs[:-1]), second],
+            V2Adapter(),
+            torch.device("cpu"),
+        )
+
     opening_indices = [i for i, s in enumerate(ds.samples) if len(s.history) == 0]
     assert opening_indices
 
@@ -177,9 +186,11 @@ def test_bucketing_preserves_samples_and_update_sizes(rows):
         # The three quantiles each span four full batches in this case.
         assert all(len(set((batch // 16).tolist())) == 1 for batch in batches)
     if rows == 50:
-        # Aligned boundaries prevent any batch from crossing between low and high quantiles.
-        for batch in batches:
-            assert int(batch.max() - batch.min()) < 20
+        # The two extra rows belong to exactly one of the three quantiles.
+        assert any(
+            all(not (batch.min() < cut <= batch.max()) for batch in batches for cut in cuts)
+            for cuts in [(18, 34), (16, 34), (16, 32)]
+        )
 
 
 def test_zero_kl_skips_reference_and_preserves_policy_gradient():

@@ -78,21 +78,17 @@ def shuffled_minibatches(
     indices.sort(key=history_lengths.__getitem__)
     ordered = torch.tensor(indices, dtype=torch.int64)
     full_batches, remainder = divmod(rows, size)
-    bucket_count = min(3, max(1, full_batches))
+    bucket_count = min(3, full_batches)
     base, extra = divmod(full_batches, bucket_count)
-    tail_bucket = (
-        int(torch.randint(bucket_count, (1,), generator=generator).item())
-        if remainder > 0
-        else -1
-    )
+    sizes = [base * size] * bucket_count
+    for i in range(extra):
+        sizes[i] += size
+    if remainder:
+        tail_bucket = torch.randint(bucket_count, (), generator=generator).item()
+        sizes[tail_bucket] += remainder
+
     batches: list[Tensor] = []
-    cursor = 0
-    for index in range(bucket_count):
-        count = (base + (1 if index < extra else 0)) * size + (
-            remainder if index == tail_bucket else 0
-        )
-        bucket = ordered[cursor : cursor + count]
-        cursor += count
+    for bucket in ordered.split(sizes):
         perm = bucket[torch.randperm(len(bucket), generator=generator)]
         batches.extend(perm.split(size))
     return [
@@ -168,22 +164,15 @@ class V1Adapter:
         self.candidate_batch_capacity = candidate_batch_capacity
 
     def pad_decisions(self, decisions: Sequence[object]) -> DecisionInputs:
+        capacity = self.candidate_batch_capacity
         if (
             decisions
-            and (
-                self.candidate_batch_capacity is None
-                or (
-                    type(self.candidate_batch_capacity) is int
-                    and self.candidate_batch_capacity >= 1
-                )
-            )
+            and (capacity is None or (type(capacity) is int and capacity > 0))
             and all(type(d) is mahjong_eval.Decision for d in decisions)
         ):
             states = torch.from_numpy(np.stack([d.state for d in decisions]))
             candidates, mask = _pad_steps(
-                [d.candidate_features for d in decisions],
-                _V1_CANDIDATE_PAD,
-                self.candidate_batch_capacity,
+                [d.candidate_features for d in decisions], _V1_CANDIDATE_PAD, capacity
             )
             return DecisionInputs(states=states, candidates=candidates, mask=mask)
         for decision in decisions:
@@ -192,9 +181,7 @@ class V1Adapter:
                 raise ValueError(
                     f"expected Encoding v{ENCODING_VERSION} decision, got {version!r}"
                 )
-        return pad_decision_inputs(
-            decisions, candidate_capacity=self.candidate_batch_capacity
-        )
+        return pad_decision_inputs(decisions, candidate_capacity=capacity)
 
     def validate_forced_decision(self, decision: Any) -> None:
         version = getattr(decision, "encoding_version", ENCODING_VERSION)
