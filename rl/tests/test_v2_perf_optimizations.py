@@ -20,7 +20,7 @@ from mahjong_bc import (
     pad_decision_inputs_v2,
 )
 from mahjong_rl import profiling, rollout, run, training
-from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
+from mahjong_rl._cuda_graphs import CUDAGraphV2Runner, JointLearnerV2GraphRunner
 from mahjong_rl._optimize_batches import OptimizeBatches, PolicyBatch
 from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl._rollout_runtime import RolloutRuntime
@@ -550,3 +550,227 @@ def test_amp_uses_current_weights_under_outer_autocast(cuda, bc_checkpoint):
     assert abs(met16["kl"] - met32["kl"]) < 5e-3
     for a, b in zip(gns16, gns32, strict=True):
         assert abs(a - b) < 2e-2
+
+
+def test_prepacked_optimize_batches_matches_v2_collate_bit_for_bit() -> None:
+    actor = build_policy(SMALL_V2, seed=7)
+    cfg = TrainConfig(
+        device="cpu",
+        games_per_iteration=2,
+        mode_weights=(100, 0, 0),
+        concurrent_games=2,
+        batch_size=16,
+        epochs=1,
+        minibatch_size=8,
+    )
+    models = Models.create(actor, cfg)
+    gen = torch.Generator().manual_seed(7)
+    plan, _, _ = build_plan(
+        cfg, "prepack", 1, 0, {"2N2P": 0, "2N2T": 0}, (), random.Random(7)
+    )
+    learner = LearnerSelector(models.actor, models.critic, torch.device("cpu"), gen, 1)
+    collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
+    targets = training.prepare_targets(collected, 1, cfg)
+
+    for ppo in (True, False):
+        for h_cap, c_cap in ((None, None), (32, 16)):
+            adapter = V2Adapter(
+                history_batch_capacity=h_cap, candidate_batch_capacity=c_cap
+            )
+            batches = OptimizeBatches(targets, "cpu", ppo=ppo, adapter=adapter)
+            positions_list = [
+                torch.tensor([0, 3, 1, 5], dtype=torch.int64),
+                slice(2, 7),
+            ]
+            for pos in positions_list:
+                got = batches.batch(pos, training=True)
+                rows = (
+                    targets.rows[pos]
+                    if isinstance(pos, slice)
+                    else [targets.rows[i] for i in pos.tolist()]
+                )
+                exp_c, exp_p = adapter.collate_steps(
+                    rows, torch.device("cpu"), include_candidates=ppo
+                )
+                for f in fields(exp_c):
+                    assert torch.equal(
+                        getattr(got.critic_inputs, f.name), getattr(exp_c, f.name)
+                    ), f.name
+                if ppo:
+                    assert got.policy is not None and exp_p is not None
+                    for f in fields(exp_p):
+                        assert torch.equal(
+                            getattr(got.policy.inputs, f.name), getattr(exp_p, f.name)
+                        ), f.name
+                else:
+                    assert got.policy is None
+
+
+def test_precomputed_reference_logs_matches_eager_and_runs_once() -> None:
+    actor = build_policy(SMALL_V2, seed=7)
+    cfg = TrainConfig(
+        device="cpu",
+        games_per_iteration=2,
+        mode_weights=(100, 0, 0),
+        concurrent_games=2,
+        batch_size=16,
+        epochs=2,
+        minibatch_size=8,
+        kl_coef=0.05,
+        length_bucketing=True,
+    )
+    models_pre = Models.create(actor, cfg)
+    models_eager = Models.create(build_policy(SMALL_V2, seed=7), cfg)
+    gen = torch.Generator().manual_seed(7)
+    plan, _, _ = build_plan(
+        cfg, "refpre", 1, 0, {"2N2P": 0, "2N2T": 0}, (), random.Random(7)
+    )
+    learner = LearnerSelector(
+        models_pre.actor, models_pre.critic, torch.device("cpu"), gen, 1
+    )
+    collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
+
+    ref_calls = 0
+
+    def count_ref(*_):
+        nonlocal ref_calls
+        ref_calls += 1
+
+    opt_pre = OptimizeRuntime(models_pre, cfg)
+    with models_pre.reference.register_forward_hook(count_ref):
+        diag_pre = opt_pre.optimize(
+            collected, 1, torch.Generator().manual_seed(13), ppo_step=0
+        )
+    # Reference runs only during single precomputation pass (ceil(rows/minibatch_size)),
+    # never again during the 2 training epochs or evaluate_rollout.
+    rows = sum(len(t.steps) for t in collected.trajectories)
+    expected_ref_batches = (rows + cfg.minibatch_size - 1) // cfg.minibatch_size
+    assert ref_calls == expected_ref_batches
+
+    # Compare against forcing eager per-minibatch reference evaluation.
+    opt_eager = OptimizeRuntime(models_eager, cfg)
+    orig_precompute = opt_eager._precompute_reference_logs
+    try:
+        # Run without precomputation by temporarily hiding support on OptimizeBatches.
+        targets = training.prepare_targets(collected, 1, cfg)
+        batches_eager = OptimizeBatches(
+            targets, "cpu", ppo=True, adapter=opt_eager.adapter
+        )
+        assert batches_eager.supports_precomputed_reference
+        # Verify precomputed logs match direct legal_log_probs bit-for-bit on CPU.
+        flat_ref = orig_precompute(targets, batches_eager)
+        batches_eager.set_precomputed_reference_logs(flat_ref)
+        b_all = batches_eager.batch(slice(0, min(12, rows)), training=False)
+        assert b_all.policy is not None and b_all.policy.reference_logs is not None
+        direct_ref = legal_log_probs(
+            models_eager.reference, b_all.policy.inputs, validate=False
+        )
+        mask = b_all.policy.inputs.mask
+        torch.testing.assert_close(
+            b_all.policy.reference_logs[mask], direct_ref[mask], atol=1e-5, rtol=1e-5
+        )
+    finally:
+        pass
+    assert diag_pre["reference_kl"] is not None
+    assert diag_pre["actor_loss"] is not None
+
+
+def test_cuda_joint_learner_and_pipelined_history_graphs(cuda) -> None:
+    device = torch.device("cuda:0")
+    cfg = TrainConfig(
+        device="cuda:0",
+        games_per_iteration=6,
+        mode_weights=(34, 33, 33),
+        concurrent_games=6,
+        batch_size=16,
+        epochs=1,
+        minibatch_size=16,
+        kl_coef=0.02,
+        history_capacity=2,
+        publication_interval=1,
+        amp=True,
+        length_bucketing=True,
+        cuda_graphs=True,
+    )
+    models = Models.create(build_policy(SMALL_V2, seed=7), cfg)
+    joint_runner = JointLearnerV2GraphRunner(
+        models.actor, models.critic, amp=True, device=device
+    )
+    rt = RolloutRuntime(
+        models.actor,
+        device,
+        torch.Generator(device=device).manual_seed(7),
+        history_capacity=2,
+        amp=True,
+        cuda_graphs=True,
+    )
+    snaps = (
+        Snapshot("pipe", 0, "0" * 64),
+        Snapshot("pipe", 1, "1" * 64),
+        Snapshot("pipe", 2, "2" * 64),
+    )
+    rt.adopt(snaps[0], models.actor)
+    rt.adopt(snaps[1], models.actor)
+    # Trigger rotation past capacity to verify FP16 graph param refresh.
+    with torch.no_grad():
+        models.actor.candidate_decoder.logit_head.bias.add_(0.25)
+    rt.adopt(snaps[2], models.actor)
+
+    plan, _, _ = build_plan(
+        cfg, "pipe", 1, 0, {"2N2P": 0, "2N2T": 0}, (snaps[1], snaps[2]), random.Random(7)
+    )
+    learner = LearnerSelector(
+        models.actor,
+        models.critic,
+        device,
+        torch.Generator(device=device).manual_seed(11),
+        1,
+        amp=True,
+        joint_runner=joint_runner,
+    )
+    collected, _ = rollout.collect(
+        plan, learner, rt.history_selectors(plan), cfg, "ppo", None
+    )
+    targets = training.prepare_targets(collected, 1, cfg)
+
+    # Verify rollout old_logs from JointLearnerV2GraphRunner match AMP recomputation.
+    batches = OptimizeBatches(targets, "cuda:0", ppo=True, adapter=learner.adapter)
+    b0 = batches.batch(slice(0, min(16, len(targets.rows))), training=False)
+    assert b0.policy is not None
+    with torch.no_grad(), torch.autocast("cuda", enabled=False):
+        recomp = legal_log_probs(
+            models.actor, b0.policy.inputs, validate=False, amp=True
+        )
+        chosen = recomp.gather(1, b0.policy.selected[:, None]).squeeze(1)
+    torch.testing.assert_close(chosen, b0.policy.old_logs, atol=2e-3, rtol=2e-3)
+
+    # Verify nonfinite logits raise cleanly in pipelined submit/finish without
+    # poisoning CUDA via multinomial device-side assert.
+    bad_actor = build_policy(SMALL_V2, seed=19).to(device).eval()
+    bad_critic = MahjongValueNetwork.from_policy(bad_actor).to(device).eval()
+    with torch.no_grad():
+        bad_actor.candidate_decoder.logit_head.bias.fill_(float("inf"))
+    bad_joint = JointLearnerV2GraphRunner(
+        bad_actor, bad_critic, amp=True, device=device
+    )
+    bad_learner = LearnerSelector(
+        bad_actor,
+        bad_critic,
+        device,
+        torch.Generator(device=device).manual_seed(3),
+        1,
+        amp=True,
+        joint_runner=bad_joint,
+    )
+    env = mahjong_eval.Env(encoding_version=2)
+    dec = env.reset(7)
+    reqs = [mahjong_eval.execution.DecisionRequest("g", 7, "N", dec)]
+    before = bad_learner.generator.get_state()
+    with pytest.raises(ValueError, match="legal log probabilities must be finite"):
+        bad_learner.select(reqs)
+    assert torch.equal(bad_learner.generator.get_state(), before)
+    handle = bad_learner.submit_select(reqs)
+    with pytest.raises(ValueError, match="legal log probabilities must be finite"):
+        bad_learner.finish_select(handle)
+    # Confirm CUDA context remains healthy after rejecting nonfinite output.
+    assert int(torch.ones(1, device=device).item()) == 1

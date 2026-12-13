@@ -32,7 +32,12 @@ from mahjong_eval.execution import (
 )
 from torch.profiler import record_function
 
-from ._cuda_graphs import CUDAGraphV2Runner
+from ._cuda_graphs import (
+    CUDAGraphV2Runner,
+    JointLearnerV2GraphRunner,
+    PinnedStagingPool,
+    _all_native_v2,
+)
 from .config import MODES, TrainConfig
 from .encoding import (
     Behavior,
@@ -69,6 +74,7 @@ class LearnerSelector:
         amp: bool = False,
         actor_runner: CUDAGraphV2Runner | None = None,
         critic_runner: CUDAGraphV2Runner | None = None,
+        joint_runner: JointLearnerV2GraphRunner | None = None,
         profiler: IterationProfile | None = None,
     ) -> None:
         self.actor = actor
@@ -79,6 +85,8 @@ class LearnerSelector:
         self.amp = amp
         self.actor_runner = actor_runner
         self.critic_runner = critic_runner
+        self.joint_runner = joint_runner
+        self._staging_pool = PinnedStagingPool() if joint_runner is not None else None
         self.profiler = profiler
         self.adapter = adapter_for_encoding(
             actor.encoding_version,
@@ -91,10 +99,110 @@ class LearnerSelector:
     def encoding_version(self) -> int:
         return self.adapter.encoding_version
 
+    def _run_joint_graph(
+        self, requests: Sequence[DecisionRequest], staging
+    ):
+        assert self.joint_runner is not None
+        profiler = self.profiler
+        section = profiler.rollout_section if profiler is not None else nullcontext
+        decisions = [request.decision for request in requests]
+        if _all_native_v2(decisions):
+            with section("learner_actor"):
+                out = self.joint_runner.run_native(
+                    decisions,
+                    staging,
+                    max_history_len=self.adapter.max_history_len,
+                    history_batch_capacity=self.adapter.history_batch_capacity,
+                    candidate_batch_capacity=self.adapter.candidate_batch_capacity,
+                )
+            if out is None:
+                return None
+            if profiler is not None:
+                profiler.rollout_valid_candidates += out.valid_candidates
+                profiler.rollout_padded_candidates += out.padded_candidates
+                profiler.rollout_valid_history_events += out.valid_history_events
+                profiler.rollout_padded_history_events += out.padded_history_events
+            return out
+
+        with section("learner_pad"):
+            inputs = self.adapter.pad_decisions(decisions)
+        if profiler is not None:
+            profiler.rollout_valid_candidates += sum(
+                request.decision.candidate_count for request in requests
+            )
+            profiler.rollout_padded_candidates += inputs.mask.numel()
+            if isinstance(inputs, DecisionInputsV2):
+                profiler.rollout_valid_history_events += int(
+                    inputs.history_mask.sum().item()
+                )
+                profiler.rollout_padded_history_events += inputs.history_mask.numel()
+        with section("learner_transfer"):
+            inputs = inputs.to(self.device)
+        assert isinstance(inputs, DecisionInputsV2)
+        with section("learner_actor"):
+            return self.joint_runner.run_inputs(inputs)
+
+    @staticmethod
+    def _validate_joint_flags(ok_logs: bool, ok_vals: bool) -> None:
+        if not ok_logs:
+            raise ValueError("legal log probabilities must be finite")
+        if not ok_vals:
+            raise ValueError("Critic values must be finite")
+
+    def _build_choices(
+        self,
+        requests: Sequence[DecisionRequest],
+        chosen: list[int],
+        log_probs: list[float],
+        estimates: list[float],
+    ) -> list[Choice]:
+        return [
+            Choice(
+                index, Behavior(decision_key(request), self.version, index, log_prob, value)
+            )
+            for request, index, log_prob, value in zip(
+                requests, chosen, log_probs, estimates, strict=True
+            )
+        ]
+
     @torch.no_grad()
     def select(self, requests: Sequence[DecisionRequest]) -> list[Choice]:
         profiler = self.profiler
         section = profiler.rollout_section if profiler is not None else nullcontext
+        if self.joint_runner is not None and self._staging_pool is not None:
+            staging = self._staging_pool.acquire()
+            try:
+                out = self._run_joint_graph(requests, staging)
+                if out is not None:
+                    b = len(requests)
+                    with section("learner_sample"):
+                        flags = torch.stack((out.ok_logs, out.ok_vals))
+                        if not bool(flags.all()):
+                            ok_logs, ok_vals = flags.tolist()
+                            self._validate_joint_flags(ok_logs, ok_vals)
+                        indices = torch.multinomial(
+                            out.safe_probs, 1, generator=self.generator
+                        ).squeeze(1)
+                        selected = out.logs.gather(1, indices[:, None]).squeeze(1)
+                    with section("learner_readback"):
+                        if staging.idx_out is not None and staging.pair_out is not None:
+                            staging.idx_out[:b].copy_(indices, non_blocking=True)
+                            staging.pair_out[:, :b].copy_(
+                                torch.stack((selected, out.values)), non_blocking=True
+                            )
+                            torch.cuda.current_stream(self.device).synchronize()
+                            chosen = staging.idx_out[:b].tolist()
+                            log_probs, estimates = staging.pair_out[:, :b].tolist()
+                        else:
+                            chosen_cpu = indices.to("cpu", non_blocking=True)
+                            log_probs, estimates = torch.stack(
+                                (selected, out.values)
+                            ).tolist()
+                            chosen = chosen_cpu.tolist()
+                    return self._build_choices(requests, chosen, log_probs, estimates)
+            finally:
+                self._staging_pool.release()
+
         with section("learner_pad"):
             inputs = self.adapter.pad_decisions([request.decision for request in requests])
         if profiler is not None:
@@ -135,14 +243,66 @@ class LearnerSelector:
             chosen_cpu = indices.to("cpu", non_blocking=True)
             log_probs, estimates = torch.stack((selected, values)).tolist()
             chosen = chosen_cpu.tolist()
-        return [
-            Choice(
-                index, Behavior(decision_key(request), self.version, index, log_prob, value)
-            )
-            for request, index, log_prob, value in zip(
-                requests, chosen, log_probs, estimates, strict=True
-            )
-        ]
+        return self._build_choices(requests, chosen, log_probs, estimates)
+
+    @torch.no_grad()
+    def submit_select(self, requests: Sequence[DecisionRequest]) -> object:
+        """Queue asynchronous CUDA Graph evaluation + pinned D2H readback for pipelining."""
+        if self.joint_runner is None or self._staging_pool is None:
+            return ("ready", self.select(requests))
+        profiler = self.profiler
+        section = profiler.rollout_section if profiler is not None else nullcontext
+        staging = self._staging_pool.acquire()
+        try:
+            out = self._run_joint_graph(requests, staging)
+            if out is None:
+                self._staging_pool.release()
+                return ("ready", self.select(requests))
+            b = len(requests)
+            with section("learner_sample"):
+                indices = torch.multinomial(
+                    out.safe_probs, 1, generator=self.generator
+                ).squeeze(1)
+                selected = out.logs.gather(1, indices[:, None]).squeeze(1)
+            if staging.idx_out is None or staging.pair_out is None:
+                staging.idx_out = torch.empty((b,), dtype=torch.int64, pin_memory=True)
+                staging.pair_out = torch.empty(
+                    (2, b), dtype=torch.float32, pin_memory=True
+                )
+            with section("learner_readback"):
+                staging.ok_out.copy_(
+                    torch.stack((out.ok_logs, out.ok_vals)), non_blocking=True
+                )
+                staging.idx_out[:b].copy_(indices, non_blocking=True)
+                staging.pair_out[:, :b].copy_(
+                    torch.stack((selected, out.values)), non_blocking=True
+                )
+                event = torch.cuda.Event()
+                event.record(torch.cuda.current_stream(self.device))
+            return ("pending", requests, staging, event, b)
+        except BaseException:
+            self._staging_pool.release()
+            raise
+
+    @torch.no_grad()
+    def finish_select(self, handle: object) -> list[Choice]:
+        kind = handle[0]  # type: ignore[index]
+        if kind == "ready":
+            return handle[1]  # type: ignore[index]
+        _, requests, staging, event, b = handle  # type: ignore[misc]
+        profiler = self.profiler
+        section = profiler.rollout_section if profiler is not None else nullcontext
+        try:
+            with section("learner_readback"):
+                event.synchronize()
+                ok_logs, ok_vals = staging.ok_out.tolist()
+                self._validate_joint_flags(ok_logs, ok_vals)
+                chosen = staging.idx_out[:b].tolist()
+                log_probs, estimates = staging.pair_out[:, :b].tolist()
+        finally:
+            assert self._staging_pool is not None
+            self._staging_pool.release()
+        return self._build_choices(requests, chosen, log_probs, estimates)
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +503,21 @@ class _TracedSelector:
     def select(self, requests: Sequence[DecisionRequest]) -> Sequence[int | Choice]:
         with record_function(f"rl.rollout.{self.name}"):
             return self.inner.select(requests)
+
+    def submit_select(self, requests: Sequence[DecisionRequest]) -> object:
+        submit = getattr(self.inner, "submit_select", None)
+        if submit is None:
+            with record_function(f"rl.rollout.{self.name}"):
+                return ("sync", self.inner.select(requests))
+        with record_function(f"rl.rollout.{self.name}"):
+            return ("async", submit(requests))
+
+    def finish_select(self, handle: object) -> Sequence[int | Choice]:
+        kind, payload = handle  # type: ignore[misc]
+        if kind == "sync":
+            return payload
+        with record_function(f"rl.rollout.{self.name}"):
+            return self.inner.finish_select(payload)  # type: ignore[attr-defined]
 
 
 def collect(

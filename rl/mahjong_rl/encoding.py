@@ -431,6 +431,117 @@ class V2Adapter:
         }
 
 
+class PrepackedV2Table:
+    """Device-resident flat Encoding v2 sample tables with on-device padded gathering."""
+
+    def __init__(
+        self,
+        steps: Sequence[SnapshotV2],
+        adapter: V2Adapter,
+        device: torch.device,
+        *,
+        include_candidates: bool = True,
+    ) -> None:
+        if not steps:
+            raise ValueError("cannot prepack an empty Encoding v2 dataset")
+        self.size = len(steps)
+        self.device = device
+        self.include_candidates = include_candidates
+        self.history_batch_capacity = adapter.history_batch_capacity
+        self.candidate_batch_capacity = adapter.candidate_batch_capacity
+
+        def upload(array: np.ndarray) -> Tensor:
+            return torch.from_numpy(array).to(device, non_blocking=True)
+
+        self._tiles = upload(np.stack([s.tiles for s in steps]))
+        self._players = upload(np.stack([s.players for s in steps]))
+        self._player_scores = upload(np.stack([s.player_scores for s in steps]))
+        self._global_features = upload(np.stack([s.global_features for s in steps]))
+        self._history_lengths = upload(
+            np.asarray([s.history_len for s in steps], np.int32)
+        )
+
+        # Offsets use stored window lengths, not the original lengths fed to the model.
+        self.history_counts = np.asarray([len(s.history) for s in steps], np.int64)
+        self.candidate_counts = np.asarray([s.candidate_count for s in steps], np.int64)
+        self.total_candidates = int(self.candidate_counts.sum())
+        counts = np.column_stack((self.history_counts, self.candidate_counts))
+        offsets = counts.cumsum(axis=0) - counts
+        self._spans = upload(np.column_stack((offsets, counts)))
+
+        # Index -1 selects the padding row, including for all-empty histories.
+        history_pad = np.asarray([HISTORY_PADDING_ROW], dtype=np.uint8)
+        self._history = upload(
+            np.concatenate([*(s.history for s in steps), history_pad])
+        )
+        if include_candidates:
+            candidate_pad = np.asarray([CANDIDATE_PADDING_ROW], dtype=np.uint8)
+            self._candidates = upload(
+                np.concatenate([*(s.candidates for s in steps), candidate_pad])
+            )
+        else:
+            # The state-only Critic needs no candidate padding during warmup.
+            self._candidates = upload(np.stack([s.candidates[:1] for s in steps]))
+
+    def _padded_indices(
+        self,
+        start: Tensor,
+        count: Tensor,
+        max_len: int,
+        capacity: int | None,
+    ) -> tuple[Tensor, Tensor]:
+        width = max(capacity or 0, max_len)
+        columns = torch.arange(width, device=self.device)
+        mask = columns < count[:, None]
+        return torch.where(mask, start[:, None] + columns, -1), mask
+
+    def gather(
+        self, positions: Tensor | slice
+    ) -> tuple[DecisionInputsV2, Tensor, Tensor | None]:
+        """Gather a padded minibatch directly on the target device."""
+        if isinstance(positions, slice):
+            start, stop, step = positions.indices(self.size)
+            pos_cpu = torch.arange(start, stop, step, dtype=torch.int64)
+            rows: slice | np.ndarray = positions
+        else:
+            pos_cpu = positions
+            rows = positions.cpu().numpy()
+        idx = pos_cpu.to(self.device, non_blocking=True)
+        h_start, c_start, h_count, c_count = self._spans.index_select(0, idx).unbind(1)
+        history_idx, history_mask = self._padded_indices(
+            h_start,
+            h_count,
+            int(self.history_counts[rows].max()),
+            self.history_batch_capacity,
+        )
+        if self.include_candidates:
+            candidate_idx, candidate_mask = self._padded_indices(
+                c_start,
+                c_count,
+                int(self.candidate_counts[rows].max()),
+                self.candidate_batch_capacity,
+            )
+            candidates = self._candidates[candidate_idx]
+        else:
+            candidate_idx = None
+            candidates = self._candidates.index_select(0, idx)
+            candidate_mask = torch.ones(
+                (len(pos_cpu), 1), dtype=torch.bool, device=self.device
+            )
+        inputs = DecisionInputsV2(
+            tiles=self._tiles.index_select(0, idx),
+            players=self._players.index_select(0, idx),
+            player_scores=self._player_scores.index_select(0, idx),
+            global_features=self._global_features.index_select(0, idx),
+            history_lengths=self._history_lengths.index_select(0, idx),
+            history=self._history[history_idx],
+            history_mask=history_mask,
+            candidates=candidates,
+            candidate_mask=candidate_mask,
+        )
+        return inputs, idx, candidate_idx
+
+
 EncodingAdapter = V1Adapter | V2Adapter
 
 

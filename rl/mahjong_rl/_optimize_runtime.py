@@ -77,14 +77,17 @@ class OptimizeRuntime:
                 amp=amp,
             )
         if self.config.kl_coef > 0.0:
-            with section("reference"), torch.no_grad():
-                reference = legal_log_probs(
-                    self.models.reference,
-                    policy.inputs,
-                    checks=checks,
-                    validate=False,
-                    amp=amp,
-                )
+            if policy.reference_logs is not None:
+                reference = policy.reference_logs
+            else:
+                with section("reference"), torch.no_grad():
+                    reference = legal_log_probs(
+                        self.models.reference,
+                        policy.inputs,
+                        checks=checks,
+                        validate=False,
+                        amp=amp,
+                    )
         else:
             reference = None
         with section("terms"):
@@ -118,12 +121,60 @@ class OptimizeRuntime:
             delta=self.config.huber_delta,
         )
 
+    def _eval_batch_size(self) -> int:
+        size = self.config.minibatch_size
+        if (
+            self.adapter.encoding_version == ENCODING_V2_VERSION
+            and torch.device(self.config.device).type == "cuda"
+        ):
+            return max(size, 512)
+        return size
+
+    @torch.no_grad()
+    def _precompute_reference_logs(
+        self, targets, batches: OptimizeBatches
+    ) -> Tensor:
+        """Compute frozen reference log-probs once per iteration without host syncs."""
+        rows = len(targets.rows)
+        size = self._eval_batch_size()
+        amp = self.config.amp
+        if self.config.length_bucketing:
+            order = torch.tensor(
+                sorted(range(rows), key=lambda i: len(targets.rows[i].history)),
+                dtype=torch.int64,
+            )
+            positions_iter = order.split(size)
+        else:
+            positions_iter = [
+                slice(start, start + size) for start in range(0, rows, size)
+            ]
+        total = batches.total_candidates
+        flat = torch.zeros(
+            total + 1, dtype=torch.float32, device=torch.device(self.config.device)
+        )
+        checks = FiniteChecks()
+        for positions in positions_iter:
+            inputs, _, candidate_idx = batches.gather_v2(positions)
+            assert candidate_idx is not None
+            logs = legal_log_probs(
+                self.models.reference,
+                inputs,
+                checks=checks,
+                validate=False,
+                amp=amp,
+            )
+            safe_idx = torch.where(inputs.candidate_mask, candidate_idx, total)
+            flat.scatter_(0, safe_idx.reshape(-1), logs.reshape(-1))
+        flat[-1] = 0.0
+        checks.validate()
+        return flat
+
     @torch.no_grad()
     def _evaluate(self, targets, batches: OptimizeBatches) -> dict:
         checks = FiniteChecks()
         metrics = []
         rows = len(targets.rows)
-        size = self.config.minibatch_size
+        size = self._eval_batch_size()
         amp = self.config.amp
         if self.config.length_bucketing:
             eval_order = torch.tensor(
@@ -148,6 +199,17 @@ class OptimizeRuntime:
             )
             if batch.policy is not None:
                 policy = batch.policy
+                reference_logs = (
+                    policy.reference_logs
+                    if policy.reference_logs is not None
+                    else legal_log_probs(
+                        self.models.reference,
+                        policy.inputs,
+                        checks=checks,
+                        validate=False,
+                        amp=amp,
+                    )
+                )
                 values = training.evaluation_rows(
                     values,
                     policy,
@@ -158,13 +220,7 @@ class OptimizeRuntime:
                         validate=False,
                         amp=amp,
                     ),
-                    legal_log_probs(
-                        self.models.reference,
-                        policy.inputs,
-                        checks=checks,
-                        validate=False,
-                        amp=amp,
-                    ),
+                    reference_logs,
                     self.config,
                     checks,
                 )
@@ -210,7 +266,15 @@ class OptimizeRuntime:
         with section("prepare_targets"):
             targets = training.prepare_targets(rollout, version, config)
         rows = len(targets.rows)
-        batches = OptimizeBatches(targets, config.device, ppo=ppo, adapter=self.adapter)
+        with section("collate"):
+            batches = OptimizeBatches(
+                targets, config.device, ppo=ppo, adapter=self.adapter
+            )
+        if ppo and config.kl_coef > 0.0 and batches.supports_precomputed_reference:
+            with actor_section("reference"):
+                batches.set_precomputed_reference_logs(
+                    self._precompute_reference_logs(targets, batches)
+                )
         if profiler is not None:
             if ppo:
                 profiler.valid_candidates = (

@@ -781,6 +781,14 @@ def _start_game(
     return _RunningGame(spec, env, pending, trace, teacher_mask or 0)
 
 
+def _supports_pipelined_select(selector: Selector) -> bool:
+    return (
+        not isinstance(selector, _SynchronizedSelector)
+        and callable(getattr(selector, "submit_select", None))
+        and callable(getattr(selector, "finish_select", None))
+    )
+
+
 def _select_round(
     running: list[_RunningGame],
     registry: Mapping[str, Selector | NativeTeacher],
@@ -791,14 +799,68 @@ def _select_round(
     for game in running:
         selector_groups[game.policy_id].append(game)
 
+    batches: list[tuple[list[_RunningGame], Selector, _SelectionStats | None]] = []
+    pipelined = 0
     for policy, group in selector_groups.items():
         selection = stats.selections[policy] if stats is not None else None
         selector = registry[policy]
         assert not isinstance(selector, NativeTeacher)
+        can_pipeline = _supports_pipelined_select(selector)
         for offset in range(0, len(group), batch_size):
             batch = group[offset : offset + batch_size]
             if batch:
+                batches.append((batch, selector, selection))
+                if can_pipeline:
+                    pipelined += 1
+
+    if pipelined <= 1 or len(batches) <= 1:
+        for batch, selector, selection in batches:
+            _select_batch(batch, selector, selection)
+        return
+
+    pending: list[tuple[list[_RunningGame], Any, _SelectionStats | None, object]] = []
+    try:
+        for batch, selector, selection in batches:
+            if not _supports_pipelined_select(selector):
                 _select_batch(batch, selector, selection)
+                continue
+            first = batch[0]
+            source = f"selector {first.policy_id!r}"
+            requests = tuple(game.request() for game in batch)
+            try:
+                begin = time.perf_counter() if selection is not None else 0.0
+                handle = selector.submit_select(requests)  # type: ignore[attr-defined]
+            except Exception as exc:
+                raise first.error(
+                    f"{source} failed for a batch of {len(batch)} decision(s)", exc
+                ) from exc
+            if selection is not None:
+                selection.seconds += time.perf_counter() - begin
+            pending.append((batch, selector, selection, handle))
+
+        while pending:
+            batch, selector, selection, handle = pending.pop(0)
+            first = batch[0]
+            source = f"selector {first.policy_id!r}"
+            try:
+                begin = time.perf_counter() if selection is not None else 0.0
+                values = selector.finish_select(handle)  # type: ignore[attr-defined]
+            except Exception as exc:
+                raise first.error(
+                    f"{source} failed for a batch of {len(batch)} decision(s)", exc
+                ) from exc
+            if selection is not None:
+                selection.seconds += time.perf_counter() - begin
+                selection.rows += len(batch)
+                selection.batches += 1
+            _apply_batch_choices(batch, values, source)
+    except BaseException:
+        for _, selector, _, handle in pending:
+            try:
+                selector.finish_select(handle)
+            except Exception:
+                pass
+        raise
 
 
 def _query_teacher(
@@ -813,6 +875,36 @@ def _query_teacher(
         stats.seconds += time.perf_counter() - begin
         stats.queries += 1
     game.index = _require_index(game, index, "teacher")
+
+
+def _apply_batch_choices(
+    games: list[_RunningGame], values: object, source: str
+) -> None:
+    first = games[0]
+    if not isinstance(values, (list, tuple)):
+        try:
+            if isinstance(values, (Mapping, AbstractSet)):
+                raise TypeError("choices must be returned in request order")
+            if iscoroutine(values):
+                values.close()
+                raise TypeError("selector must run synchronously")
+            values = list(islice(values, len(games) + 1))
+        except Exception as exc:
+            raise first.error(
+                f"{source} did not return an index sequence", exc
+            ) from exc
+    if len(values) != len(games):
+        raise first.error(
+            f"{source} returned {len(values)} indices for {len(games)} decisions"
+        )
+    for game, value in zip(games, values):
+        if isinstance(value, Choice):
+            game.metadata = value.metadata
+            value = value.index
+        if type(value) is int and 0 <= value < game.count:
+            game.index = value
+        else:
+            game.index = _require_index(game, value, source)
 
 
 def _select_batch(
@@ -839,30 +931,7 @@ def _select_batch(
         stats.seconds += time.perf_counter() - begin
         stats.rows += len(games)
         stats.batches += 1
-    if not isinstance(values, (list, tuple)):
-        try:
-            if isinstance(values, (Mapping, AbstractSet)):
-                raise TypeError("choices must be returned in request order")
-            if iscoroutine(values):
-                values.close()
-                raise TypeError("selector must run synchronously")
-            values = list(islice(values, len(games) + 1))
-        except Exception as exc:
-            raise first.error(
-                f"{source} did not return an index sequence", exc
-            ) from exc
-    if len(values) != len(games):
-        raise first.error(
-            f"{source} returned {len(values)} indices for {len(games)} decisions"
-        )
-    for game, value in zip(games, values):
-        if isinstance(value, Choice):
-            game.metadata = value.metadata
-            value = value.index
-        if type(value) is int and 0 <= value < game.count:
-            game.index = value
-        else:
-            game.index = _require_index(game, value, source)
+    _apply_batch_choices(games, values, source)
 
 
 def _require_index(game: _RunningGame, index: int, source: str) -> int:
