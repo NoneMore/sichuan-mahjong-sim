@@ -15,7 +15,7 @@ from torch.nn import functional as F
 
 from . import training
 from ._optimize_batches import OptimizeBatches, PolicyBatch
-from .encoding import adapter_for_encoding
+from .encoding import adapter_for_encoding, shuffled_minibatches
 from .model import FiniteChecks, critic_values, legal_log_probs
 
 if TYPE_CHECKING:
@@ -67,15 +67,26 @@ class OptimizeRuntime:
         entropy_coef: float,
         section,
     ) -> Tensor:
+        amp = self.config.amp
         with section("forward"):
             logs = legal_log_probs(
-                self.models.actor, policy.inputs, checks=checks, validate=False
+                self.models.actor,
+                policy.inputs,
+                checks=checks,
+                validate=False,
+                amp=amp,
             )
-        with section("reference"):
-            with torch.no_grad():
+        if self.config.kl_coef > 0.0:
+            with section("reference"), torch.no_grad():
                 reference = legal_log_probs(
-                    self.models.reference, policy.inputs, checks=checks, validate=False
+                    self.models.reference,
+                    policy.inputs,
+                    checks=checks,
+                    validate=False,
+                    amp=amp,
                 )
+        else:
+            reference = None
         with section("terms"):
             ratio, _, kl, entropy = training.policy_terms(
                 logs,
@@ -97,7 +108,11 @@ class OptimizeRuntime:
     ) -> Tensor:
         return F.huber_loss(
             critic_values(
-                self.models.critic, critic_inputs, checks=checks, validate=False
+                self.models.critic,
+                critic_inputs,
+                checks=checks,
+                validate=False,
+                amp=self.config.amp,
             ),
             targets,
             delta=self.config.huber_delta,
@@ -109,10 +124,27 @@ class OptimizeRuntime:
         metrics = []
         rows = len(targets.rows)
         size = self.config.minibatch_size
-        for start in range(0, rows, size):
-            batch = batches.batch(slice(start, start + size), training=False)
+        amp = self.config.amp
+        if self.config.length_bucketing:
+            eval_order = torch.tensor(
+                sorted(range(rows), key=lambda i: len(targets.rows[i].history)),
+                dtype=torch.int64,
+            )
+            positions_iter = eval_order.split(size)
+            mc = targets.mc.index_select(0, eval_order)
+        else:
+            positions_iter = [
+                slice(start, start + size) for start in range(0, rows, size)
+            ]
+            mc = targets.mc
+        for positions in positions_iter:
+            batch = batches.batch(positions, training=False)
             values = critic_values(
-                self.models.critic, batch.critic_inputs, checks=checks, validate=False
+                self.models.critic,
+                batch.critic_inputs,
+                checks=checks,
+                validate=False,
+                amp=amp,
             )
             if batch.policy is not None:
                 policy = batch.policy
@@ -120,20 +152,25 @@ class OptimizeRuntime:
                     values,
                     policy,
                     legal_log_probs(
-                        self.models.actor, policy.inputs, checks=checks, validate=False
+                        self.models.actor,
+                        policy.inputs,
+                        checks=checks,
+                        validate=False,
+                        amp=amp,
                     ),
                     legal_log_probs(
                         self.models.reference,
                         policy.inputs,
                         checks=checks,
                         validate=False,
+                        amp=amp,
                     ),
                     self.config,
                     checks,
                 )
             metrics.append(values.double())
         checks.validate()
-        return training.evaluation_summary(torch.cat(metrics, dim=-1).cpu(), targets.mc)
+        return training.evaluation_summary(torch.cat(metrics, dim=-1).cpu(), mc)
 
     def _validate_models(self) -> None:
         models = self.models
@@ -186,10 +223,19 @@ class OptimizeRuntime:
 
         actor_updates, critic_updates = [], []
         models = self.models
+        history_lengths = (
+            [len(step.history) for step in targets.rows]
+            if config.length_bucketing
+            else None
+        )
         with self._learning_rates(critic_lr, actor_lr):
             for _ in range(config.epochs):
-                order = torch.randperm(rows, generator=shuffle)
-                for positions in order.split(config.minibatch_size):
+                for positions in shuffled_minibatches(
+                    rows,
+                    config.minibatch_size,
+                    shuffle,
+                    history_lengths=history_lengths,
+                ):
                     size = len(positions)
                     with section("collate"):
                         batch = batches.batch(positions, training=True)
@@ -215,6 +261,7 @@ class OptimizeRuntime:
                                 config.actor_max_grad_norm,
                                 checks=checks,
                                 section=actor_section,
+                                scaler=models.actor_scaler,
                             )
                             actor_updates.append((norm, loss.detach(), size))
                     with critic_section("update"):
@@ -230,6 +277,7 @@ class OptimizeRuntime:
                             config.critic_max_grad_norm,
                             checks=checks,
                             section=critic_section,
+                            scaler=models.critic_scaler,
                         )
                         critic_updates.append((norm, loss.detach(), size))
         with section("validate_iteration"):
@@ -241,6 +289,13 @@ class OptimizeRuntime:
                 critic_lr=critic_lr,
                 entropy_coef=entropy_coef,
             )
+            if config.amp:
+                diagnostics["actor_optimizer_steps"] = training.optimizer_steps(
+                    models.actor_optimizer
+                )
+                diagnostics["critic_optimizer_steps"] = training.optimizer_steps(
+                    models.critic_optimizer
+                )
             return training.update_summary(
                 diagnostics,
                 actor_updates,

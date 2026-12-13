@@ -32,6 +32,7 @@ from mahjong_eval.execution import (
 )
 from torch.profiler import record_function
 
+from ._cuda_graphs import CUDAGraphV2Runner
 from .config import MODES, TrainConfig
 from .encoding import (
     Behavior,
@@ -65,6 +66,9 @@ class LearnerSelector:
         max_history_len: int | None = None,
         history_batch_capacity: int | None = None,
         candidate_batch_capacity: int | None = None,
+        amp: bool = False,
+        actor_runner: CUDAGraphV2Runner | None = None,
+        critic_runner: CUDAGraphV2Runner | None = None,
         profiler: IterationProfile | None = None,
     ) -> None:
         self.actor = actor
@@ -72,6 +76,9 @@ class LearnerSelector:
         self.device = device
         self.generator = generator
         self.version = version
+        self.amp = amp
+        self.actor_runner = actor_runner
+        self.critic_runner = critic_runner
         self.profiler = profiler
         self.adapter = adapter_for_encoding(
             actor.encoding_version,
@@ -104,18 +111,30 @@ class LearnerSelector:
             inputs = inputs.to(self.device)
         checks = FiniteChecks()
         with section("learner_actor"):
-            logs = legal_log_probs(self.actor, inputs, checks=checks, validate=False)
+            logs = legal_log_probs(
+                self.actor,
+                inputs,
+                checks=checks,
+                validate=False,
+                amp=self.amp,
+                runner=self.actor_runner,
+            )
         with section("learner_critic"):
             values = critic_values(
-                self.critic, inputs, checks=checks, validate=False
+                self.critic,
+                inputs,
+                checks=checks,
+                validate=False,
+                amp=self.amp,
+                runner=self.critic_runner,
             )
         with section("learner_sample"):
-            checks.validate()
-            indices = torch.multinomial(logs.exp(), 1, generator=self.generator)
-            selected = logs.gather(1, indices).squeeze(1)
+            indices = checks.sample(logs, self.generator)
+            selected = logs.gather(1, indices[:, None]).squeeze(1)
         with section("learner_readback"):
-            chosen = indices.squeeze(1).tolist()
-            log_probs, estimates = torch.stack((selected, values), dim=0).tolist()
+            chosen_cpu = indices.to("cpu", non_blocking=True)
+            log_probs, estimates = torch.stack((selected, values)).tolist()
+            chosen = chosen_cpu.tolist()
         return [
             Choice(
                 index, Behavior(decision_key(request), self.version, index, log_prob, value)

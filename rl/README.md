@@ -103,6 +103,9 @@ below:
 | `max_history_len` | `null` | Optional recent-event window for Encoding v2 (persisted across recovery, snapshots, and export) |
 | `history_batch_capacity`, `candidate_batch_capacity` | `null`, `null` | Optional static padding floors for history events (v2) and candidate slots (v1/v2) |
 | `frozen_opponents` | `[]` | Optional list of external v1/v2 checkpoint paths pinned in the `2N2P` opponent pool |
+| `amp` | `false` | CUDA FP16 mixed precision with `GradScaler` (keeps probabilities, losses, and weights in FP32) |
+| `length_bucketing` | `false` | Group Encoding v2 minibatches by history length without changing the configured window |
+| `cuda_graphs` | `false` | Bucketed static-shape CUDA Graph inference during Encoding v2 rollout (CUDA only) |
 
 ## Recovery and diagnostics
 
@@ -127,6 +130,8 @@ For local verification, run `python -m pytest rl/tests`.
 Profiling is off by default. Add `--profile-out` to `train` or `resume` to
 write per-iteration timing reports (`plan.json`, `iteration-NNNNNN.json`, and
 optional `--profile-trace` PyTorch traces) while advancing the run normally.
+See [Transformer performance benchmark and optimization](../docs/transformer-performance.md)
+for benchmark commands, RTX 2070 measurements and T4 planning notes.
 
 ## Policy distillation (Encoding v1 → Encoding v2)
 
@@ -146,6 +151,10 @@ mahjong-rl distill-arena --student checkpoints/student-v2.pt \
   --teacher runs/distill-v2/teacher.pt --out runs/distill-arena
 mahjong-rl train --checkpoint checkpoints/student-v2.pt --run-dir runs/ppo-from-distill
 ```
+
+Distillation also accepts `amp` and `length_bucketing` for the Student.
+The frozen Teacher remains FP32. Both PPO and distillation save AMP loss
+scales alongside the optimizer state.
 
 Single-candidate forced decisions are skipped in Rust during paired rollout;
 train and validation games use disjoint native seed splits (`train` vs

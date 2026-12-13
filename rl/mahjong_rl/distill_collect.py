@@ -98,10 +98,10 @@ class TeacherDistillSelector:
         inputs = self.v1_adapter.pad_decisions(v1_decisions).to(self.device)
         checks = FiniteChecks()
         logs = legal_log_probs(self.teacher, inputs, checks=checks, validate=False)
-        checks.validate()
-        indices = torch.multinomial(logs.exp(), 1, generator=self.generator).squeeze(1)
+        indices = checks.sample(logs, self.generator).to("cpu", non_blocking=True)
+        # The blocking log transfer also completes the index copy on this stream.
+        logs_cpu = logs.cpu().numpy()
         chosen = indices.tolist()
-        logs_cpu = logs.detach().to(device="cpu", dtype=torch.float32).numpy()
 
         choices: list[Choice] = []
         for row, (request, index) in enumerate(zip(requests, chosen, strict=True)):

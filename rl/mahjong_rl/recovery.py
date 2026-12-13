@@ -54,7 +54,7 @@ from .model import (
     rl_model_config,
 )
 from .planning import MIXED_MODES, PAIRS, FrozenOpponent, Snapshot
-from .training import finite_state
+from .training import finite_state, make_grad_scaler
 
 COMMIT_NAME = "rl_last.pt"
 SNAPSHOT_DIR = "snapshots"
@@ -207,6 +207,8 @@ class Models:
     reference: PolicyModel
     actor_optimizer: torch.optim.AdamW
     critic_optimizer: torch.optim.AdamW
+    actor_scaler: torch.amp.GradScaler
+    critic_scaler: torch.amp.GradScaler
 
     @classmethod
     def create(cls, actor: PolicyModel, config: TrainConfig) -> Models:
@@ -223,6 +225,8 @@ class Models:
             reference,
             make_optimizer(actor, config.resolved_optimizer("actor_optimizer")),
             make_optimizer(critic, config.resolved_optimizer("critic_optimizer")),
+            make_grad_scaler(config.amp),
+            make_grad_scaler(config.amp),
         )
 
     def capture(self, commit: dict) -> None:
@@ -235,6 +239,11 @@ class Models:
             "actor": self.actor_optimizer.state_dict(),
             "critic": self.critic_optimizer.state_dict(),
         }
+        if self.actor_scaler.is_enabled():
+            commit["grad_scalers"] = {
+                "actor": scaler_state(self.actor_scaler),
+                "critic": scaler_state(self.critic_scaler),
+            }
 
     @classmethod
     def restore(cls, commit: dict, config: TrainConfig) -> Models:
@@ -246,30 +255,74 @@ class Models:
         load_model_state(models.reference, states["reference"], "reference")
         optimizers = commit["optimizers"]
         require_keys(optimizers, {"actor", "critic"}, "optimizers")
-        validate_optimizer(
-            models.actor_optimizer, optimizers["actor"], commit["progress"]["ppo"] > 0
-        )
-        validate_optimizer(
-            models.critic_optimizer,
-            optimizers["critic"],
-            commit["progress"]["version"] > 0,
-        )
+        if config.amp:
+            scalers = commit["grad_scalers"]
+            require_keys(scalers, {"actor", "critic"}, "grad_scalers")
+            restore_scaler(models.actor_scaler, scalers["actor"])
+            restore_scaler(models.critic_scaler, scalers["critic"])
+        for name, optimizer, counter in (
+            ("actor", models.actor_optimizer, "ppo"),
+            ("critic", models.critic_optimizer, "version"),
+        ):
+            attempted = commit["progress"][counter] > 0
+            validate_optimizer(
+                optimizer,
+                optimizers[name],
+                attempted,
+                amp_steps=commit["last_diagnostics"][f"{name}_optimizer_steps"]
+                if config.amp and attempted
+                else None,
+            )
         return models
 
 
+def scaler_state(scaler: torch.amp.GradScaler) -> dict:
+    state = scaler.state_dict()
+    finite_state(state, "AMP scaler")
+    if state["scale"] <= 0:
+        raise ValueError("AMP scale must be positive")
+    return state
+
+
+def restore_scaler(scaler: torch.amp.GradScaler, state: dict) -> None:
+    defaults = scaler.state_dict()
+    require_keys(state, set(defaults), "AMP scaler")
+    for key in ("growth_factor", "backoff_factor", "growth_interval"):
+        if state[key] != defaults[key]:
+            raise ValueError("incompatible AMP scaler settings")
+    integer(
+        state["_growth_tracker"], "AMP growth tracker", 0, state["growth_interval"] - 1
+    )
+    if (
+        not isinstance(state["scale"], float)
+        or not 0 < state["scale"] <= torch.finfo(torch.float32).max
+    ):
+        raise ValueError("invalid AMP scale")
+    scaler.load_state_dict(state)
+
+
 def validate_optimizer(
-    optimizer: torch.optim.AdamW, payload: dict, stepped: bool
+    optimizer: torch.optim.AdamW,
+    payload: dict,
+    attempted: bool,
+    *,
+    amp_steps: int | None = None,
 ) -> None:
     require_keys(payload, {"state", "param_groups"}, "optimizer")
     expected_groups = optimizer.state_dict()["param_groups"]
     if payload["param_groups"] != expected_groups:
         raise ValueError("recovery optimizer options or parameter groups differ")
     slots = payload["state"]
-    expected_ids = set(expected_groups[0]["params"]) if stepped else set()
+    # If GradScaler skipped every attempt, fused AdamW may have allocated
+    # zero-step slots, whereas unfused AdamW has not even initialized them.
+    if amp_steps is not None:
+        integer(amp_steps, "AMP optimizer steps", 0)
+    initialized = attempted and (amp_steps != 0 or bool(slots))
+    expected_ids = set(expected_groups[0]["params"]) if initialized else set()
     if not isinstance(slots, dict) or slots.keys() != expected_ids:
         raise ValueError("recovery optimizer has incomplete or unexpected state slots")
     finite_state(payload, "optimizer")
-    if stepped:
+    if initialized:
         for identifier, parameter in zip(
             expected_groups[0]["params"],
             optimizer.param_groups[0]["params"],
@@ -285,7 +338,7 @@ def validate_optimizer(
                 not isinstance(step, torch.Tensor)
                 or step.ndim
                 or not step.is_floating_point()
-                or step.item() < 1
+                or (step.item() < 1 if amp_steps is None else step.item() != amp_steps)
             ):
                 raise ValueError("invalid AdamW step")
             for name in keys - {"step"}:
@@ -326,9 +379,15 @@ def validate_encoding_config(
     if encoding_version not in SUPPORTED_ENCODING_VERSIONS:
         raise ValueError(f"unsupported RL encoding version {encoding_version!r}")
     if encoding_version == ENCODING_VERSION:
-        if config.max_history_len is not None or config.history_batch_capacity is not None:
+        if (
+            config.max_history_len is not None
+            or config.history_batch_capacity is not None
+            or config.length_bucketing
+            or config.cuda_graphs
+        ):
             raise ValueError(
-                "max_history_len and history_batch_capacity require Encoding v2"
+                "max_history_len, history_batch_capacity, length_bucketing, and "
+                "cuda_graphs require Encoding v2"
             )
         return
     if checkpoint_window is not None and config.max_history_len != checkpoint_window:
@@ -546,7 +605,10 @@ def read_commit(directory: Path) -> dict:
     # verification and export available without weakening new manifest checks.
     if isinstance(commit.get("config"), dict) and "frozen_opponents" not in commit["config"]:
         commit.setdefault("frozen_opponents", [])
-    require_keys(commit, COMMIT_FIELDS, "commit")
+    expected_fields = COMMIT_FIELDS
+    if isinstance(commit.get("config"), dict) and commit["config"].get("amp"):
+        expected_fields = COMMIT_FIELDS | {"grad_scalers"}
+    require_keys(commit, expected_fields, "commit")
     if not isinstance(commit["budget_extensions"], list):
         raise TypeError("invalid PPO budget extension history")
     return commit

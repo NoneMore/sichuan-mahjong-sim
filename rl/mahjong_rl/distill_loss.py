@@ -59,10 +59,6 @@ class DistillationTerms(NamedTuple):
     student_entropy: Tensor
     top1_agreement: Tensor
 
-    def metrics(self) -> np.ndarray:
-        """Transfer all per-decision diagnostics in one batch, without the graph."""
-        return torch.stack(self).detach().cpu().numpy()
-
 
 def _validate_masked_inputs(
     student_logits: Tensor, teacher_log_probs: Tensor, mask: Tensor
@@ -145,11 +141,11 @@ def masked_kl_terms(
 
 
 def aggregate_distill_metrics(
-    batches: list[tuple[np.ndarray, np.ndarray]],
+    batches: list[tuple[Tensor, np.ndarray]],
 ) -> dict[str, Any]:
     """Summarize overall and per-stage distillation quality metrics."""
     values, codes = zip(*batches)
-    metrics = np.concatenate(values, axis=1)
+    metrics = torch.cat(values, dim=1).cpu().numpy()
     stages = np.concatenate(codes)
     names = DistillationTerms._fields
 

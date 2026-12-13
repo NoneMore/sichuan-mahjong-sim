@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
 
@@ -43,7 +45,14 @@ class FiniteChecks:
             finite = finite | ~mask
         self._checks.append((finite.all(), message))
 
+    def sample(self, logs: Tensor, generator: torch.Generator) -> Tensor:
+        # Reject invalid policy or value outputs before advancing the sampling RNG.
+        self.validate()
+        return torch.multinomial(logs.exp(), 1, generator=generator).squeeze(1)
+
     def validate(self) -> None:
+        if not self._checks:
+            return
         flags = torch.stack([flag for flag, _ in self._checks])
         if not bool(flags.all()):
             for (_, message), ok in zip(self._checks, flags.tolist(), strict=True):
@@ -88,14 +97,34 @@ def frozen(actor: PolicyModel) -> PolicyModel:
     return deepcopy(actor).eval().requires_grad_(False)
 
 
+def amp_context(device: torch.device, enabled: bool):
+    """Enable CUDA FP16 autocast while keeping CPU and disabled paths in FP32.
+
+    ``cache_enabled=False`` prevents stale FP16 weight caching across optimizer
+    steps even when called inside an outer ``torch.autocast(..., enabled=False)``.
+    """
+    if device.type == "cuda" and enabled:
+        return torch.autocast("cuda", dtype=torch.float16, cache_enabled=False)
+    return nullcontext()
+
+
 def legal_log_probs(
     actor: nn.Module,
     inputs: BatchInputs,
     *,
     checks: FiniteChecks | None = None,
     validate: bool = True,
+    amp: bool = False,
+    runner: Callable[[DecisionInputsV2], Tensor] | None = None,
 ) -> Tensor:
-    logits = score_policy(actor, inputs, validate=validate)
+    if runner is not None:
+        assert isinstance(inputs, DecisionInputsV2)
+        logits = runner(inputs)
+    else:
+        device = inputs.mask.device
+        with amp_context(device, amp):
+            logits = score_policy(actor, inputs, validate=validate)
+        logits = logits.float()
     if checks is None:
         logs = masked_log_probs(logits, inputs.mask)
         require_finite(logs.masked_fill(~inputs.mask, 0), "legal log probabilities")
@@ -112,18 +141,27 @@ def critic_values(
     *,
     checks: FiniteChecks | None = None,
     validate: bool = True,
+    amp: bool = False,
+    runner: Callable[[DecisionInputsV2], Tensor] | None = None,
 ) -> Tensor:
     """Evaluate v1 or v2 critic values and register/enforce finiteness."""
     if isinstance(critic, MahjongValueNetwork):
         assert isinstance(inputs, DecisionInputsV2)
-        values = critic(inputs, validate=validate)
+        if runner is not None:
+            values = runner(inputs)
+        else:
+            with amp_context(inputs.tiles.device, amp):
+                values = critic(inputs, validate=validate)
+            values = values.float()
         if checks is None:
             require_finite(values, "Critic values")
         else:
             checks.add(values, "Critic values must be finite")
         return values
     states = inputs.states if isinstance(inputs, DecisionInputs) else inputs
-    return critic(states, checks=checks)
+    with amp_context(states.device, amp):
+        values = critic(states, checks=checks)
+    return values.float()
 
 
 def make_optimizer(model: nn.Module, config: AdamWConfig) -> torch.optim.AdamW:

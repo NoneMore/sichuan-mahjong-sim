@@ -161,6 +161,9 @@ class TrainConfig:
     history_batch_capacity: int | None = None
     candidate_batch_capacity: int | None = None
     frozen_opponents: tuple[str, ...] = ()
+    amp: bool = False
+    length_bucketing: bool = False
+    cuda_graphs: bool = False
 
     def __post_init__(self) -> None:
         for name in ("run_seed", "train_seed_start"):
@@ -244,6 +247,11 @@ class TrainConfig:
             raise ValueError("gradient norm limits and huber_delta must be positive")
 
         object.__setattr__(self, "device", training_device(self.device))
+        for name in ("amp", "length_bucketing", "cuda_graphs"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        if (self.amp or self.cuda_graphs) and not self.device.startswith("cuda:"):
+            raise ValueError("amp and cuda_graphs require CUDA")
         for name in ("actor_optimizer", "critic_optimizer"):
             self.resolved_optimizer(name)
 

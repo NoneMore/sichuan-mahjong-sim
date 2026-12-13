@@ -34,6 +34,8 @@ class DistillConfig:
     history_batch_capacity: int | None = None
     candidate_batch_capacity: int | None = None
     verify_candidate_alignment: bool = False
+    amp: bool = False
+    length_bucketing: bool = False
 
     def __post_init__(self) -> None:
         for name in ("run_seed", "train_seed_start", "val_seed_start"):
@@ -76,6 +78,11 @@ class DistillConfig:
         object.__setattr__(self, "max_grad_norm", max_grad_norm)
 
         object.__setattr__(self, "device", training_device(self.device))
+        for name in ("amp", "length_bucketing"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        if self.amp and not self.device.startswith("cuda:"):
+            raise ValueError("amp requires CUDA")
         object.__setattr__(self, "optimizer", self.optimizer.resolve(self.device))
 
     @classmethod

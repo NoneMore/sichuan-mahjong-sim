@@ -15,6 +15,7 @@ from mahjong_bc.config import AnyModelConfig
 from mahjong_bc.constants import ROLE_POLICY, SPLIT_ALGORITHM
 from mahjong_bc.policy import PolicyModel
 
+from ._cuda_graphs import CUDAGraphV2Runner
 from ._optimize_runtime import OptimizeRuntime
 from ._rollout_runtime import RolloutRuntime
 from .config import TrainConfig, integer
@@ -152,7 +153,17 @@ def _run_iterations(
             max_history_len=config.max_history_len,
             history_batch_capacity=config.history_batch_capacity,
             candidate_batch_capacity=config.candidate_batch_capacity,
+            amp=config.amp,
+            cuda_graphs=config.cuda_graphs,
         )
+        learner_actor_runner = learner_critic_runner = None
+        if config.cuda_graphs:
+            learner_actor_runner = CUDAGraphV2Runner(
+                models.actor, is_critic=False, amp=config.amp, device=device
+            )
+            learner_critic_runner = CUDAGraphV2Runner(
+                models.critic, is_critic=True, amp=config.amp, device=device
+            )
         optimizer = OptimizeRuntime(models, config)
         for snapshot in tuple(initial_history):
             runtime.adopt(snapshot, initial_history.pop(snapshot))
@@ -193,6 +204,9 @@ def _run_iterations(
                         max_history_len=config.max_history_len,
                         history_batch_capacity=config.history_batch_capacity,
                         candidate_batch_capacity=config.candidate_batch_capacity,
+                        amp=config.amp,
+                        actor_runner=learner_actor_runner,
+                        critic_runner=learner_critic_runner,
                         profiler=measured,
                     )
                     rollout, execution = collect(

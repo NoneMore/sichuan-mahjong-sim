@@ -92,24 +92,26 @@ def prepare_targets(
 
 def policy_terms(
     logs: Tensor,
-    reference_logs: Tensor,
+    reference_logs: Tensor | None,
     mask: Tensor,
     selected: Tensor,
     old_logs: Tensor,
     *,
     checks: FiniteChecks,
-) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+) -> tuple[Tensor, Tensor, Tensor | None, Tensor]:
     zero_padded_logs = logs.masked_fill(~mask, 0)
-    reference_logs = reference_logs.masked_fill(~mask, 0)
     probabilities = logs.exp()
     new_logs = logs.gather(1, selected[:, None]).squeeze(1)
     checks.add(new_logs, "selected log probabilities must be finite")
     delta = new_logs - old_logs
     ratio = delta.exp()
     checks.add(ratio, "PPO ratios must be finite")
-    kl = (probabilities * (zero_padded_logs - reference_logs)).sum(dim=1)
+    kl: Tensor | None = None
+    if reference_logs is not None:
+        ref_zero = reference_logs.masked_fill(~mask, 0)
+        kl = (probabilities * (zero_padded_logs - ref_zero)).sum(dim=1)
+        checks.add(kl, "reference KL must be finite")
     entropy = -(probabilities * zero_padded_logs).sum(dim=1)
-    checks.add(kl, "reference KL must be finite")
     checks.add(entropy, "entropy must be finite")
     return ratio, delta, kl, entropy
 
@@ -117,7 +119,7 @@ def policy_terms(
 def actor_loss(
     ratio: Tensor,
     advantages: Tensor,
-    kl: Tensor,
+    kl: Tensor | None,
     entropy: Tensor,
     config: TrainConfig,
     entropy_coef: float | Tensor,
@@ -126,7 +128,12 @@ def actor_loss(
     surrogate = torch.minimum(
         ratio * advantages, ratio.clamp(1 - epsilon, 1 + epsilon) * advantages
     )
-    return (-surrogate + config.kl_coef * kl - entropy_coef * entropy).mean()
+    objective = -surrogate
+    if kl is not None:
+        objective = objective + config.kl_coef * kl
+    elif config.kl_coef:
+        raise ValueError("kl terms are required when kl_coef > 0")
+    return (objective - entropy_coef * entropy).mean()
 
 
 def _floating_tensors(value: object) -> Iterator[Tensor]:
@@ -166,6 +173,20 @@ def finite_state(value: object, label: str) -> None:
     _validate_states((value, label))
 
 
+def make_grad_scaler(enabled: bool) -> torch.amp.GradScaler:
+    # torch.amp.GradScaler was introduced in PyTorch 2.3.
+    if hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda", enabled=enabled)
+    return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+def optimizer_steps(optimizer: torch.optim.AdamW) -> int:
+    """All model parameters participate in every successful AdamW update."""
+    if not optimizer.state:
+        return 0
+    return int(next(iter(optimizer.state.values()))["step"].item())
+
+
 def update(
     model: nn.Module,
     optimizer: torch.optim.Optimizer,
@@ -174,20 +195,33 @@ def update(
     *,
     checks: FiniteChecks,
     section: _Section = nullcontext,
+    scaler: torch.amp.GradScaler | None = None,
 ) -> Tensor:
     with section("check"):
+        # GradScaler guards gradients, not invalid forward terms (e.g. a PPO
+        # ratio hidden by clipping). Reject those before touching the model.
         checks.add(loss, "training loss must be finite")
         checks.validate()
-    # No gradients survive an update, including when backward or clipping fails.
+    if scaler is not None and not scaler.is_enabled():
+        scaler = None
     try:
         with section("backward"):
-            loss.backward()
+            (loss if scaler is None else scaler.scale(loss)).backward()
         with section("clip"):
+            if scaler is not None:
+                scaler.unscale_(optimizer)
             norm = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), maximum, error_if_nonfinite=True
+                model.parameters(), maximum, error_if_nonfinite=scaler is None
             )
         with section("step"):
-            optimizer.step()
+            if scaler is None:
+                optimizer.step()
+            else:
+                scaler.step(optimizer)
+                scaler.update()
+                # An overflow skips the update. Keep diagnostics JSON finite;
+                # optimizer_steps records actual updates, not attempts.
+                norm = torch.where(torch.isfinite(norm), norm, 0.0)
     finally:
         optimizer.zero_grad(set_to_none=True)
     return norm.detach()
@@ -209,6 +243,7 @@ def evaluation_rows(
         policy.old_logs,
         checks=checks,
     )
+    assert kl is not None
     delta = delta.double()
     return torch.stack(
         (

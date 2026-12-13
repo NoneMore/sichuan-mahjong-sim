@@ -59,6 +59,35 @@ def _pad_steps(
     return torch.from_numpy(padded), torch.from_numpy(mask)
 
 
+def shuffled_minibatches(
+    rows: int,
+    size: int,
+    generator: torch.Generator,
+    *,
+    history_lengths: Sequence[int] | None = None,
+) -> Sequence[Tensor]:
+    """Mix stages within coarse length quantiles, keeping one tail batch per epoch."""
+    order = torch.randperm(rows, generator=generator)
+    if history_lengths is None or rows <= size:
+        return order.split(size)
+
+    # Randomize ties before sorting. Vary which quantile contributes the short
+    # batch so the longest games don't systematically get a larger SGD weight.
+    indices = order.tolist()
+    indices.sort(key=history_lengths.__getitem__)
+    buckets = torch.tensor_split(
+        torch.tensor(indices), min(3, (rows + size - 1) // size)
+    )
+    shuffled = [
+        bucket[torch.randperm(len(bucket), generator=generator)] for bucket in buckets
+    ]
+    bucket_order = torch.randperm(len(buckets), generator=generator).tolist()
+    batches = torch.cat([shuffled[i] for i in bucket_order]).split(size)
+    return [
+        batches[i] for i in torch.randperm(len(batches), generator=generator).tolist()
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class Behavior:
     key: tuple[str, int, int]
@@ -236,6 +265,9 @@ class V2Adapter:
         self.candidate_batch_capacity = candidate_batch_capacity
 
     def pad_decisions(self, decisions: Sequence[object]) -> DecisionInputsV2:
+        if decisions and all(type(d) is mahjong_eval.DecisionV2 for d in decisions):
+            histories = [self._window(d.history) for d in decisions]
+            return self._pad_rows(decisions, histories, include_candidates=True)
         return pad_decision_inputs_v2(
             decisions,
             max_history_len=self.max_history_len,
@@ -284,14 +316,12 @@ class V2Adapter:
 
         history = decision.history
         length = int(getattr(decision, "history_len", len(history)))
-        if self.max_history_len is not None and len(history) > self.max_history_len:
-            history = history[len(history) - self.max_history_len :]
         return dict(
             tiles=snapshot(decision.tiles),
             players=snapshot(decision.players),
             player_scores=snapshot(decision.player_scores),
             global_features=snapshot(decision.global_features),
-            history=snapshot(history),
+            history=snapshot(self._window(history)),
             candidates=snapshot(decision.candidates),
             history_len=length,
             stage=decision.stage,
@@ -308,9 +338,26 @@ class V2Adapter:
         *,
         include_candidates: bool,
     ) -> tuple[DecisionInputsV2, DecisionInputsV2 | None]:
-        # Steps already own the exact recent window used during sampling.
+        # Replay exactly the histories stored at sampling, without re-windowing.
+        inputs = self._pad_rows(
+            steps, [step.history for step in steps], include_candidates=include_candidates
+        ).to(device)
+        return inputs, inputs if include_candidates else None
+
+    def _window(self, history: np.ndarray) -> np.ndarray:
+        if self.max_history_len is None or len(history) <= self.max_history_len:
+            return history
+        return history[len(history) - self.max_history_len :]
+
+    def _pad_rows(
+        self,
+        steps: Sequence[SnapshotV2 | mahjong_eval.DecisionV2],
+        histories: list[np.ndarray],
+        *,
+        include_candidates: bool,
+    ) -> DecisionInputsV2:
         history, history_mask = _pad_steps(
-            [step.history for step in steps], _HISTORY_PAD_NP, self.history_batch_capacity
+            histories, _HISTORY_PAD_NP, self.history_batch_capacity
         )
         if include_candidates:
             candidates, mask = _pad_steps(
@@ -320,21 +367,28 @@ class V2Adapter:
             )
         else:
             # The state-only Critic needs no candidate padding during warmup.
-            candidates = torch.from_numpy(np.stack([step.candidates[:1] for step in steps]))
+            candidates = torch.from_numpy(
+                np.stack([step.candidates[:1] for step in steps])
+            )
             mask = torch.ones((len(steps), 1), dtype=torch.bool)
 
-        inputs = DecisionInputsV2(
+        return DecisionInputsV2(
             tiles=torch.from_numpy(np.stack([step.tiles for step in steps])),
             players=torch.from_numpy(np.stack([step.players for step in steps])),
-            player_scores=torch.from_numpy(np.stack([step.player_scores for step in steps])),
-            global_features=torch.from_numpy(np.stack([step.global_features for step in steps])),
-            history_lengths=torch.tensor([step.history_len for step in steps], dtype=torch.int32),
+            player_scores=torch.from_numpy(
+                np.stack([step.player_scores for step in steps])
+            ),
+            global_features=torch.from_numpy(
+                np.stack([step.global_features for step in steps])
+            ),
+            history_lengths=torch.tensor(
+                [step.history_len for step in steps], dtype=torch.int32
+            ),
             history=history,
             history_mask=history_mask,
             candidates=candidates,
             candidate_mask=mask,
-        ).to(device)
-        return inputs, inputs if include_candidates else None
+        )
 
     def history_length_distribution(
         self, steps: Sequence[SnapshotV2]
