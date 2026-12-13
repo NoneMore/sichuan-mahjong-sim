@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 from mahjong_bc.encoding_v2 import DecisionInputsV2
 from torch import Tensor
 
-from .encoding import BatchInputs, EncodingAdapter
+from .encoding import (
+    BatchInputs,
+    EncodingAdapter,
+    PrepackedV2Table,
+    SnapshotV2,
+    V2Adapter,
+)
 
 if TYPE_CHECKING:
+    from .config import TrainConfig
     from .training import Targets
 
 
@@ -21,6 +28,7 @@ class PolicyBatch:
     selected: Tensor
     old_logs: Tensor
     advantages: Tensor | None
+    reference_logs: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -31,52 +39,81 @@ class OptimizeBatch:
 
 
 class OptimizeBatches:
-    """Slice and pad rollout rows into encoding-agnostic minibatches."""
+    """Keep v2 rollout data and its packed reference distribution on device."""
 
     def __init__(
         self,
         targets: Targets,
-        device: str,
+        config: TrainConfig,
         *,
         ppo: bool,
         adapter: EncodingAdapter,
     ) -> None:
         self._rows = targets.rows
-        self._device = torch.device(device)
+        self._device = torch.device(config.device)
         self._ppo = ppo
         self._adapter = adapter
-        self._selected = targets.indices
-        self._old_logs = targets.old_logs
-        self._advantages = targets.advantages
-        self._critic_targets = targets.returns if ppo else targets.mc
-
-    def batch(self, positions: Tensor | slice, *, training: bool) -> OptimizeBatch:
-        if isinstance(positions, slice):
-            rows = self._rows[positions]
-        else:
-            rows = [self._rows[i] for i in positions.tolist()]
-        critic_inputs, policy_inputs = self._adapter.collate_steps(
-            rows, self._device, include_candidates=self._ppo
-        )
-        critic_targets = (
-            self._select(self._critic_targets, positions) if training else None
-        )
-        policy = (
-            PolicyBatch(
-                policy_inputs,
-                self._select(self._selected, positions),
-                self._select(self._old_logs, positions),
-                self._select(self._advantages, positions) if training else None,
+        self.table: PrepackedV2Table | None = None
+        self.reference_logs: Tensor | None = None
+        self.history_lengths = None
+        size = config.minibatch_size
+        if isinstance(adapter, V2Adapter):
+            self.table = PrepackedV2Table(
+                cast(tuple[SnapshotV2, ...], targets.rows),
+                adapter,
+                self._device,
+                include_candidates=ppo,
             )
-            if policy_inputs is not None
-            else None
-        )
-        return OptimizeBatch(critic_inputs, critic_targets, policy)
+            if self._device.type == "cuda":
+                size = max(size, 512)
+            if config.length_bucketing:
+                self.history_lengths = self.table.history_counts
 
-    def _select(self, target: Tensor, positions: Tensor | slice) -> Tensor:
-        selected = (
-            target[positions]
-            if isinstance(positions, slice)
-            else target.index_select(0, positions)
+        # Both no-grad passes use the same order; MC targets must follow it.
+        if self.history_lengths is not None:
+            order = torch.from_numpy(self.history_lengths.argsort(kind="stable"))
+            self.eval_mc = targets.mc.index_select(0, order)
+        else:
+            order = torch.arange(len(self._rows))
+            self.eval_mc = targets.mc
+        self.eval_positions = order.split(size)
+
+        def store(tensor: Tensor) -> Tensor:
+            return tensor.to(self._device, non_blocking=True) if self.table else tensor
+
+        self._critic_targets = store(targets.returns if ppo else targets.mc)
+        if ppo:
+            self._selected = store(targets.indices)
+            self._old_logs = store(targets.old_logs)
+            self._advantages = store(targets.advantages)
+
+    def batch(self, positions: Tensor, *, training: bool) -> OptimizeBatch:
+        reference = None
+        if self.table is not None:
+            critic_inputs, indices, candidate_idx = self.table.gather(positions)
+            policy_inputs = critic_inputs if self._ppo else None
+            if self.reference_logs is not None:
+                assert candidate_idx is not None
+                reference = self.reference_logs[candidate_idx]
+        else:
+            indices = positions
+            rows = [self._rows[i] for i in positions.tolist()]
+            critic_inputs, policy_inputs = self._adapter.collate_steps(
+                rows, self._device, include_candidates=self._ppo
+            )
+
+        def select(target: Tensor) -> Tensor:
+            return target.index_select(0, indices).to(self._device)
+
+        policy = None
+        if policy_inputs is not None:
+            policy = PolicyBatch(
+                policy_inputs,
+                select(self._selected),
+                select(self._old_logs),
+                select(self._advantages) if training else None,
+                reference,
+            )
+        return OptimizeBatch(
+            critic_inputs, select(self._critic_targets) if training else None, policy
         )
-        return selected.to(self._device)

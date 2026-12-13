@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import suppress
 from dataclasses import dataclass
 from inspect import (
     isasyncgenfunction,
@@ -102,7 +103,12 @@ class Choice:
 
 
 class Selector(Protocol):
-    """Ordinary policy interface. Choices correspond positionally to requests."""
+    """Choices correspond positionally to requests.
+
+    Selectors may also provide submit_select(requests) and finish_select(handle).
+    Multiple batches can be outstanding in one round. Each successful submission
+    is finished exactly once, in order, even if the round fails.
+    """
 
     def select(
         self, requests: Sequence[DecisionRequest], /
@@ -781,24 +787,84 @@ def _start_game(
     return _RunningGame(spec, env, pending, trace, teacher_mask or 0)
 
 
+@dataclass(slots=True)
+class _SelectionBatch:
+    games: list[_RunningGame]
+    stats: _SelectionStats | None
+
+    def call(self, fn: Callable, arg: object, sync: Callable[[], None] | None = None):
+        try:
+            if sync is not None:
+                sync()
+            begin = time.perf_counter() if self.stats is not None else 0.0
+            result = fn(arg)
+            if sync is not None:
+                sync()
+        except Exception as exc:
+            first = self.games[0]
+            raise first.error(
+                f"selector {first.policy_id!r} failed for a batch of "
+                f"{len(self.games)} decision(s)", exc
+            ) from exc
+        if self.stats is not None:
+            self.stats.seconds += time.perf_counter() - begin
+        return result
+
+    def apply(self, values: object) -> None:
+        if self.stats is not None:
+            self.stats.rows += len(self.games)
+            self.stats.batches += 1
+        _apply_batch_choices(self.games, values, f"selector {self.games[0].policy_id!r}")
+
+
 def _select_round(
     running: list[_RunningGame],
     registry: Mapping[str, Selector | NativeTeacher],
     batch_size: int,
     stats: _RunStats | None,
 ) -> None:
-    selector_groups: defaultdict[str, list[_RunningGame]] = defaultdict(list)
+    groups: defaultdict[str, list[_RunningGame]] = defaultdict(list)
     for game in running:
-        selector_groups[game.policy_id].append(game)
+        groups[game.policy_id].append(game)
 
-    for policy, group in selector_groups.items():
-        selection = stats.selections[policy] if stats is not None else None
+    pipelines = {}
+    for policy in groups:
         selector = registry[policy]
-        assert not isinstance(selector, NativeTeacher)
-        for offset in range(0, len(group), batch_size):
-            batch = group[offset : offset + batch_size]
-            if batch:
-                _select_batch(batch, selector, selection)
+        submit = getattr(selector, "submit_select", None)
+        finish = getattr(selector, "finish_select", None)
+        if callable(submit) and callable(finish):
+            pipelines[policy] = (submit, finish)
+
+    pending: deque[tuple[_SelectionBatch, Callable, object]] = deque()
+    try:
+        for policy, group in groups.items():
+            selector = registry[policy]
+            assert not isinstance(selector, NativeTeacher)
+            selection = stats.selections[policy] if stats is not None else None
+            sync = (
+                selector.synchronize
+                if isinstance(selector, _SynchronizedSelector) else None
+            )
+            pipeline = pipelines.get(policy)
+            if len(pipelines) == 1 and len(group) <= batch_size:
+                pipeline = None
+            for offset in range(0, len(group), batch_size):
+                batch = _SelectionBatch(group[offset : offset + batch_size], selection)
+                requests = tuple(game.request() for game in batch.games)
+                if pipeline is not None:
+                    submit, finish = pipeline
+                    pending.append((batch, finish, batch.call(submit, requests)))
+                else:
+                    batch.apply(batch.call(selector.select, requests, sync))
+
+        while pending:
+            batch, finish, handle = pending.popleft()
+            batch.apply(batch.call(finish, handle))
+    finally:
+        # Drain outstanding readbacks without replacing the original failure.
+        for _, finish, handle in pending:
+            with suppress(Exception):
+                finish(handle)
 
 
 def _query_teacher(
@@ -815,30 +881,10 @@ def _query_teacher(
     game.index = _require_index(game, index, "teacher")
 
 
-def _select_batch(
-    games: list[_RunningGame],
-    selector: Selector,
-    stats: _SelectionStats | None,
+def _apply_batch_choices(
+    games: list[_RunningGame], values: object, source: str
 ) -> None:
     first = games[0]
-    source = f"selector {first.policy_id!r}"
-    requests = tuple(game.request() for game in games)
-    sync = selector.synchronize if isinstance(selector, _SynchronizedSelector) else None
-    try:
-        if sync is not None:
-            sync()
-        begin = time.perf_counter() if stats is not None else 0.0
-        values = selector.select(requests)
-        if sync is not None:
-            sync()
-    except Exception as exc:
-        raise first.error(
-            f"{source} failed for a batch of {len(games)} decision(s)", exc
-        ) from exc
-    if stats is not None:
-        stats.seconds += time.perf_counter() - begin
-        stats.rows += len(games)
-        stats.batches += 1
     if not isinstance(values, (list, tuple)):
         try:
             if isinstance(values, (Mapping, AbstractSet)):

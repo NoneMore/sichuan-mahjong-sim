@@ -297,48 +297,41 @@ def test_cuda_amp_and_cuda_graph_parity_and_padding_mask_invariance(cuda) -> Non
     actor = build_policy(TransformerConfig(), seed=7).to(device).eval()
     critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
 
-    actor_cg = CUDAGraphV2Runner(actor, is_critic=False, amp=True, device=device)
-    critic_cg = CUDAGraphV2Runner(critic, is_critic=True, amp=True, device=device)
-
+    learner = LearnerSelector(
+        actor, critic, device, torch.Generator(device=device).manual_seed(7), 1,
+        amp=True,
+        joint_runner=CUDAGraphV2Runner(actor, critic=critic, amp=True, device=device),
+    )
+    requests = [
+        mahjong_eval.execution.DecisionRequest(str(i), 7, "N", d)
+        for i, d in enumerate(decisions)
+    ]
     with torch.no_grad(), torch.autocast("cuda", enabled=False):
-        logs_fp32 = legal_log_probs(actor, inp, validate=False, amp=False)
+        logs_fp32 = legal_log_probs(actor, inp, validate=False)
         logs_fp16 = legal_log_probs(actor, inp, validate=False, amp=True)
-        logs_cg = legal_log_probs(actor, inp, validate=False, amp=True, runner=actor_cg)
-
-        val_fp32 = critic_values(critic, inp, validate=False, amp=False)
+        val_fp32 = critic_values(critic, inp, validate=False)
         val_fp16 = critic_values(critic, inp, validate=False, amp=True)
-        val_cg = critic_values(critic, inp, validate=False, amp=True, runner=critic_cg)
+        torch.testing.assert_close(logs_fp16, logs_fp32, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(val_fp16, val_fp32, atol=1e-2, rtol=1e-2)
 
-        # Reuse the bucket after a parameter change, inside the training guard.
+        # Reuse one graph with changing weights while the second readback
+        # is still outstanding. Each result must belong to its own replay.
+        first = learner.submit_select(requests)
         critic.value_head.out.bias.add_(1.0)
-        replay = critic_cg(inp)
-        torch.testing.assert_close(replay, val_fp16 + 1, atol=2e-3, rtol=2e-3)
+        second = learner.submit_select(requests)
+        results = [learner.finish_select(first)]
+        critic.value_head.out.bias.add_(1.0)
+        third = learner.submit_select(requests)
+        results.extend([learner.finish_select(second), learner.finish_select(third)])
 
-    # Padded entries must remain -inf and have 0 probability mass.
-    assert torch.isneginf(logs_fp16[~inp.mask]).all()
-    assert torch.isneginf(logs_cg[~inp.mask]).all()
-    torch.testing.assert_close(
-        logs_fp16.exp().sum(dim=1),
-        torch.ones(inp.batch_size, device=device),
-        atol=1e-5,
-        rtol=0,
-    )
-    torch.testing.assert_close(
-        logs_cg.exp().sum(dim=1),
-        torch.ones(inp.batch_size, device=device),
-        atol=1e-5,
-        rtol=0,
-    )
-
-    # CUDA Graph FP16 closely matches eager FP16 and eager FP32.
-    torch.testing.assert_close(
-        logs_cg[inp.mask], logs_fp16[inp.mask], atol=2e-3, rtol=2e-3
-    )
-    torch.testing.assert_close(
-        logs_fp16[inp.mask], logs_fp32[inp.mask], atol=1e-2, rtol=1e-2
-    )
-    torch.testing.assert_close(val_cg, val_fp16, atol=2e-3, rtol=2e-3)
-    torch.testing.assert_close(val_fp16, val_fp32, atol=1e-2, rtol=1e-2)
+    for offset, choices in enumerate(results):
+        indices = torch.tensor([choice.index for choice in choices], device=device)
+        logs = torch.tensor([choice.metadata.log_prob for choice in choices], device=device)
+        values = torch.tensor([choice.metadata.value for choice in choices], device=device)
+        expected = logs_fp16.gather(1, indices[:, None]).squeeze(1)
+        assert torch.isfinite(expected).all()  # No padded candidate was sampled.
+        torch.testing.assert_close(logs, expected, atol=2e-3, rtol=2e-3)
+        torch.testing.assert_close(values, val_fp16 + offset, atol=2e-3, rtol=2e-3)
 
 
 def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
@@ -379,12 +372,6 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
         models.actor, device, gen, cfg.history_capacity, amp=True, cuda_graphs=True
     )
     rt.adopt(snapshot, models.actor)
-    actor_runner = CUDAGraphV2Runner(
-        models.actor, is_critic=False, amp=True, device=device
-    )
-    critic_runner = CUDAGraphV2Runner(
-        models.critic, is_critic=True, amp=True, device=device
-    )
     learner = LearnerSelector(
         models.actor,
         models.critic,
@@ -392,8 +379,9 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
         gen,
         1,
         amp=True,
-        actor_runner=actor_runner,
-        critic_runner=critic_runner,
+        joint_runner=CUDAGraphV2Runner(
+            models.actor, critic=models.critic, amp=True, device=device
+        ),
     )
     out, _ = rollout.collect(
         plan, learner, rt.history_selectors(plan), cfg, "ppo", None
@@ -401,7 +389,7 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
     targets = training.prepare_targets(out, 1, cfg)
     opt_rt = OptimizeRuntime(models, cfg)
     eval_metrics = opt_rt._evaluate(
-        targets, OptimizeBatches(targets, "cuda:0", ppo=True, adapter=opt_rt.adapter)
+        OptimizeBatches(targets, cfg, ppo=True, adapter=opt_rt.adapter)
     )
     assert eval_metrics["clipping_fraction"] == 0.0
     assert abs(eval_metrics["approx_old_new_kl"]) < 1e-4
@@ -550,3 +538,111 @@ def test_amp_uses_current_weights_under_outer_autocast(cuda, bc_checkpoint):
     assert abs(met16["kl"] - met32["kl"]) < 5e-3
     for a, b in zip(gns16, gns32, strict=True):
         assert abs(a - b) < 2e-2
+
+
+def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None:
+    cfg = TrainConfig(
+        games_per_iteration=2,
+        mode_weights=(100, 0, 0),
+        minibatch_size=16,
+        epochs=2,
+        kl_coef=0.05,
+        max_history_len=8,
+        length_bucketing=True,
+        candidate_batch_capacity=32,
+    )
+    models = Models.create(build_policy(SMALL_V2, seed=7), cfg)
+    plan, _, _ = build_plan(
+        cfg, "prepack", 1, 0, {"2N2P": 0, "2N2T": 0}, (), random.Random(7)
+    )
+    learner = LearnerSelector(
+        models.actor,
+        models.critic,
+        torch.device("cpu"),
+        torch.Generator().manual_seed(7),
+        1,
+        max_history_len=cfg.max_history_len,
+    )
+    collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
+    targets = training.prepare_targets(collected, 1, cfg)
+    opt = OptimizeRuntime(models, cfg)
+    positions = torch.tensor([len(targets.rows) - 1, 0, 3, 1])
+    rows = [targets.rows[i] for i in positions.tolist()]
+    for ppo in (True, False):
+        batches = OptimizeBatches(targets, cfg, ppo=ppo, adapter=opt.adapter)
+        batch = batches.batch(positions, training=True)
+        expected, _ = opt.adapter.collate_steps(
+            rows, torch.device("cpu"), include_candidates=ppo
+        )
+        for field in fields(expected):
+            assert torch.equal(
+                getattr(batch.critic_inputs, field.name), getattr(expected, field.name)
+            ), field.name
+        critic_targets = targets.returns if ppo else targets.mc
+        assert torch.equal(batch.critic_targets, critic_targets[positions])
+        if ppo:
+            assert torch.equal(batch.policy.selected, targets.indices[positions])
+            assert torch.equal(batch.policy.old_logs, targets.old_logs[positions])
+            assert torch.equal(batch.policy.advantages, targets.advantages[positions])
+        else:
+            assert batch.policy is None
+
+    reference_rows = 0
+
+    def count_reference(_model, args, _output):
+        nonlocal reference_rows
+        reference_rows += args[0].batch_size
+
+    with models.reference.register_forward_hook(count_reference):
+        diagnostics = opt.optimize(
+            collected, 1, torch.Generator().manual_seed(13), ppo_step=0
+        )
+    assert reference_rows == len(targets.rows)
+
+    # Re-evaluate the updated policy without cached logs or length sorting.
+    plain = replace(cfg, length_bucketing=False)
+    eager = opt._evaluate(OptimizeBatches(targets, plain, ppo=True, adapter=opt.adapter))
+    for name, value in eager.items():
+        assert diagnostics[name] == pytest.approx(value, abs=1e-5)
+
+
+def test_cuda_rotating_snapshots_and_invalid_graph_outputs(cuda) -> None:
+    device = torch.device("cuda:0")
+    actor = build_policy(SMALL_V2, seed=7).to(device).eval()
+    critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
+    generator = torch.Generator(device=device).manual_seed(7)
+    runtime = RolloutRuntime(actor, device, generator, 2, amp=True, cuda_graphs=True)
+    first, other, replacement = [Snapshot("pipe", i, str(i) * 64) for i in range(3)]
+    runtime.adopt(first, actor)
+    runtime.adopt(other, actor)
+    decision = mahjong_eval.Env(encoding_version=2).reset(7)
+    requests = [mahjong_eval.execution.DecisionRequest("g", 7, "N", decision)]
+    runtime.history[first].select(requests)
+
+    # Reload the currently bound slot. A stale template or stale FP16 copy
+    # would incorrectly accept the replacement's nonfinite logits.
+    with torch.no_grad():
+        actor.candidate_decoder.logit_head.bias.fill_(float("inf"))
+    runtime.adopt(replacement, actor)
+    bad = runtime.history[replacement]
+    good = runtime.history[other]
+    rejected = bad.submit_select(requests)
+    accepted = good.submit_select(requests)
+    with pytest.raises(ValueError, match="legal log probabilities must be finite"):
+        bad.finish_select(rejected)
+    assert good.finish_select(accepted)[0] in range(decision.candidate_count)
+
+    learner = LearnerSelector(
+        actor, critic, device, generator, 1, amp=True,
+        joint_runner=CUDAGraphV2Runner(actor, critic=critic, amp=True, device=device),
+    )
+    before = generator.get_state()
+    with pytest.raises(ValueError, match="legal log probabilities must be finite"):
+        learner.select(requests)
+    assert torch.equal(generator.get_state(), before)
+    with torch.no_grad():
+        actor.candidate_decoder.logit_head.bias.zero_()
+        critic.value_head.out.bias.fill_(float("nan"))
+    pending = learner.submit_select(requests)
+    with pytest.raises(ValueError, match="Critic values must be finite"):
+        learner.finish_select(pending)

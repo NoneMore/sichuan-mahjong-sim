@@ -117,7 +117,7 @@ The rollout path uses explicit CUDA graphs, not `torch.compile`.
 ## Training options and tradeoffs
 
 - **`amp`**: CUDA FP16 autocast is limited to forward passes. Sampling,
-  masked distributions, loss arithmetic, weights and AdamW state stay FP32.
+  masked distributions, loss arithmetic, trainable weights and AdamW state stay FP32.
   The distillation teacher stays FP32. A nonfinite forward term aborts before
   backward; gradient overflow instead skips that update and reduces the loss
   scale. Each optimizer has an independent saved scaler. Skipped norms are
@@ -128,10 +128,16 @@ The rollout path uses explicit CUDA graphs, not `torch.compile`.
   Splitting once preserves the usual number of updates and at most one partial
   batch. Every row is used once per epoch. Only `max_history_len` truncates
   history. Sorting evaluation rows does not change their target alignment.
-- **`cuda_graphs`**: cache fixed-shape v2 rollout forwards per runner. A new
-  shape incurs capture cost; oversized inputs use eager execution. Historical
-  snapshots share a template, while external opponents can have different
-  architectures. Capture is not used during optimization.
+- **`cuda_graphs`**: capture the learner Actor and Critic together for native
+  v2 rollout. Oversized batches run eagerly. Historical snapshots share one
+  inference template; external opponents can have different architectures.
+  With AMP, opponent graphs use FP16 copies, not the FP32 checkpoint weights.
+  A round can queue several batches before reading back their choices.
+- PPO and distillation gather padded v2 minibatches from flat device tables.
+  With positive `kl_coef`, PPO computes the frozen reference once per rollout
+  and reuses its candidate-aligned log probabilities across epochs and evaluation.
+  On CUDA those PPO passes batch up to `max(minibatch_size, 512)` rows; reducing
+  the training minibatch below 512 does not reduce that memory requirement.
 - With `kl_coef=0` PPO skips the frozen reference only during training and
   still evaluates `reference_kl`. Changing the coefficient **changes the
   objective**; it is not a transparent performance option.

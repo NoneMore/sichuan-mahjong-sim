@@ -103,7 +103,7 @@ below:
 | `max_history_len` | `null` | Optional recent-event window for Encoding v2 (persisted across recovery, snapshots, and export) |
 | `history_batch_capacity`, `candidate_batch_capacity` | `null`, `null` | Optional static padding floors for history events (v2) and candidate slots (v1/v2) |
 | `frozen_opponents` | `[]` | Optional list of external v1/v2 checkpoint paths pinned in the `2N2P` opponent pool |
-| `amp` | `false` | CUDA FP16 mixed precision with `GradScaler` (keeps probabilities, losses, and weights in FP32) |
+| `amp` | `false` | CUDA FP16 mixed precision with `GradScaler` (keeps probabilities, losses, and trainable weights in FP32) |
 | `length_bucketing` | `false` | Group Encoding v2 minibatches by history length without changing the configured window |
 | `cuda_graphs` | `false` | Bucketed static-shape CUDA Graph inference during Encoding v2 rollout (CUDA only) |
 

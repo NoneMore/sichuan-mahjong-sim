@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -115,16 +114,9 @@ def legal_log_probs(
     checks: FiniteChecks | None = None,
     validate: bool = True,
     amp: bool = False,
-    runner: Callable[[DecisionInputsV2], Tensor] | None = None,
 ) -> Tensor:
-    if runner is not None:
-        assert isinstance(inputs, DecisionInputsV2)
-        logits = runner(inputs)
-    else:
-        device = inputs.mask.device
-        with amp_context(device, amp):
-            logits = score_policy(actor, inputs, validate=validate)
-        logits = logits.float()
+    with amp_context(inputs.mask.device, amp):
+        logits = score_policy(actor, inputs, validate=validate).float()
     if checks is None:
         logs = masked_log_probs(logits, inputs.mask)
         require_finite(logs.masked_fill(~inputs.mask, 0), "legal log probabilities")
@@ -142,17 +134,12 @@ def critic_values(
     checks: FiniteChecks | None = None,
     validate: bool = True,
     amp: bool = False,
-    runner: Callable[[DecisionInputsV2], Tensor] | None = None,
 ) -> Tensor:
     """Evaluate v1 or v2 critic values and register/enforce finiteness."""
     if isinstance(critic, MahjongValueNetwork):
         assert isinstance(inputs, DecisionInputsV2)
-        if runner is not None:
-            values = runner(inputs)
-        else:
-            with amp_context(inputs.tiles.device, amp):
-                values = critic(inputs, validate=validate)
-            values = values.float()
+        with amp_context(inputs.tiles.device, amp):
+            values = critic(inputs, validate=validate).float()
         if checks is None:
             require_finite(values, "Critic values")
         else:

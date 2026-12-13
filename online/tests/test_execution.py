@@ -495,3 +495,54 @@ def test_handle_failures_include_context_and_stop_before_stepping(operation, mes
         error.value
     )
     assert log.steps == [] and log.envs <= 1
+
+
+@pytest.mark.parametrize("failure", [None, "submit", "finish", "invalid"])
+def test_pipelined_round_finishes_each_submission_before_stepping(failure):
+    events = []
+
+    class PipelinedSelector:
+        def select(self, requests):
+            pytest.fail("expected pipelined selection")
+
+        def submit_select(self, requests):
+            policy = requests[0].policy_id
+            events.append(("submit", policy))
+            if failure == "submit" and policy == "B":
+                raise RuntimeError("submit boom")
+            return policy
+
+        def finish_select(self, policy):
+            events.append(("finish", policy))
+            if failure == "finish" and policy == "A":
+                raise RuntimeError("finish boom")
+            if failure == "invalid" and policy == "A":
+                return []
+            return [0]
+
+    log = EnvLog()
+    specs = [GameSpec("g0", 0, ("A",) * 4), GameSpec("g1", 1, ("B",) * 4)]
+    scripts = [script(0, [(0, 0, 2)]), script(1, [(0, 0, 2)])]
+
+    def run():
+        return execute_games(
+            specs,
+            policies={"A": PipelinedSelector(), "B": PipelinedSelector()},
+            env_factory=make_env_factory(log, scripts),
+            concurrent_games=2,
+            diagnostics=True,
+        )
+
+    if failure:
+        message = "returned 0 indices" if failure == "invalid" else f"{failure} boom"
+        with pytest.raises(ExecutionError, match=message):
+            run()
+        assert not log.steps
+    else:
+        diagnostics = run().diagnostics
+        assert diagnostics.policies["A"].selector_batches == 1
+        assert diagnostics.policies["B"].selector_rows == 1
+    expected = [("submit", "A"), ("submit", "B"), ("finish", "A")]
+    if failure != "submit":
+        expected.append(("finish", "B"))
+    assert events == expected

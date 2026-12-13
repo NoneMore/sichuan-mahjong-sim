@@ -11,11 +11,7 @@ import mahjong_eval
 import numpy as np
 import torch
 from mahjong_bc.constants import ENCODING_VERSION
-from mahjong_bc.encoding_v2 import (
-    CANDIDATE_PADDING_ROW,
-    HISTORY_PADDING_ROW,
-    DecisionInputsV2,
-)
+from mahjong_bc.encoding_v2 import DecisionInputsV2
 from mahjong_bc.policy import PolicyModel
 from mahjong_eval.execution import (
     AcceptedDecision,
@@ -28,7 +24,7 @@ from torch import Tensor
 
 from .config import U64_MAX, integer
 from .distill_loss import verify_paired_decision_alignment
-from .encoding import SnapshotV2, V1Adapter, V2Adapter
+from .encoding import PrepackedV2Table, SnapshotV2, V1Adapter, V2Adapter
 from .model import FiniteChecks, legal_log_probs
 
 TEACHER_POLICY_ID = "teacher_v1"
@@ -228,83 +224,27 @@ class PrepackedDistillDataset:
         *,
         sort_by_history: bool = False,
     ) -> None:
-        if not samples:
-            raise ValueError("cannot prepack an empty distillation dataset")
         if sort_by_history:
             samples = sorted(samples, key=lambda s: len(s.history))
-        self.size = len(samples)
-        self.device = device
-        self.history_batch_capacity = v2_adapter.history_batch_capacity
-        self.candidate_batch_capacity = v2_adapter.candidate_batch_capacity
-
         # Teacher labels share candidate offsets. One mismatched row would shift
         # every subsequent decision's labels, even if the totals still agree.
         if any(s.teacher_log_probs.shape != (s.candidate_count,) for s in samples):
             raise ValueError("expected one Teacher log-probability per candidate")
 
-        def upload(array: np.ndarray) -> Tensor:
-            return torch.from_numpy(array).to(device, non_blocking=True)
-
-        self._tiles = upload(np.stack([s.tiles for s in samples]))
-        self._players = upload(np.stack([s.players for s in samples]))
-        self._player_scores = upload(np.stack([s.player_scores for s in samples]))
-        self._global_features = upload(np.stack([s.global_features for s in samples]))
-        self._history_lengths = upload(
-            np.asarray([s.history_len for s in samples], np.int32)
-        )
+        self._table = PrepackedV2Table(samples, v2_adapter, device)
+        self.size = self._table.size
+        self.device = device
+        self.history_counts = self._table.history_counts
         self.stages = np.asarray([s.stage for s in samples], np.int64)
-
-        # Offsets use stored window lengths, not the original lengths fed to the model.
-        self.history_counts = np.asarray([len(s.history) for s in samples], np.int64)
-        self.candidate_counts = np.asarray([s.candidate_count for s in samples], np.int64)
-        counts = np.column_stack((self.history_counts, self.candidate_counts))
-        offsets = counts.cumsum(axis=0) - counts
-        self._spans = upload(np.column_stack((offsets, counts)))
-
-        # Index -1 selects the padding row, including for all-empty histories.
-        history_pad = np.asarray([HISTORY_PADDING_ROW], dtype=np.uint8)
-        candidate_pad = np.asarray([CANDIDATE_PADDING_ROW], dtype=np.uint8)
-        self._history = upload(
-            np.concatenate([*(s.history for s in samples), history_pad])
-        )
-        self._candidates = upload(
-            np.concatenate([*(s.candidates for s in samples), candidate_pad])
-        )
-        self._teacher = upload(
+        self._teacher = torch.from_numpy(
             np.concatenate(
                 [*(s.teacher_log_probs for s in samples), [0.0]], dtype=np.float32
             )
-        )
+        ).to(device, non_blocking=True)
 
     def batch(self, positions: Tensor) -> tuple[DecisionInputsV2, Tensor, np.ndarray]:
         """Gather a padded minibatch directly on the target device."""
         rows = positions.cpu().numpy()
-        idx = positions.to(self.device, non_blocking=True)
-        h_start, c_start, h_count, c_count = self._spans.index_select(0, idx).unbind(1)
-
-        def padded_indices(
-            start: Tensor, count: Tensor, lengths: np.ndarray, capacity: int | None
-        ) -> tuple[Tensor, Tensor]:
-            width = max(capacity or 0, int(lengths[rows].max()))
-            columns = torch.arange(width, device=self.device)
-            mask = columns < count[:, None]
-            return torch.where(mask, start[:, None] + columns, -1), mask
-
-        history_idx, history_mask = padded_indices(
-            h_start, h_count, self.history_counts, self.history_batch_capacity
-        )
-        candidate_idx, candidate_mask = padded_indices(
-            c_start, c_count, self.candidate_counts, self.candidate_batch_capacity
-        )
-        inputs = DecisionInputsV2(
-            tiles=self._tiles.index_select(0, idx),
-            players=self._players.index_select(0, idx),
-            player_scores=self._player_scores.index_select(0, idx),
-            global_features=self._global_features.index_select(0, idx),
-            history_lengths=self._history_lengths.index_select(0, idx),
-            history=self._history[history_idx],
-            history_mask=history_mask,
-            candidates=self._candidates[candidate_idx],
-            candidate_mask=candidate_mask,
-        )
+        inputs, _, candidate_idx = self._table.gather(positions)
+        assert candidate_idx is not None
         return inputs, self._teacher[candidate_idx], self.stages[rows]

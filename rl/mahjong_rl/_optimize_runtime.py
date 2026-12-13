@@ -8,7 +8,6 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
-from mahjong_bc.constants import ENCODING_V2_VERSION
 from mahjong_bc.encoding_v2 import DecisionInputsV2
 from torch import Tensor
 from torch.nn import functional as F
@@ -76,7 +75,8 @@ class OptimizeRuntime:
                 validate=False,
                 amp=amp,
             )
-        if self.config.kl_coef > 0.0:
+        reference = policy.reference_logs
+        if reference is None and self.config.kl_coef > 0.0:
             with section("reference"), torch.no_grad():
                 reference = legal_log_probs(
                     self.models.reference,
@@ -85,8 +85,6 @@ class OptimizeRuntime:
                     validate=False,
                     amp=amp,
                 )
-        else:
-            reference = None
         with section("terms"):
             ratio, _, kl, entropy = training.policy_terms(
                 logs,
@@ -119,25 +117,39 @@ class OptimizeRuntime:
         )
 
     @torch.no_grad()
-    def _evaluate(self, targets, batches: OptimizeBatches) -> dict:
+    def _precompute_reference_logs(self, batches: OptimizeBatches) -> None:
+        table = batches.table
+        assert table is not None
+        # Training can introduce padding even when every evaluation batch is dense.
+        flat = torch.full(
+            (table.total_candidates + 1,),
+            -torch.inf,
+            device=table.device,
+            dtype=torch.float32,
+        )
+        checks = FiniteChecks()
+        for positions in batches.eval_positions:
+            inputs, _, candidate_idx = table.gather(positions)
+            assert candidate_idx is not None
+            logs = legal_log_probs(
+                self.models.reference,
+                inputs,
+                checks=checks,
+                validate=False,
+                amp=self.config.amp,
+            )
+            # Each legal candidate is unique. All padding writes the same -inf
+            # to the extra slot, never into another decision's distribution.
+            flat.scatter_(0, candidate_idx.flatten(), logs.flatten())
+        checks.validate()
+        batches.reference_logs = flat
+
+    @torch.no_grad()
+    def _evaluate(self, batches: OptimizeBatches) -> dict:
         checks = FiniteChecks()
         metrics = []
-        rows = len(targets.rows)
-        size = self.config.minibatch_size
         amp = self.config.amp
-        if self.config.length_bucketing:
-            eval_order = torch.tensor(
-                sorted(range(rows), key=lambda i: len(targets.rows[i].history)),
-                dtype=torch.int64,
-            )
-            positions_iter = eval_order.split(size)
-            mc = targets.mc.index_select(0, eval_order)
-        else:
-            positions_iter = [
-                slice(start, start + size) for start in range(0, rows, size)
-            ]
-            mc = targets.mc
-        for positions in positions_iter:
+        for positions in batches.eval_positions:
             batch = batches.batch(positions, training=False)
             values = critic_values(
                 self.models.critic,
@@ -148,6 +160,17 @@ class OptimizeRuntime:
             )
             if batch.policy is not None:
                 policy = batch.policy
+                reference_logs = (
+                    policy.reference_logs
+                    if policy.reference_logs is not None
+                    else legal_log_probs(
+                        self.models.reference,
+                        policy.inputs,
+                        checks=checks,
+                        validate=False,
+                        amp=amp,
+                    )
+                )
                 values = training.evaluation_rows(
                     values,
                     policy,
@@ -158,19 +181,15 @@ class OptimizeRuntime:
                         validate=False,
                         amp=amp,
                     ),
-                    legal_log_probs(
-                        self.models.reference,
-                        policy.inputs,
-                        checks=checks,
-                        validate=False,
-                        amp=amp,
-                    ),
+                    reference_logs,
                     self.config,
                     checks,
                 )
             metrics.append(values.double())
         checks.validate()
-        return training.evaluation_summary(torch.cat(metrics, dim=-1).cpu(), mc)
+        return training.evaluation_summary(
+            torch.cat(metrics, dim=-1).cpu(), batches.eval_mc
+        )
 
     def _validate_models(self) -> None:
         models = self.models
@@ -210,31 +229,32 @@ class OptimizeRuntime:
         with section("prepare_targets"):
             targets = training.prepare_targets(rollout, version, config)
         rows = len(targets.rows)
-        batches = OptimizeBatches(targets, config.device, ppo=ppo, adapter=self.adapter)
+        with section("collate"):
+            batches = OptimizeBatches(targets, config, ppo=ppo, adapter=self.adapter)
+        if ppo and config.kl_coef > 0.0 and batches.table is not None:
+            with actor_section("reference"):
+                self._precompute_reference_logs(batches)
         if profiler is not None:
-            if ppo:
-                profiler.valid_candidates = (
-                    sum(step.candidate_count for step in targets.rows) * config.epochs
-                )
-            if self.adapter.encoding_version == ENCODING_V2_VERSION:
+            if batches.table is not None:
                 profiler.valid_history_events = (
-                    sum(len(step.history) for step in targets.rows) * config.epochs
+                    int(batches.table.history_counts.sum()) * config.epochs
                 )
+            if ppo:
+                candidates = (
+                    batches.table.total_candidates if batches.table is not None
+                    else sum(step.candidate_count for step in targets.rows)
+                )
+                profiler.valid_candidates = candidates * config.epochs
 
         actor_updates, critic_updates = [], []
         models = self.models
-        history_lengths = (
-            [len(step.history) for step in targets.rows]
-            if config.length_bucketing
-            else None
-        )
         with self._learning_rates(critic_lr, actor_lr):
             for _ in range(config.epochs):
                 for positions in shuffled_minibatches(
                     rows,
                     config.minibatch_size,
                     shuffle,
-                    history_lengths=history_lengths,
+                    history_lengths=batches.history_lengths,
                 ):
                     size = len(positions)
                     with section("collate"):
@@ -283,7 +303,7 @@ class OptimizeRuntime:
         with section("validate_iteration"):
             self._validate_models()
         with section("evaluate_rollout"):
-            diagnostics = self._evaluate(targets, batches)
+            diagnostics = self._evaluate(batches)
             diagnostics.update(
                 actor_lr=actor_lr,
                 critic_lr=critic_lr,

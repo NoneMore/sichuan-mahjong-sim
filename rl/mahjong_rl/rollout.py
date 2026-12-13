@@ -32,7 +32,7 @@ from mahjong_eval.execution import (
 )
 from torch.profiler import record_function
 
-from ._cuda_graphs import CUDAGraphV2Runner
+from ._cuda_graphs import CUDAGraphV2Runner, PendingSample
 from .config import MODES, TrainConfig
 from .encoding import (
     Behavior,
@@ -67,8 +67,7 @@ class LearnerSelector:
         history_batch_capacity: int | None = None,
         candidate_batch_capacity: int | None = None,
         amp: bool = False,
-        actor_runner: CUDAGraphV2Runner | None = None,
-        critic_runner: CUDAGraphV2Runner | None = None,
+        joint_runner: CUDAGraphV2Runner | None = None,
         profiler: IterationProfile | None = None,
     ) -> None:
         self.actor = actor
@@ -77,8 +76,7 @@ class LearnerSelector:
         self.generator = generator
         self.version = version
         self.amp = amp
-        self.actor_runner = actor_runner
-        self.critic_runner = critic_runner
+        self.joint_runner = joint_runner
         self.profiler = profiler
         self.adapter = adapter_for_encoding(
             actor.encoding_version,
@@ -91,12 +89,45 @@ class LearnerSelector:
     def encoding_version(self) -> int:
         return self.adapter.encoding_version
 
-    @torch.no_grad()
+    def _build_choices(
+        self,
+        requests: Sequence[DecisionRequest],
+        chosen: list[int],
+        log_probs: list[float],
+        estimates: list[float],
+    ) -> list[Choice]:
+        return [
+            Choice(
+                index, Behavior(decision_key(request), self.version, index, log_prob, value)
+            )
+            for request, index, log_prob, value in zip(
+                requests, chosen, log_probs, estimates, strict=True
+            )
+        ]
+
     def select(self, requests: Sequence[DecisionRequest]) -> list[Choice]:
+        return self.finish_select(self.submit_select(requests, pipelined=False))
+
+    @torch.no_grad()
+    def submit_select(
+        self, requests: Sequence[DecisionRequest], *, pipelined: bool = True
+    ) -> list[Choice] | tuple[Sequence[DecisionRequest], PendingSample]:
         profiler = self.profiler
         section = profiler.rollout_section if profiler is not None else nullcontext
+        decisions = [request.decision for request in requests]
+        if self.joint_runner is not None:
+            pending = self.joint_runner.submit(
+                decisions,
+                self.adapter,
+                self.generator,
+                pipelined=pipelined,
+                profiler=profiler,
+            )
+            if pending is not None:
+                return requests, pending
+
         with section("learner_pad"):
-            inputs = self.adapter.pad_decisions([request.decision for request in requests])
+            inputs = self.adapter.pad_decisions(decisions)
         if profiler is not None:
             profiler.rollout_valid_candidates += sum(
                 request.decision.candidate_count for request in requests
@@ -117,7 +148,6 @@ class LearnerSelector:
                 checks=checks,
                 validate=False,
                 amp=self.amp,
-                runner=self.actor_runner,
             )
         with section("learner_critic"):
             values = critic_values(
@@ -126,7 +156,6 @@ class LearnerSelector:
                 checks=checks,
                 validate=False,
                 amp=self.amp,
-                runner=self.critic_runner,
             )
         with section("learner_sample"):
             indices = checks.sample(logs, self.generator)
@@ -135,14 +164,21 @@ class LearnerSelector:
             chosen_cpu = indices.to("cpu", non_blocking=True)
             log_probs, estimates = torch.stack((selected, values)).tolist()
             chosen = chosen_cpu.tolist()
-        return [
-            Choice(
-                index, Behavior(decision_key(request), self.version, index, log_prob, value)
-            )
-            for request, index, log_prob, value in zip(
-                requests, chosen, log_probs, estimates, strict=True
-            )
-        ]
+        return self._build_choices(requests, chosen, log_probs, estimates)
+
+    def finish_select(
+        self, handle: list[Choice] | tuple[Sequence[DecisionRequest], PendingSample]
+    ) -> list[Choice]:
+        if isinstance(handle, list):
+            return handle
+        requests, pending = handle
+        section = (
+            self.profiler.rollout_section if self.profiler is not None else nullcontext
+        )
+        with section("learner_readback"):
+            chosen, pair = pending.finish()
+        assert pair is not None
+        return self._build_choices(requests, chosen, *pair)
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,18 +367,24 @@ def _eligible_stats(
     )
 
 
-@dataclass(frozen=True)
 class _TracedSelector:
-    inner: Selector
-    name: str
+    """Trace the selector's existing operations without changing its capabilities."""
 
-    @property
-    def encoding_version(self) -> int:
-        return getattr(self.inner, "encoding_version", ENCODING_VERSION)
+    def __init__(self, inner: Selector, name: str) -> None:
+        def traced(operation):
+            def call(arg):
+                with record_function(f"rl.rollout.{name}"):
+                    return operation(arg)
 
-    def select(self, requests: Sequence[DecisionRequest]) -> Sequence[int | Choice]:
-        with record_function(f"rl.rollout.{self.name}"):
-            return self.inner.select(requests)
+            return call
+
+        self.encoding_version = getattr(inner, "encoding_version", ENCODING_VERSION)
+        self.select = traced(inner.select)
+        submit = getattr(inner, "submit_select", None)
+        finish = getattr(inner, "finish_select", None)
+        if callable(submit) and callable(finish):
+            self.submit_select = traced(submit)
+            self.finish_select = traced(finish)
 
 
 def collect(
