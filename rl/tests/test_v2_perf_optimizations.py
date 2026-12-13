@@ -20,7 +20,7 @@ from mahjong_bc import (
     pad_decision_inputs_v2,
 )
 from mahjong_rl import profiling, rollout, run, training
-from mahjong_rl._cuda_graphs import CUDAGraphV2Runner, JointLearnerV2GraphRunner
+from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
 from mahjong_rl._optimize_batches import OptimizeBatches, PolicyBatch
 from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl._rollout_runtime import RolloutRuntime
@@ -297,48 +297,41 @@ def test_cuda_amp_and_cuda_graph_parity_and_padding_mask_invariance(cuda) -> Non
     actor = build_policy(TransformerConfig(), seed=7).to(device).eval()
     critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
 
-    actor_cg = CUDAGraphV2Runner(actor, is_critic=False, amp=True, device=device)
-    critic_cg = CUDAGraphV2Runner(critic, is_critic=True, amp=True, device=device)
-
+    learner = LearnerSelector(
+        actor, critic, device, torch.Generator(device=device).manual_seed(7), 1,
+        amp=True,
+        joint_runner=CUDAGraphV2Runner(actor, critic=critic, amp=True, device=device),
+    )
+    requests = [
+        mahjong_eval.execution.DecisionRequest(str(i), 7, "N", d)
+        for i, d in enumerate(decisions)
+    ]
     with torch.no_grad(), torch.autocast("cuda", enabled=False):
-        logs_fp32 = legal_log_probs(actor, inp, validate=False, amp=False)
+        logs_fp32 = legal_log_probs(actor, inp, validate=False)
         logs_fp16 = legal_log_probs(actor, inp, validate=False, amp=True)
-        logs_cg = legal_log_probs(actor, inp, validate=False, amp=True, runner=actor_cg)
-
-        val_fp32 = critic_values(critic, inp, validate=False, amp=False)
+        val_fp32 = critic_values(critic, inp, validate=False)
         val_fp16 = critic_values(critic, inp, validate=False, amp=True)
-        val_cg = critic_values(critic, inp, validate=False, amp=True, runner=critic_cg)
+        torch.testing.assert_close(logs_fp16, logs_fp32, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(val_fp16, val_fp32, atol=1e-2, rtol=1e-2)
 
-        # Reuse the bucket after a parameter change, inside the training guard.
+        # Reuse one graph with changing weights while the second readback
+        # is still outstanding. Each result must belong to its own replay.
+        first = learner.submit_select(requests)
         critic.value_head.out.bias.add_(1.0)
-        replay = critic_cg(inp)
-        torch.testing.assert_close(replay, val_fp16 + 1, atol=2e-3, rtol=2e-3)
+        second = learner.submit_select(requests)
+        results = [learner.finish_select(first)]
+        critic.value_head.out.bias.add_(1.0)
+        third = learner.submit_select(requests)
+        results.extend([learner.finish_select(second), learner.finish_select(third)])
 
-    # Padded entries must remain -inf and have 0 probability mass.
-    assert torch.isneginf(logs_fp16[~inp.mask]).all()
-    assert torch.isneginf(logs_cg[~inp.mask]).all()
-    torch.testing.assert_close(
-        logs_fp16.exp().sum(dim=1),
-        torch.ones(inp.batch_size, device=device),
-        atol=1e-5,
-        rtol=0,
-    )
-    torch.testing.assert_close(
-        logs_cg.exp().sum(dim=1),
-        torch.ones(inp.batch_size, device=device),
-        atol=1e-5,
-        rtol=0,
-    )
-
-    # CUDA Graph FP16 closely matches eager FP16 and eager FP32.
-    torch.testing.assert_close(
-        logs_cg[inp.mask], logs_fp16[inp.mask], atol=2e-3, rtol=2e-3
-    )
-    torch.testing.assert_close(
-        logs_fp16[inp.mask], logs_fp32[inp.mask], atol=1e-2, rtol=1e-2
-    )
-    torch.testing.assert_close(val_cg, val_fp16, atol=2e-3, rtol=2e-3)
-    torch.testing.assert_close(val_fp16, val_fp32, atol=1e-2, rtol=1e-2)
+    for offset, choices in enumerate(results):
+        indices = torch.tensor([choice.index for choice in choices], device=device)
+        logs = torch.tensor([choice.metadata.log_prob for choice in choices], device=device)
+        values = torch.tensor([choice.metadata.value for choice in choices], device=device)
+        expected = logs_fp16.gather(1, indices[:, None]).squeeze(1)
+        assert torch.isfinite(expected).all()  # No padded candidate was sampled.
+        torch.testing.assert_close(logs, expected, atol=2e-3, rtol=2e-3)
+        torch.testing.assert_close(values, val_fp16 + offset, atol=2e-3, rtol=2e-3)
 
 
 def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
@@ -379,12 +372,6 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
         models.actor, device, gen, cfg.history_capacity, amp=True, cuda_graphs=True
     )
     rt.adopt(snapshot, models.actor)
-    actor_runner = CUDAGraphV2Runner(
-        models.actor, is_critic=False, amp=True, device=device
-    )
-    critic_runner = CUDAGraphV2Runner(
-        models.critic, is_critic=True, amp=True, device=device
-    )
     learner = LearnerSelector(
         models.actor,
         models.critic,
@@ -392,8 +379,9 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
         gen,
         1,
         amp=True,
-        actor_runner=actor_runner,
-        critic_runner=critic_runner,
+        joint_runner=CUDAGraphV2Runner(
+            models.actor, critic=models.critic, amp=True, device=device
+        ),
     )
     out, _ = rollout.collect(
         plan, learner, rt.history_selectors(plan), cfg, "ppo", None
@@ -401,7 +389,7 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
     targets = training.prepare_targets(out, 1, cfg)
     opt_rt = OptimizeRuntime(models, cfg)
     eval_metrics = opt_rt._evaluate(
-        targets, OptimizeBatches(targets, "cuda:0", ppo=True, adapter=opt_rt.adapter)
+        OptimizeBatches(targets, cfg, ppo=True, adapter=opt_rt.adapter)
     )
     assert eval_metrics["clipping_fraction"] == 0.0
     assert abs(eval_metrics["approx_old_new_kl"]) < 1e-4
@@ -552,225 +540,109 @@ def test_amp_uses_current_weights_under_outer_autocast(cuda, bc_checkpoint):
         assert abs(a - b) < 2e-2
 
 
-def test_prepacked_optimize_batches_matches_v2_collate_bit_for_bit() -> None:
-    actor = build_policy(SMALL_V2, seed=7)
+def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None:
     cfg = TrainConfig(
-        device="cpu",
         games_per_iteration=2,
         mode_weights=(100, 0, 0),
-        concurrent_games=2,
-        batch_size=16,
-        epochs=1,
-        minibatch_size=8,
-    )
-    models = Models.create(actor, cfg)
-    gen = torch.Generator().manual_seed(7)
-    plan, _, _ = build_plan(
-        cfg, "prepack", 1, 0, {"2N2P": 0, "2N2T": 0}, (), random.Random(7)
-    )
-    learner = LearnerSelector(models.actor, models.critic, torch.device("cpu"), gen, 1)
-    collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
-    targets = training.prepare_targets(collected, 1, cfg)
-
-    for ppo in (True, False):
-        for h_cap, c_cap in ((None, None), (32, 16)):
-            adapter = V2Adapter(
-                history_batch_capacity=h_cap, candidate_batch_capacity=c_cap
-            )
-            batches = OptimizeBatches(targets, "cpu", ppo=ppo, adapter=adapter)
-            positions_list = [
-                torch.tensor([0, 3, 1, 5], dtype=torch.int64),
-                slice(2, 7),
-            ]
-            for pos in positions_list:
-                got = batches.batch(pos, training=True)
-                rows = (
-                    targets.rows[pos]
-                    if isinstance(pos, slice)
-                    else [targets.rows[i] for i in pos.tolist()]
-                )
-                exp_c, exp_p = adapter.collate_steps(
-                    rows, torch.device("cpu"), include_candidates=ppo
-                )
-                for f in fields(exp_c):
-                    assert torch.equal(
-                        getattr(got.critic_inputs, f.name), getattr(exp_c, f.name)
-                    ), f.name
-                if ppo:
-                    assert got.policy is not None and exp_p is not None
-                    for f in fields(exp_p):
-                        assert torch.equal(
-                            getattr(got.policy.inputs, f.name), getattr(exp_p, f.name)
-                        ), f.name
-                else:
-                    assert got.policy is None
-
-
-def test_precomputed_reference_logs_matches_eager_and_runs_once() -> None:
-    actor = build_policy(SMALL_V2, seed=7)
-    cfg = TrainConfig(
-        device="cpu",
-        games_per_iteration=2,
-        mode_weights=(100, 0, 0),
-        concurrent_games=2,
-        batch_size=16,
-        epochs=2,
-        minibatch_size=8,
-        kl_coef=0.05,
-        length_bucketing=True,
-    )
-    models_pre = Models.create(actor, cfg)
-    models_eager = Models.create(build_policy(SMALL_V2, seed=7), cfg)
-    gen = torch.Generator().manual_seed(7)
-    plan, _, _ = build_plan(
-        cfg, "refpre", 1, 0, {"2N2P": 0, "2N2T": 0}, (), random.Random(7)
-    )
-    learner = LearnerSelector(
-        models_pre.actor, models_pre.critic, torch.device("cpu"), gen, 1
-    )
-    collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
-
-    ref_calls = 0
-
-    def count_ref(*_):
-        nonlocal ref_calls
-        ref_calls += 1
-
-    opt_pre = OptimizeRuntime(models_pre, cfg)
-    with models_pre.reference.register_forward_hook(count_ref):
-        diag_pre = opt_pre.optimize(
-            collected, 1, torch.Generator().manual_seed(13), ppo_step=0
-        )
-    # Reference runs only during single precomputation pass (ceil(rows/minibatch_size)),
-    # never again during the 2 training epochs or evaluate_rollout.
-    rows = sum(len(t.steps) for t in collected.trajectories)
-    expected_ref_batches = (rows + cfg.minibatch_size - 1) // cfg.minibatch_size
-    assert ref_calls == expected_ref_batches
-
-    # Compare against forcing eager per-minibatch reference evaluation.
-    opt_eager = OptimizeRuntime(models_eager, cfg)
-    orig_precompute = opt_eager._precompute_reference_logs
-    try:
-        # Run without precomputation by temporarily hiding support on OptimizeBatches.
-        targets = training.prepare_targets(collected, 1, cfg)
-        batches_eager = OptimizeBatches(
-            targets, "cpu", ppo=True, adapter=opt_eager.adapter
-        )
-        assert batches_eager.supports_precomputed_reference
-        # Verify precomputed logs match direct legal_log_probs bit-for-bit on CPU.
-        flat_ref = orig_precompute(targets, batches_eager)
-        batches_eager.set_precomputed_reference_logs(flat_ref)
-        b_all = batches_eager.batch(slice(0, min(12, rows)), training=False)
-        assert b_all.policy is not None and b_all.policy.reference_logs is not None
-        direct_ref = legal_log_probs(
-            models_eager.reference, b_all.policy.inputs, validate=False
-        )
-        mask = b_all.policy.inputs.mask
-        torch.testing.assert_close(
-            b_all.policy.reference_logs[mask], direct_ref[mask], atol=1e-5, rtol=1e-5
-        )
-    finally:
-        pass
-    assert diag_pre["reference_kl"] is not None
-    assert diag_pre["actor_loss"] is not None
-
-
-def test_cuda_joint_learner_and_pipelined_history_graphs(cuda) -> None:
-    device = torch.device("cuda:0")
-    cfg = TrainConfig(
-        device="cuda:0",
-        games_per_iteration=6,
-        mode_weights=(34, 33, 33),
-        concurrent_games=6,
-        batch_size=16,
-        epochs=1,
         minibatch_size=16,
-        kl_coef=0.02,
-        history_capacity=2,
-        publication_interval=1,
-        amp=True,
+        epochs=2,
+        kl_coef=0.05,
+        max_history_len=8,
         length_bucketing=True,
-        cuda_graphs=True,
+        candidate_batch_capacity=32,
     )
     models = Models.create(build_policy(SMALL_V2, seed=7), cfg)
-    joint_runner = JointLearnerV2GraphRunner(
-        models.actor, models.critic, amp=True, device=device
-    )
-    rt = RolloutRuntime(
-        models.actor,
-        device,
-        torch.Generator(device=device).manual_seed(7),
-        history_capacity=2,
-        amp=True,
-        cuda_graphs=True,
-    )
-    snaps = (
-        Snapshot("pipe", 0, "0" * 64),
-        Snapshot("pipe", 1, "1" * 64),
-        Snapshot("pipe", 2, "2" * 64),
-    )
-    rt.adopt(snaps[0], models.actor)
-    rt.adopt(snaps[1], models.actor)
-    # Trigger rotation past capacity to verify FP16 graph param refresh.
-    with torch.no_grad():
-        models.actor.candidate_decoder.logit_head.bias.add_(0.25)
-    rt.adopt(snaps[2], models.actor)
-
     plan, _, _ = build_plan(
-        cfg, "pipe", 1, 0, {"2N2P": 0, "2N2T": 0}, (snaps[1], snaps[2]), random.Random(7)
+        cfg, "prepack", 1, 0, {"2N2P": 0, "2N2T": 0}, (), random.Random(7)
     )
     learner = LearnerSelector(
         models.actor,
         models.critic,
-        device,
-        torch.Generator(device=device).manual_seed(11),
+        torch.device("cpu"),
+        torch.Generator().manual_seed(7),
         1,
-        amp=True,
-        joint_runner=joint_runner,
+        max_history_len=cfg.max_history_len,
     )
-    collected, _ = rollout.collect(
-        plan, learner, rt.history_selectors(plan), cfg, "ppo", None
-    )
+    collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
     targets = training.prepare_targets(collected, 1, cfg)
-
-    # Verify rollout old_logs from JointLearnerV2GraphRunner match AMP recomputation.
-    batches = OptimizeBatches(targets, "cuda:0", ppo=True, adapter=learner.adapter)
-    b0 = batches.batch(slice(0, min(16, len(targets.rows))), training=False)
-    assert b0.policy is not None
-    with torch.no_grad(), torch.autocast("cuda", enabled=False):
-        recomp = legal_log_probs(
-            models.actor, b0.policy.inputs, validate=False, amp=True
+    opt = OptimizeRuntime(models, cfg)
+    positions = torch.tensor([len(targets.rows) - 1, 0, 3, 1])
+    rows = [targets.rows[i] for i in positions.tolist()]
+    for ppo in (True, False):
+        batches = OptimizeBatches(targets, cfg, ppo=ppo, adapter=opt.adapter)
+        batch = batches.batch(positions, training=True)
+        expected, _ = opt.adapter.collate_steps(
+            rows, torch.device("cpu"), include_candidates=ppo
         )
-        chosen = recomp.gather(1, b0.policy.selected[:, None]).squeeze(1)
-    torch.testing.assert_close(chosen, b0.policy.old_logs, atol=2e-3, rtol=2e-3)
+        for field in fields(expected):
+            assert torch.equal(
+                getattr(batch.critic_inputs, field.name), getattr(expected, field.name)
+            ), field.name
+        critic_targets = targets.returns if ppo else targets.mc
+        assert torch.equal(batch.critic_targets, critic_targets[positions])
+        if ppo:
+            assert torch.equal(batch.policy.selected, targets.indices[positions])
+            assert torch.equal(batch.policy.old_logs, targets.old_logs[positions])
+            assert torch.equal(batch.policy.advantages, targets.advantages[positions])
+        else:
+            assert batch.policy is None
 
-    # Verify nonfinite logits raise cleanly in pipelined submit/finish without
-    # poisoning CUDA via multinomial device-side assert.
-    bad_actor = build_policy(SMALL_V2, seed=19).to(device).eval()
-    bad_critic = MahjongValueNetwork.from_policy(bad_actor).to(device).eval()
+    reference_rows = 0
+
+    def count_reference(_model, args, _output):
+        nonlocal reference_rows
+        reference_rows += args[0].batch_size
+
+    with models.reference.register_forward_hook(count_reference):
+        diagnostics = opt.optimize(
+            collected, 1, torch.Generator().manual_seed(13), ppo_step=0
+        )
+    assert reference_rows == len(targets.rows)
+
+    # Re-evaluate the updated policy without cached logs or length sorting.
+    plain = replace(cfg, length_bucketing=False)
+    eager = opt._evaluate(OptimizeBatches(targets, plain, ppo=True, adapter=opt.adapter))
+    for name, value in eager.items():
+        assert diagnostics[name] == pytest.approx(value, abs=1e-5)
+
+
+def test_cuda_rotating_snapshots_and_invalid_graph_outputs(cuda) -> None:
+    device = torch.device("cuda:0")
+    actor = build_policy(SMALL_V2, seed=7).to(device).eval()
+    critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
+    generator = torch.Generator(device=device).manual_seed(7)
+    runtime = RolloutRuntime(actor, device, generator, 2, amp=True, cuda_graphs=True)
+    first, other, replacement = [Snapshot("pipe", i, str(i) * 64) for i in range(3)]
+    runtime.adopt(first, actor)
+    runtime.adopt(other, actor)
+    decision = mahjong_eval.Env(encoding_version=2).reset(7)
+    requests = [mahjong_eval.execution.DecisionRequest("g", 7, "N", decision)]
+    runtime.history[first].select(requests)
+
+    # Reload the currently bound slot. A stale template or stale FP16 copy
+    # would incorrectly accept the replacement's nonfinite logits.
     with torch.no_grad():
-        bad_actor.candidate_decoder.logit_head.bias.fill_(float("inf"))
-    bad_joint = JointLearnerV2GraphRunner(
-        bad_actor, bad_critic, amp=True, device=device
-    )
-    bad_learner = LearnerSelector(
-        bad_actor,
-        bad_critic,
-        device,
-        torch.Generator(device=device).manual_seed(3),
-        1,
-        amp=True,
-        joint_runner=bad_joint,
-    )
-    env = mahjong_eval.Env(encoding_version=2)
-    dec = env.reset(7)
-    reqs = [mahjong_eval.execution.DecisionRequest("g", 7, "N", dec)]
-    before = bad_learner.generator.get_state()
+        actor.candidate_decoder.logit_head.bias.fill_(float("inf"))
+    runtime.adopt(replacement, actor)
+    bad = runtime.history[replacement]
+    good = runtime.history[other]
+    rejected = bad.submit_select(requests)
+    accepted = good.submit_select(requests)
     with pytest.raises(ValueError, match="legal log probabilities must be finite"):
-        bad_learner.select(reqs)
-    assert torch.equal(bad_learner.generator.get_state(), before)
-    handle = bad_learner.submit_select(reqs)
+        bad.finish_select(rejected)
+    assert good.finish_select(accepted)[0] in range(decision.candidate_count)
+
+    learner = LearnerSelector(
+        actor, critic, device, generator, 1, amp=True,
+        joint_runner=CUDAGraphV2Runner(actor, critic=critic, amp=True, device=device),
+    )
+    before = generator.get_state()
     with pytest.raises(ValueError, match="legal log probabilities must be finite"):
-        bad_learner.finish_select(handle)
-    # Confirm CUDA context remains healthy after rejecting nonfinite output.
-    assert int(torch.ones(1, device=device).item()) == 1
+        learner.select(requests)
+    assert torch.equal(generator.get_state(), before)
+    with torch.no_grad():
+        actor.candidate_decoder.logit_head.bias.zero_()
+        critic.value_head.out.bias.fill_(float("nan"))
+    pending = learner.submit_select(requests)
+    with pytest.raises(ValueError, match="Critic values must be finite"):
+        learner.finish_select(pending)

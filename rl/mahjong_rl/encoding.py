@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 
 import mahjong_eval
 import numpy as np
@@ -265,6 +265,12 @@ def _validate_v2_candidates(candidates: np.ndarray, candidate_count: int) -> Non
         raise ValueError("learner v2 candidate action kind must be a real action kind")
 
 
+def native_v2_decisions(
+    decisions: Sequence[object],
+) -> TypeGuard[Sequence[mahjong_eval.DecisionV2]]:
+    return bool(decisions) and all(type(d) is mahjong_eval.DecisionV2 for d in decisions)
+
+
 class V2Adapter:
     """RL input and batching adapter for Encoding v2."""
 
@@ -282,8 +288,8 @@ class V2Adapter:
         self.candidate_batch_capacity = candidate_batch_capacity
 
     def pad_decisions(self, decisions: Sequence[object]) -> DecisionInputsV2:
-        if decisions and all(type(d) is mahjong_eval.DecisionV2 for d in decisions):
-            histories = [self._window(d.history) for d in decisions]
+        if native_v2_decisions(decisions):
+            histories = [self.window(d.history) for d in decisions]
             return self._pad_rows(decisions, histories, include_candidates=True)
         return pad_decision_inputs_v2(
             decisions,
@@ -338,7 +344,7 @@ class V2Adapter:
             players=snapshot(decision.players),
             player_scores=snapshot(decision.player_scores),
             global_features=snapshot(decision.global_features),
-            history=snapshot(self._window(history)),
+            history=snapshot(self.window(history)),
             candidates=snapshot(decision.candidates),
             history_len=length,
             stage=decision.stage,
@@ -361,7 +367,7 @@ class V2Adapter:
         ).to(device)
         return inputs, inputs if include_candidates else None
 
-    def _window(self, history: np.ndarray) -> np.ndarray:
+    def window(self, history: np.ndarray) -> np.ndarray:
         if self.max_history_len is None or len(history) <= self.max_history_len:
             return history
         return history[len(history) - self.max_history_len :]
@@ -469,15 +475,13 @@ class PrepackedV2Table:
         offsets = counts.cumsum(axis=0) - counts
         self._spans = upload(np.column_stack((offsets, counts)))
 
-        # Index -1 selects the padding row, including for all-empty histories.
-        history_pad = np.asarray([HISTORY_PADDING_ROW], dtype=np.uint8)
+        # The final row pads every batch, including all-empty histories.
         self._history = upload(
-            np.concatenate([*(s.history for s in steps), history_pad])
+            np.concatenate([*(s.history for s in steps), _HISTORY_PAD_NP[None]])
         )
         if include_candidates:
-            candidate_pad = np.asarray([CANDIDATE_PADDING_ROW], dtype=np.uint8)
             self._candidates = upload(
-                np.concatenate([*(s.candidates for s in steps), candidate_pad])
+                np.concatenate([*(s.candidates for s in steps), _CANDIDATE_PAD_NP[None]])
             )
         else:
             # The state-only Critic needs no candidate padding during warmup.
@@ -489,30 +493,26 @@ class PrepackedV2Table:
         count: Tensor,
         max_len: int,
         capacity: int | None,
+        padding_index: int,
     ) -> tuple[Tensor, Tensor]:
         width = max(capacity or 0, max_len)
         columns = torch.arange(width, device=self.device)
         mask = columns < count[:, None]
-        return torch.where(mask, start[:, None] + columns, -1), mask
+        return torch.where(mask, start[:, None] + columns, padding_index), mask
 
     def gather(
-        self, positions: Tensor | slice
+        self, positions: Tensor
     ) -> tuple[DecisionInputsV2, Tensor, Tensor | None]:
-        """Gather a padded minibatch directly on the target device."""
-        if isinstance(positions, slice):
-            start, stop, step = positions.indices(self.size)
-            pos_cpu = torch.arange(start, stop, step, dtype=torch.int64)
-            rows: slice | np.ndarray = positions
-        else:
-            pos_cpu = positions
-            rows = positions.cpu().numpy()
-        idx = pos_cpu.to(self.device, non_blocking=True)
+        """Return inputs, device row indices and aligned flat candidate indices."""
+        rows = positions.cpu().numpy()
+        idx = positions.to(self.device, non_blocking=True)
         h_start, c_start, h_count, c_count = self._spans.index_select(0, idx).unbind(1)
         history_idx, history_mask = self._padded_indices(
             h_start,
             h_count,
             int(self.history_counts[rows].max()),
             self.history_batch_capacity,
+            len(self._history) - 1,
         )
         if self.include_candidates:
             candidate_idx, candidate_mask = self._padded_indices(
@@ -520,13 +520,14 @@ class PrepackedV2Table:
                 c_count,
                 int(self.candidate_counts[rows].max()),
                 self.candidate_batch_capacity,
+                self.total_candidates,
             )
             candidates = self._candidates[candidate_idx]
         else:
             candidate_idx = None
             candidates = self._candidates.index_select(0, idx)
             candidate_mask = torch.ones(
-                (len(pos_cpu), 1), dtype=torch.bool, device=self.device
+                (len(idx), 1), dtype=torch.bool, device=self.device
             )
         inputs = DecisionInputsV2(
             tiles=self._tiles.index_select(0, idx),

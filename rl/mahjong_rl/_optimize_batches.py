@@ -18,6 +18,7 @@ from .encoding import (
 )
 
 if TYPE_CHECKING:
+    from .config import TrainConfig
     from .training import Targets
 
 
@@ -38,112 +39,81 @@ class OptimizeBatch:
 
 
 class OptimizeBatches:
-    """Slice and pad rollout rows into encoding-agnostic minibatches.
-
-    For Encoding v2, flat rollout tables are prepacked onto the target device
-    once per iteration and gathered per minibatch on device.
-    """
+    """Keep v2 rollout data and its packed reference distribution on device."""
 
     def __init__(
         self,
         targets: Targets,
-        device: str,
+        config: TrainConfig,
         *,
         ppo: bool,
         adapter: EncodingAdapter,
     ) -> None:
         self._rows = targets.rows
-        self._device = torch.device(device)
+        self._device = torch.device(config.device)
         self._ppo = ppo
         self._adapter = adapter
-        self._ref_logs_flat: Tensor | None = None
+        self.table: PrepackedV2Table | None = None
+        self.reference_logs: Tensor | None = None
+        self.history_lengths = None
+        size = config.minibatch_size
         if isinstance(adapter, V2Adapter):
-            self._v2_table: PrepackedV2Table | None = PrepackedV2Table(
+            self.table = PrepackedV2Table(
                 cast(tuple[SnapshotV2, ...], targets.rows),
                 adapter,
                 self._device,
                 include_candidates=ppo,
             )
-            self._selected = targets.indices.to(self._device, non_blocking=True)
-            self._old_logs = targets.old_logs.to(self._device, non_blocking=True)
-            self._advantages = targets.advantages.to(self._device, non_blocking=True)
-            self._critic_targets = (
-                targets.returns if ppo else targets.mc
-            ).to(self._device, non_blocking=True)
+            if self._device.type == "cuda":
+                size = max(size, 512)
+            if config.length_bucketing:
+                self.history_lengths = self.table.history_counts
+
+        # Both no-grad passes use the same order; MC targets must follow it.
+        if self.history_lengths is not None:
+            order = torch.from_numpy(self.history_lengths.argsort(kind="stable"))
+            self.eval_mc = targets.mc.index_select(0, order)
         else:
-            self._v2_table = None
-            self._selected = targets.indices
-            self._old_logs = targets.old_logs
-            self._advantages = targets.advantages
-            self._critic_targets = targets.returns if ppo else targets.mc
+            order = torch.arange(len(self._rows))
+            self.eval_mc = targets.mc
+        self.eval_positions = order.split(size)
 
-    @property
-    def supports_precomputed_reference(self) -> bool:
-        return self._v2_table is not None and self._ppo
+        def store(tensor: Tensor) -> Tensor:
+            return tensor.to(self._device, non_blocking=True) if self.table else tensor
 
-    @property
-    def total_candidates(self) -> int:
-        assert self._v2_table is not None
-        return self._v2_table.total_candidates
+        self._critic_targets = store(targets.returns if ppo else targets.mc)
+        if ppo:
+            self._selected = store(targets.indices)
+            self._old_logs = store(targets.old_logs)
+            self._advantages = store(targets.advantages)
 
-    def set_precomputed_reference_logs(self, flat_ref_logs: Tensor | None) -> None:
-        """Attach packed reference log-probs (length ``total_candidates + 1``, last slot 0.0)."""
-        self._ref_logs_flat = flat_ref_logs
-
-    def gather_v2(
-        self, positions: Tensor | slice
-    ) -> tuple[DecisionInputsV2, Tensor, Tensor | None]:
-        assert self._v2_table is not None
-        return self._v2_table.gather(positions)
-
-    def batch(self, positions: Tensor | slice, *, training: bool) -> OptimizeBatch:
-        if self._v2_table is not None:
-            inputs, idx, candidate_idx = self._v2_table.gather(positions)
-            critic_targets = (
-                self._critic_targets.index_select(0, idx) if training else None
-            )
-            if not self._ppo:
-                return OptimizeBatch(inputs, critic_targets, None)
-            reference_logs = (
-                self._ref_logs_flat[candidate_idx]
-                if (self._ref_logs_flat is not None and candidate_idx is not None)
-                else None
-            )
-            policy = PolicyBatch(
-                inputs,
-                self._selected.index_select(0, idx),
-                self._old_logs.index_select(0, idx),
-                self._advantages.index_select(0, idx) if training else None,
-                reference_logs=reference_logs,
-            )
-            return OptimizeBatch(inputs, critic_targets, policy)
-
-        if isinstance(positions, slice):
-            rows = self._rows[positions]
+    def batch(self, positions: Tensor, *, training: bool) -> OptimizeBatch:
+        reference = None
+        if self.table is not None:
+            critic_inputs, indices, candidate_idx = self.table.gather(positions)
+            policy_inputs = critic_inputs if self._ppo else None
+            if self.reference_logs is not None:
+                assert candidate_idx is not None
+                reference = self.reference_logs[candidate_idx]
         else:
+            indices = positions
             rows = [self._rows[i] for i in positions.tolist()]
-        critic_inputs, policy_inputs = self._adapter.collate_steps(
-            rows, self._device, include_candidates=self._ppo
-        )
-        critic_targets = (
-            self._select(self._critic_targets, positions) if training else None
-        )
-        policy = (
-            PolicyBatch(
-                policy_inputs,
-                self._select(self._selected, positions),
-                self._select(self._old_logs, positions),
-                self._select(self._advantages, positions) if training else None,
+            critic_inputs, policy_inputs = self._adapter.collate_steps(
+                rows, self._device, include_candidates=self._ppo
             )
-            if policy_inputs is not None
-            else None
-        )
-        return OptimizeBatch(critic_inputs, critic_targets, policy)
 
-    def _select(self, target: Tensor, positions: Tensor | slice) -> Tensor:
-        selected = (
-            target[positions]
-            if isinstance(positions, slice)
-            else target.index_select(0, positions)
+        def select(target: Tensor) -> Tensor:
+            return target.index_select(0, indices).to(self._device)
+
+        policy = None
+        if policy_inputs is not None:
+            policy = PolicyBatch(
+                policy_inputs,
+                select(self._selected),
+                select(self._old_logs),
+                select(self._advantages) if training else None,
+                reference,
+            )
+        return OptimizeBatch(
+            critic_inputs, select(self._critic_targets) if training else None, policy
         )
-        return selected.to(self._device)

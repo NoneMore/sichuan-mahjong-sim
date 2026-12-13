@@ -224,8 +224,6 @@ class PrepackedDistillDataset:
         *,
         sort_by_history: bool = False,
     ) -> None:
-        if not samples:
-            raise ValueError("cannot prepack an empty distillation dataset")
         if sort_by_history:
             samples = sorted(samples, key=lambda s: len(s.history))
         # Teacher labels share candidate offsets. One mismatched row would shift
@@ -233,13 +231,10 @@ class PrepackedDistillDataset:
         if any(s.teacher_log_probs.shape != (s.candidate_count,) for s in samples):
             raise ValueError("expected one Teacher log-probability per candidate")
 
-        self._table = PrepackedV2Table(
-            samples, v2_adapter, device, include_candidates=True
-        )
+        self._table = PrepackedV2Table(samples, v2_adapter, device)
         self.size = self._table.size
         self.device = device
         self.history_counts = self._table.history_counts
-        self.candidate_counts = self._table.candidate_counts
         self.stages = np.asarray([s.stage for s in samples], np.int64)
         self._teacher = torch.from_numpy(
             np.concatenate(

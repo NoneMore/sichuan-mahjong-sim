@@ -15,7 +15,7 @@ from mahjong_bc.config import AnyModelConfig
 from mahjong_bc.constants import ROLE_POLICY, SPLIT_ALGORITHM
 from mahjong_bc.policy import PolicyModel
 
-from ._cuda_graphs import JointLearnerV2GraphRunner
+from ._cuda_graphs import CUDAGraphV2Runner
 from ._optimize_runtime import OptimizeRuntime
 from ._rollout_runtime import RolloutRuntime
 from .config import TrainConfig, integer
@@ -157,8 +157,8 @@ def _run_iterations(
             cuda_graphs=config.cuda_graphs,
         )
         learner_joint_runner = (
-            JointLearnerV2GraphRunner(
-                models.actor, models.critic, amp=config.amp, device=device
+            CUDAGraphV2Runner(
+                models.actor, critic=models.critic, amp=config.amp, device=device
             )
             if config.cuda_graphs
             else None

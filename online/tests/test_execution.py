@@ -497,86 +497,52 @@ def test_handle_failures_include_context_and_stop_before_stepping(operation, mes
     assert log.steps == [] and log.envs <= 1
 
 
-def test_pipelined_round_submits_all_before_finishing_and_cleans_up_on_error():
-    events: list[tuple[str, str, int]] = []
-    released: list[str] = []
+@pytest.mark.parametrize("failure", [None, "submit", "finish", "invalid"])
+def test_pipelined_round_finishes_each_submission_before_stepping(failure):
+    events = []
 
     class PipelinedSelector:
-        def __init__(self, name: str, *, fail_on: str | None = None) -> None:
-            self.name = name
-            self.fail_on = fail_on
-
         def select(self, requests):
-            return [0] * len(requests)
+            pytest.fail("expected pipelined selection")
 
         def submit_select(self, requests):
-            events.append(("submit", self.name, len(requests)))
-            if self.fail_on == "submit":
+            policy = requests[0].policy_id
+            events.append(("submit", policy))
+            if failure == "submit" and policy == "B":
                 raise RuntimeError("submit boom")
-            return (self.name, len(requests))
+            return policy
 
-        def finish_select(self, handle):
-            name, count = handle
-            released.append(name)
-            events.append(("finish", name, count))
-            if self.fail_on == "finish":
+        def finish_select(self, policy):
+            events.append(("finish", policy))
+            if failure == "finish" and policy == "A":
                 raise RuntimeError("finish boom")
-            return [0] * count
+            if failure == "invalid" and policy == "A":
+                return []
+            return [0]
 
     log = EnvLog()
-    specs = [
-        GameSpec("g0", 0, ("A", "A", "A", "A")),
-        GameSpec("g1", 1, ("B", "B", "B", "B")),
-    ]
+    specs = [GameSpec("g0", 0, ("A",) * 4), GameSpec("g1", 1, ("B",) * 4)]
     scripts = [script(0, [(0, 0, 2)]), script(1, [(0, 0, 2)])]
-    result = execute_games(
-        specs,
-        policies={"A": PipelinedSelector("A"), "B": PipelinedSelector("B")},
-        env_factory=make_env_factory(log, scripts),
-        concurrent_games=2,
-        batch_size=4,
-        diagnostics=True,
-    )
-    assert events == [
-        ("submit", "A", 1),
-        ("submit", "B", 1),
-        ("finish", "A", 1),
-        ("finish", "B", 1),
-    ]
-    assert result.diagnostics is not None
-    assert result.diagnostics.policies["A"].selector_batches == 1
-    assert result.diagnostics.policies["B"].selector_rows == 1
 
-    # Failure during second submit must still release the first pending handle.
-    events.clear()
-    released.clear()
-    log_err = EnvLog()
-    with pytest.raises(ExecutionError, match="submit boom"):
-        execute_games(
+    def run():
+        return execute_games(
             specs,
-            policies={
-                "A": PipelinedSelector("A"),
-                "B": PipelinedSelector("B", fail_on="submit"),
-            },
-            env_factory=make_env_factory(log_err, scripts),
+            policies={"A": PipelinedSelector(), "B": PipelinedSelector()},
+            env_factory=make_env_factory(log, scripts),
             concurrent_games=2,
-            batch_size=4,
+            diagnostics=True,
         )
-    assert released == ["A"]
 
-    # Failure during first finish must still release the second pending handle.
-    events.clear()
-    released.clear()
-    log_err2 = EnvLog()
-    with pytest.raises(ExecutionError, match="finish boom"):
-        execute_games(
-            specs,
-            policies={
-                "A": PipelinedSelector("A", fail_on="finish"),
-                "B": PipelinedSelector("B"),
-            },
-            env_factory=make_env_factory(log_err2, scripts),
-            concurrent_games=2,
-            batch_size=4,
-        )
-    assert released == ["A", "B"]
+    if failure:
+        message = "returned 0 indices" if failure == "invalid" else f"{failure} boom"
+        with pytest.raises(ExecutionError, match=message):
+            run()
+        assert not log.steps
+    else:
+        diagnostics = run().diagnostics
+        assert diagnostics.policies["A"].selector_batches == 1
+        assert diagnostics.policies["B"].selector_rows == 1
+    expected = [("submit", "A"), ("submit", "B"), ("finish", "A")]
+    if failure != "submit":
+        expected.append(("finish", "B"))
+    assert events == expected

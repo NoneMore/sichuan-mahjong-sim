@@ -212,8 +212,8 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
                 candidate_batch_capacity=32,
             ),
         ):
-            batches = OptimizeBatches(targets, "cpu", ppo=True, adapter=adapter)
-            batch = batches.batch(slice(0, len(sample_steps)), training=True)
+            batches = OptimizeBatches(targets, config, ppo=True, adapter=adapter)
+            batch = batches.batch(torch.arange(len(sample_steps)), training=True)
             assert batch.policy is not None
             if adapter.history_batch_capacity is not None:
                 assert (
@@ -241,7 +241,7 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
         # Before any update, OptimizeRuntime._evaluate must see zero clipping and ~0 old/new KL.
         opt = OptimizeRuntime(models, config)
         eval_metrics = opt._evaluate(
-            targets, OptimizeBatches(targets, "cpu", ppo=True, adapter=opt.adapter)
+            OptimizeBatches(targets, config, ppo=True, adapter=opt.adapter)
         )
         assert eval_metrics["clipping_fraction"] == 0.0
         assert eval_metrics["approx_old_new_kl"] == pytest.approx(0.0, abs=1e-6)
