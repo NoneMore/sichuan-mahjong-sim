@@ -71,18 +71,30 @@ def shuffled_minibatches(
     if history_lengths is None or rows <= size:
         return order.split(size)
 
-    # Randomize ties before sorting. Vary which quantile contributes the short
-    # batch so the longest games don't systematically get a larger SGD weight.
+    # Randomize ties before sorting, then align quantile boundaries to full
+    # minibatch sizes so no batch crosses a bucket seam. Place the single
+    # remainder tail in a random quantile so long games are not biased.
     indices = order.tolist()
     indices.sort(key=history_lengths.__getitem__)
-    buckets = torch.tensor_split(
-        torch.tensor(indices), min(3, (rows + size - 1) // size)
+    ordered = torch.tensor(indices, dtype=torch.int64)
+    full_batches, remainder = divmod(rows, size)
+    bucket_count = min(3, max(1, full_batches))
+    base, extra = divmod(full_batches, bucket_count)
+    tail_bucket = (
+        int(torch.randint(bucket_count, (1,), generator=generator).item())
+        if remainder > 0
+        else -1
     )
-    shuffled = [
-        bucket[torch.randperm(len(bucket), generator=generator)] for bucket in buckets
-    ]
-    bucket_order = torch.randperm(len(buckets), generator=generator).tolist()
-    batches = torch.cat([shuffled[i] for i in bucket_order]).split(size)
+    batches: list[Tensor] = []
+    cursor = 0
+    for index in range(bucket_count):
+        count = (base + (1 if index < extra else 0)) * size + (
+            remainder if index == tail_bucket else 0
+        )
+        bucket = ordered[cursor : cursor + count]
+        cursor += count
+        perm = bucket[torch.randperm(len(bucket), generator=generator)]
+        batches.extend(perm.split(size))
     return [
         batches[i] for i in torch.randperm(len(batches), generator=generator).tolist()
     ]
@@ -156,6 +168,24 @@ class V1Adapter:
         self.candidate_batch_capacity = candidate_batch_capacity
 
     def pad_decisions(self, decisions: Sequence[object]) -> DecisionInputs:
+        if (
+            decisions
+            and (
+                self.candidate_batch_capacity is None
+                or (
+                    type(self.candidate_batch_capacity) is int
+                    and self.candidate_batch_capacity >= 1
+                )
+            )
+            and all(type(d) is mahjong_eval.Decision for d in decisions)
+        ):
+            states = torch.from_numpy(np.stack([d.state for d in decisions]))
+            candidates, mask = _pad_steps(
+                [d.candidate_features for d in decisions],
+                _V1_CANDIDATE_PAD,
+                self.candidate_batch_capacity,
+            )
+            return DecisionInputs(states=states, candidates=candidates, mask=mask)
         for decision in decisions:
             version = getattr(decision, "encoding_version", ENCODING_VERSION)
             if version != ENCODING_VERSION:

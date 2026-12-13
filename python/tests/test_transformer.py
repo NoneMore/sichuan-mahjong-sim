@@ -251,3 +251,45 @@ def test_cuda_fp16_and_sdpa_compatibility(snapshots):
         values = MahjongValueNetwork.from_policy(policy).eval()(batch)
         assert torch.isfinite(values).all()
         assert torch.isfinite(policy(batch)[batch.mask]).all()
+
+
+def test_rmsnorm_qkv_and_nonpersistent_buffers_parity():
+    from mahjong_bc.transformer import MultiHeadAttention, RMSNorm
+
+    # Index and scale helper buffers must not leak into saved state_dicts.
+    policy = build_policy(SMALL, seed=11)
+    assert set(policy.state_dict().keys()) == {
+        name for name, _ in policy.named_parameters()
+    }
+
+    # Fused RMSNorm matches the explicit FP32 reference formula and gradients.
+    norm = RMSNorm(32, eps=1e-6)
+    with torch.no_grad():
+        norm.weight.uniform_(0.5, 1.5)
+    x_ref = torch.randn(4, 17, 32, requires_grad=True)
+    x_opt = x_ref.detach().clone().requires_grad_(True)
+    y_opt = norm(x_opt)
+    x_fp32 = x_ref.float()
+    y_ref = (
+        x_fp32 * torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + norm.eps)
+    ).to(dtype=x_ref.dtype) * norm.weight.to(dtype=x_ref.dtype)
+    torch.testing.assert_close(y_opt, y_ref, atol=1e-6, rtol=1e-6)
+    g_opt = torch.autograd.grad(y_opt.square().mean(), (x_opt, norm.weight))
+    g_ref = torch.autograd.grad(y_ref.square().mean(), (x_ref, norm.weight))
+    for a, b in zip(g_opt, g_ref, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)
+
+    # Fused self-attention QKV matches separate q/k/v projections and gradients.
+    attn = MultiHeadAttention(32, heads=4, dropout=0.0)
+    h_self = torch.randn(3, 11, 32, requires_grad=True)
+    h_cross = h_self.detach().clone().requires_grad_(True)
+    key_mask = torch.ones(3, 11, dtype=torch.bool)
+    key_mask[0, -2:] = False
+    out_fused = attn(h_self, h_self, key_mask=key_mask)
+    out_sep = attn(h_cross, h_cross.clone(), key_mask=key_mask)
+    torch.testing.assert_close(out_fused, out_sep, atol=1e-6, rtol=1e-6)
+    params = (attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight, attn.out_proj.weight)
+    grads_fused = torch.autograd.grad(out_fused.square().mean(), (h_self, *params))
+    grads_sep = torch.autograd.grad(out_sep.square().mean(), (h_cross, *params))
+    for a, b in zip(grads_fused, grads_sep, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-6)

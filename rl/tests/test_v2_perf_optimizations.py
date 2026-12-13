@@ -11,10 +11,12 @@ import mahjong_eval
 import pytest
 import torch
 from mahjong_bc import (
+    DataError,
     MahjongValueNetwork,
     TransformerConfig,
     build_policy,
     load_policy_checkpoint,
+    pad_decision_inputs,
     pad_decision_inputs_v2,
 )
 from mahjong_rl import profiling, rollout, run, training
@@ -31,9 +33,13 @@ from mahjong_rl.distill import (
     evaluate_student,
     train_distill_epochs,
 )
-from mahjong_rl.distill_collect import collect_paired_dataset
+from mahjong_rl.distill_collect import (
+    PrepackedDistillDataset,
+    collate_distill_batch,
+    collect_paired_dataset,
+)
 from mahjong_rl.distill_config import DistillConfig
-from mahjong_rl.encoding import V2Adapter, shuffled_minibatches
+from mahjong_rl.encoding import V1Adapter, V2Adapter, shuffled_minibatches
 from mahjong_rl.model import FiniteChecks, critic_values, legal_log_probs
 from mahjong_rl.planning import Snapshot, build_plan
 from mahjong_rl.recovery import Models, read_commit, validate_optimizer
@@ -90,7 +96,77 @@ def test_fast_native_v2_padding_matches_reference_bit_for_bit() -> None:
             assert torch.equal(getattr(fast, f.name), getattr(ref, f.name)), f.name
 
 
-@pytest.mark.parametrize("rows", [16, 17, 48])
+def test_fast_native_v1_padding_matches_reference_bit_for_bit() -> None:
+    env = mahjong_eval.Env(encoding_version=1)
+    d = env.reset(7)
+    decisions = []
+    while not isinstance(d, mahjong_eval.Terminal) and len(decisions) < 32:
+        decisions.append(d)
+        d = env.step(d.decision_id, 0)
+    assert len(decisions) >= 10
+
+    for subset, c_cap in [
+        (decisions[:1], None),
+        (decisions[:16], None),
+        (decisions[:24], 40),
+    ]:
+        fast = V1Adapter(candidate_batch_capacity=c_cap).pad_decisions(subset)
+        ref = pad_decision_inputs(subset, candidate_capacity=c_cap)
+        for f in fields(ref):
+            assert torch.equal(getattr(fast, f.name), getattr(ref, f.name)), f.name
+
+    with pytest.raises(DataError, match="empty"):
+        V1Adapter().pad_decisions([])
+    with pytest.raises(DataError, match="candidate_capacity"):
+        V1Adapter(candidate_batch_capacity=0).pad_decisions(decisions[:2])
+
+
+def test_prepacked_distill_dataset_matches_collate_bit_for_bit(
+    bc_checkpoint: Path,
+) -> None:
+    teacher = load_policy_checkpoint(bc_checkpoint).model.eval().requires_grad_(False)
+    ds = collect_paired_dataset(
+        teacher,
+        torch.device("cpu"),
+        torch.Generator().manual_seed(7),
+        split="train",
+        seed_cursor=0,
+        num_games=2,
+        concurrent_games=2,
+        batch_size=16,
+        decision_limit=mahjong_eval.DEFAULT_DECISION_LIMIT,
+    )
+    opening_indices = [i for i, s in enumerate(ds.samples) if len(s.history) == 0]
+    assert opening_indices
+
+    devices = [torch.device("cpu")]
+    if torch.cuda.is_available():
+        devices.append(torch.device("cuda:0"))
+    for device in devices:
+        for h_cap, c_cap in [(None, None), (64, 32)]:
+            adapter = V2Adapter(
+                history_batch_capacity=h_cap, candidate_batch_capacity=c_cap
+            )
+            prepacked = PrepackedDistillDataset(ds.samples, adapter, device)
+            for idx_list in (
+                opening_indices[:4],  # All H=0 opening decisions
+                [0, 5, len(ds.samples) - 1, 2],  # Mixed H and C
+            ):
+                positions = torch.tensor(idx_list, dtype=torch.int64)
+                got_inp, got_tlogs, got_stages = prepacked.batch(positions)
+                ref_inp, ref_tlogs, ref_stages = collate_distill_batch(
+                    [ds.samples[i] for i in idx_list], adapter, device
+                )
+                for f in fields(ref_inp):
+                    assert torch.equal(
+                        getattr(got_inp, f.name).cpu(),
+                        getattr(ref_inp, f.name).cpu(),
+                    ), f.name
+                assert torch.equal(got_tlogs.cpu(), ref_tlogs.cpu())
+                assert (got_stages == ref_stages).all()
+
+
+@pytest.mark.parametrize("rows", [5, 16, 17, 48, 50])
 def test_bucketing_preserves_samples_and_update_sizes(rows):
     batches = shuffled_minibatches(
         rows, 4, torch.Generator().manual_seed(42), history_lengths=range(rows)
@@ -100,6 +176,10 @@ def test_bucketing_preserves_samples_and_update_sizes(rows):
     if rows == 48:
         # The three quantiles each span four full batches in this case.
         assert all(len(set((batch // 16).tolist())) == 1 for batch in batches)
+    if rows == 50:
+        # Aligned boundaries prevent any batch from crossing between low and high quantiles.
+        for batch in batches:
+            assert int(batch.max() - batch.min()) < 20
 
 
 def test_zero_kl_skips_reference_and_preserves_policy_gradient():
