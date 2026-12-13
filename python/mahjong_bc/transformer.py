@@ -97,19 +97,37 @@ def can_use_packed_attention(
     device: torch.device, config: TransformerConfig, dtype: torch.dtype
 ) -> bool:
     """Check CUTLASS support before selecting a layout, never during capture."""
-    # Older PyTorch builds have incompatible SDPAParams or ATen signatures.
     if (
         device.type != "cuda"
         or torch.version.cuda is None
-        or torch.__version__ < "2.5"
-        or not hasattr(torch.ops.aten, "_efficient_attention_forward")
-        or not hasattr(torch.ops.aten, "_efficient_attention_backward")
+        or torch.are_deterministic_algorithms_enabled()
+        or not torch.backends.cuda.mem_efficient_sdp_enabled()
     ):
         return False
-    # CUDA availability alone doesn't imply a kernel for this head alignment.
-    q = torch.empty(1, config.heads, 2, config.head_dim, device=device, dtype=dtype)
-    params = torch.backends.cuda.SDPAParams(q, q, q, None, 0.0, False, False)
-    return torch.backends.cuda.can_use_efficient_attention(params)
+    # A dense SDPA capability check doesn't cover the private varlen ABI or
+    # backward dispatch. Exercise both once at runtime construction, without RNG.
+    with (
+        torch.inference_mode(False),
+        torch.enable_grad(),
+        torch.autocast("cuda", enabled=False),
+    ):
+        qkv = torch.zeros(
+            (1, 3, 3, config.heads, config.head_dim),
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        cu = torch.tensor([0, 1, 3], device=device, dtype=torch.int32)
+        try:
+            layout = _PackedAttention(cu, cu, 2, 2)
+            _VarlenEfficientAttention.apply(*qkv.detach().unbind(2), layout)
+            out = _VarlenEfficientAttention.apply(*qkv.unbind(2), layout)
+            torch.autograd.grad(out.sum(), qkv)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -1167,10 +1185,9 @@ class MahjongTransformerPolicy(nn.Module):
             )
             batch_size = inputs.batch_size
             slots = batch_size * inputs.max_seqlen_c
-            # Reserve one trailing sink slot so padded tail candidates in static
-            # packed CUDA graphs can scatter without touching real logits.
+            # Graph tails get distinct scratch slots, never duplicate writes.
             out = torch.zeros(
-                (slots + 1,),
+                (slots + flat_logits.numel(),),
                 device=flat_logits.device,
                 dtype=flat_logits.dtype,
             )

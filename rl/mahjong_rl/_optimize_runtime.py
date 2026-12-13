@@ -39,7 +39,8 @@ class OptimizeRuntime:
         )
 
         self.packed = (
-            isinstance(self.adapter, V2Adapter)
+            config.packed_attention
+            and isinstance(self.adapter, V2Adapter)
             and config.history_batch_capacity is None
             and config.candidate_batch_capacity is None
             and can_use_packed_attention(

@@ -140,9 +140,13 @@ The rollout path uses explicit CUDA graphs, not `torch.compile`.
   graphs use FP16 copies, refreshed once per learner rollout. Historical
   snapshots share a template; external opponents can have different architectures.
   Oversized batches and new shapes during Kineto tracing run eagerly.
-- **Packed execution**: without explicit batch capacities, PPO uses variable-length
-  CUTLASS attention on supported NVIDIA CUDA builds (PyTorch 2.5+ with a compatible
-  head dimension). Otherwise it keeps the padded path, as does distillation.
+- **Packed execution**: set `"packed_attention":false` in TrainConfig to disable it
+  for both rollout graphs and Optimize. The default permits it without explicit
+  batch capacities on NVIDIA CUDA. Each runner probes private ATen varlen
+  inference, training and backward before capture. An incompatible probe or
+  PyTorch deterministic mode selects padded execution, as does distillation.
+  Set deterministic mode before construction; a probe is not a guarantee for
+  every shape. Runtime failures after selection are not silently retried.
   Optimization packs valid events and candidates exactly; graph replay uses
   buckets of total counts. PPO log probabilities still align with each row's
   original candidate slots.
@@ -209,54 +213,85 @@ optimized implementation, not subsequent review changes. They use the distilled 
 filling all 8 pool slots), `AMP + Length Bucketing + CUDA Graphs`, `B=256`,
 `epochs=2`, seed 7, `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`.
 
-### Hardware Peaks & Roofline Context (RTX 2070 Mobile, 115 W, TU106, SM 7.5)
+### Historical comparison (not isolated kernel effects)
 
-- **Sustained clocks under load**: `1,875–1,905 MHz` SM, `5,500 MHz` GDDR6
-  (`11 Gbps`, 256-bit bus → `352 GB/s` theoretical; **`301.5 GB/s`** measured
-  256 MiB D2D copy).
-- **Compute peaks**:
-  - Theoretical FP16 Tensor Core (FP32 accumulate, 512 FLOPs/SM/clk × 36 SMs @ 1,875 MHz): **`34.56 TFLOPS`** (FP16-accum architectural peak: `69.12 TFLOPS`).
-  - Measured achievable dense FP16 GEMM (`4096³`, FP32 accum, 115 W cap): **`26.68 TFLOPS`** (`6.00 TFLOPS` in FP32).
-  - Measured model-shape FP16 GEMMs (`d_model=96`, `M=21,760`): `22.9 TFLOPS` (`w_gate_up`), `16.6–16.8 TFLOPS` (`w_down`, `QKV`), `10.4 TFLOPS` (`out_proj`).
-- **Roofline ridge point**: `88.5 FLOPs/byte` achievable (`98.2 FLOPs/byte` theoretical). All `d_model=96` FP16 GEMMs have arithmetic intensity `48–81 FLOPs/byte`, placing the Small Transformer strictly in the **memory-bandwidth and kernel-launch-bound** regime.
-- **MFU accounting**: Effective FLOPs are computed from actual valid `(H_i, C_i)` per row using the fixed canonical baseline model math (`2*MACs` for all Linear/MatMul/SDPA ops, `3×` forward for train, `1×` forward for inference/eval/ref), so eliminating padding or Critic final-layer redundancy never deflates the fixed workload denominator. Hardware counters (`ncu`/`nsys`) are not installed on this Windows host; the benchmark reports the union of kernel, copy and memset intervals inside `rl.iteration`.
+| Metric | KL 0 baseline → optimized | KL 0.02 baseline → optimized |
+| --- | ---: | ---: |
+| Fixed-rollout Optimize median (s) | 3.655 → 2.368 | 3.458 → 2.502 |
+| Full-pool iteration mean (s) | 5.734 → 4.302 | 5.504 → 4.184 |
+| Rollout mean (s) | 1.669 → 1.080 | 1.558 → 1.064 |
+| Optimize mean (s) | 3.873 → 2.973 | 3.750 → 2.906 |
+| Peak allocated (MiB) | 1,454.6 → 1,106.2 | 1,395.5 → 1,085.7 |
 
-### Before vs After (Baseline `04a8f27` vs Optimized, Unprofiled Steady-State)
+The E2E series used three baseline and five optimized iterations. Multiple
+changes landed together. Neither the timings nor Kineto's union of kernel,
+copy and memset intervals establishes a bandwidth bottleneck, occupancy or
+per-kernel speedup. No hardware counters were collected.
 
-| Metric | Baseline `04a8f27` (`kl=0.0`) | **Optimized (`kl=0.0`)** | Baseline `04a8f27` (`kl=0.02`) | **Optimized (`kl=0.02`)** |
-| --- | ---: | ---: | ---: | ---: |
-| Fixed-rollout Optimize median (s, paired) | 3.655 | **2.368 (1.54×)** | 3.458 | **2.502 (1.38×)** |
-| Fixed-rollout Optimize rows/s | 1,190.6 | **1,837.5** | 1,285.3 | **1,776.7** |
-| Fixed-rollout Optimize Eff TFLOPS / MFU (theo / ach) | 2.11 / 6.12% / 7.92% | **3.26 / 9.44% / 12.23%** | 2.32 / 6.70% / 8.68% | **3.20 / 9.27% / 12.00%** |
-| Fixed-rollout Optimize Peak Alloc (MiB) | 1,159.4 | **767.7 (-33.8%)** | 1,136.2 | **771.7 (-32.1%)** |
-| E2E 8-Snap PPO steady iter mean (s, `n=5` opt / `n=3` base) | 5.734 | **4.302** (`3.826` cool) | 5.504 | **4.184** (`3.725` cool) |
-| E2E Throughput (games/s) | 22.32 | **29.75** (`33.46` cool) | 23.26 | **30.59** (`34.36` cool) |
-| E2E Throughput (rows/s) | 786.4 | **1,061.4** (`1,188.5` cool) | 803.1 | **1,062.5** (`1,175.9` cool) |
-| Rollout mean (s / games/s) | 1.669 / 76.7 | **1.080 / 118.5 (1.55×)** | 1.558 / 82.2 | **1.064 / 120.3 (1.46×)** |
-| Optimize E2E mean (s / rows/s) | 3.873 / 1,164 | **2.973 / 1,536 (1.30×)** | 3.750 / 1,179 | **2.906 / 1,530 (1.29×)** |
-| Commit / Publish / Other (s) | 0.193 | **0.249** | 0.196 | **0.214** |
-| One-time warmup iter (graph capture, s) | 6.723 | **5.134** | 6.679 | **5.235** |
-| E2E Eff TFLOPS / MFU (theo 34.56 / ach 26.68) | 1.53 / 4.4% / 5.7% | **2.15 / 6.23% / 8.08%** | 1.40 / 4.1% / 5.3% | **2.19 / 6.35% / 8.22%** |
-| Padding Fill: Rollout Learner (`H` / `C`) | 34.1% / 26.2% | **76.8% / 64.5%** | 33.6% / 26.5% | **75.1% / 65.1%** |
-| Padding Fill: Optimize (`H` / `C`) | 64.6% / 27.2% | **100.0% / 100.0%** | 61.5% / 28.5% | **100.0% / 100.0%** |
-| Kineto GPU Busy (ms) / Kernel Count | 4,382 / 251,037 | **2,549 (-41.8%) / 166,318** | 4,772 / 242,486 | **2,409 (-49.5%) / 161,237** |
-| E2E Peak Alloc VRAM (MiB) | 1,454.6 | **1,106.2 (-24.0%)** | 1,395.5 | **1,085.7 (-22.2%)** |
+### Reproducing the review
 
-### Cumulative Paired Ablation Summary & Falsified Hypotheses
+For each KL coefficient, use the Tier 3 PPO command above with a fresh work
+folder, `--ppo-iters 12` and **without** `--with-profile --trace`. Set
+`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`. The initial student SHA-256 was
+`0ca583579e0169197ddda2e6749811bb1a7a5cf23001b7817311406442084d01`.
+The review compares the mean of PPO iterations 8–12 (full pool) against
+`35cceab` on the same machine, flagging increases above 10%. These short,
+sequential runs include thermal and workload variation, not confidence bounds.
 
-- **Kept optimizations** (cumulative on fixed-rollout Optimize `kl=0.0` / `kl=0.02`, plus E2E rollout gains):
-  1. **Native FP16 `RMSNorm` under CUDA AMP**: `3.655s → 3.100s` (`kl=0.0`), `3.458s → 3.244s` (`kl=0.02`), `-125 MiB` VRAM. Eliminated FP16↔FP32 activation casts and `ToCopyBackward0`.
-  2. **Critic Pooled-Only Final Layer + Cross-Attention KV Fusion + Cached Sinusoidal Temporal Basis**: cuts ~14% of Critic GPU work and eliminates sinusoidal recomputation (masked in CPU-bound eager Optimize until packed execution, full GPU benefit realized in CUDA graphs and packed passes).
-  3. **Packed Unpadded Execution via Varlen CUTLASS FMHA** (`Optimize`): `3.099s → 2.417s` (`kl=0.0`), `3.313s → 2.556s` (`kl=0.02`), `-390 MiB` VRAM, `100%` history & candidate fill, zero attention `transpose`/`contiguous` copies.
-  4. **Unified FP32 Embedding Lookups** (34 → 5 lookups/fwd): `2.417s → 2.281s` (`kl=0.0`), `2.556s → 2.480s` (`kl=0.02`), collapsing ~15k CUB radix-sort backward kernels/iter with zero precision loss.
-  5. **No-grad Pre-projected Temporal Lookup + Packed Eval/Ref `B=1024`**: `2.480s → 2.409s` (`kl=0.02`).
-  6. **Contiguous `(b, 2)` Pinned Readback + Learner FP16 Graph Template + Packed Varlen Rollout CUDA Graphs**: cuts Rollout from `1.67s → 1.03–1.08s` (`kl=0.0`) and `1.56s → 0.94–1.06s` (`kl=0.02`), lifting Rollout learner fill from `34%/26% → 76%/65%` and cutting Rollout GPU busy by `-47%`.
-- **Falsified / rejected hypotheses** (reverted after paired ablation):
-  - *Train-time pre-projected temporal table* (`F.embedding` on `requires_grad=True` projected table): added 2 CUB radix-sort backward calls (`3.091s → 3.137s`). Kept only under `not torch.is_grad_enabled()`.
-  - *`F.embedding_bag` pre-projected history encoder*: L2 atomic contention on shared padding tokens during backward (`1.01×` neutral).
-  - *Pinned-event async `FiniteChecks` & per-table pinned H2D ring*: Windows WDDM `cudaHostAlloc` / `cudaEventSynchronize` latency regressed Optimize (`2.417s → 2.660s`).
-  - *`torch.jit.script` SwiGLU fusion*: `1.42×` faster on fixed shapes, but regressed `+316 ms` (`+295 MiB` VRAM) on dynamic packed shapes due to TorchScript profiling/guard overhead.
-  - *Dedicated per-slot CUDA graph runners for 8 rotating snapshots*: eliminated `118 ms` of `_foreach_copy_` switching in isolation, but caused 8× more bucket recaptures and regressed E2E rollout (`1.03s → 1.16s`) and warmup (`+0.5–0.9s`).
+For the fixed-rollout check we used the two **trained** `35cceab` runs above
+(one Critic warmup, twelve PPO iterations; PyTorch 2.14.1+cu126). Run the
+following from the reviewed tree on each local run folder:
+
+```sh
+python scripts/check_ppo_amp.py runs/bench-ppo/ppo-unprofiled --games 32 --repeats 3
+```
+
+This reads model, optimizer and scaler tensors for analysis, **not** a
+cross-revision resume. Each KL uses its own checkpoint and new 4N rollout
+(seed 7, 32 concurrent games). The packed and padded trials within each KL
+reuse identical rows, weights and shuffle order. Timings are synchronized
+Optimize medians after one untimed run per layout, alternating order. They
+include the different evaluation/reference batch caps, not just Attention.
+
+| Fixed rollout | KL 0 | KL 0.02 |
+| --- | ---: | ---: |
+| Eligible rows | 1,550 | 1,544 |
+| Pre-update ratio range | 0.98992–1.01663 | 0.98809–1.01379 |
+| Outside [0.8, 1.2] | 0 | 0 |
+| Max absolute selected log-prob / value error | 0.01649 / 0.000977 | 0.01370 / 0.000611 |
+| Skipped Actor / Critic steps of 14 each (both layouts) | 0 / 0 | 1 / 0 |
+| Optimize s (padded → packed) | 1.092 → 0.846 | 1.111 → 0.860 |
+| Canonical TFLOP per Optimize | 2.856 | 2.902 |
+| Optimize MFU (padded → packed) | 7.57% → 9.76% | 7.56% → 9.76% |
+
+Every chosen action and value was recomputed with gradients enabled before
+updates. On identical minibatches, p99 absolute chosen log-prob differences
+(KL 0 / 0.02) were:
+
+- FP16 graph template vs FP32 weights under AMP, both no-grad: 0.00511 / 0.00543.
+- No-grad split temporal projection vs training projection: 0.00461 / 0.00531.
+- Native vs promoted FP32 RMSNorm during recomputation: 0.00799 / 0.00708.
+  Both production paths use native RMSNorm; this is sensitivity, not a mismatch.
+- Packed vs padded training layout: 0.00062 / 0.00065. Substituting only
+  masked SDPA on padded Q/K/V while keeping packed projections gave zero
+  observed difference in both selected log-probs and values.
+- FP16 template rebatched vs captured behavior: 0.00323 / 0.00356.
+
+These contrasts are not additive. Across both KL settings, packed vs padded
+first-minibatch gradients (scaled backward, then unscaled) had cosine >0.99999
+and maximum absolute component difference 0.000245. After two epochs, parameter
+**deltas** had cosine >0.99996 and max component differences up to 0.000375
+(Actor) and 0.000053 (Critic). Skip counts use attempts minus AdamW step
+increments, not zero gradient norms. This is not bitwise replay, evidence of
+long-run convergence or validation of other GPUs, ABIs or BF16.
+
+**MFU** here means canonical valid-row FLOPs divided by elapsed seconds and
+one fixed RTX 2070 FP16/FP32-accumulation reference (34.56 TFLOP/s at 1,875 MHz).
+Count two FLOPs per linear or attention MAC, full Critic and temporal projections,
+three forwards per training pass, one Actor and Critic evaluation and one
+reference forward even at zero KL. Exclude padding, embeddings, elementwise
+ops and optimizer math. This is a model-work estimate, not executed instructions.
+No E2E MFU is inferred from learner rows alone; opponent work is not covered.
 
 ## Example configuration fragments
 

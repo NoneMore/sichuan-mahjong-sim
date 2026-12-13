@@ -274,6 +274,10 @@ def test_bucketed_evaluation_matches_unbucketed_metrics(bc_checkpoint: Path) -> 
 def test_config_rejects_invalid_v1_and_cpu_perf_options(
     tmp_path: Path, bc_checkpoint: Path
 ) -> None:
+    cfg = TrainConfig(device="cpu", packed_attention=False)
+    assert TrainConfig.from_dict(cfg.to_dict()).packed_attention is False
+    with pytest.raises(ValueError, match="packed_attention"):
+        replace(cfg, packed_attention=1)
     with pytest.raises(ValueError, match="CUDA"):
         TrainConfig(device="cpu", amp=True)
     with pytest.raises(ValueError, match="CUDA"):
@@ -695,9 +699,9 @@ def test_cuda_packed_optimize_matches_padded_updates_and_diagnostics(cuda) -> No
     opt_pack = OptimizeRuntime(models_pack, cfg)
     if not opt_pack.packed:
         pytest.skip("requires CUTLASS variable-length attention")
-    # Setting explicit capacities forces the padded gather path on CUDA.
-    cfg_pad = replace(cfg, history_batch_capacity=1, candidate_batch_capacity=1)
+    cfg_pad = replace(cfg, packed_attention=False)
     opt_pad = OptimizeRuntime(models_pad, cfg_pad)
+    assert not opt_pad.packed
 
     diag_pack = opt_pack.optimize(
         collected, 1, torch.Generator().manual_seed(13), ppo_step=0
@@ -771,10 +775,23 @@ def test_cuda_packed_forward_gradients_and_partial_graph_replay(cuda) -> None:
                 torch.testing.assert_close(a, b, atol=1e-4, rtol=1e-4)
 
     # Reuse a partial bucket with a different ordering and empty opening history.
-    for subset in ([opening], decisions, decisions[::-1]):
+    if not runner._supports_packed:
+        pytest.skip("requires FP16 varlen attention")
+    for subset in ([opening], decisions, decisions[::-1], decisions[:5]):
         pending = runner.submit(subset, adapter, gen, pipelined=True)
         assert pending is not None
         indices, pair = pending.finish()
+        staged = pending.staging.inputs
+        slots = staged.candidate_slot_indices
+        assert slots.unique().numel() == slots.numel()
+        end = int(staged.cu_seqlens_c[-1])
+        assert (slots[end:] >= staged.mask.numel()).all()
+        used = sum(len(d.history) for d in subset)
+        assert not staged.history_pos[used:].any()
+        assert not staged.history_recency[used:].any()
+        assert not staged.history_lengths[len(subset) :].any()
+        assert not staged.tiles[len(subset) :].any()
+        assert not staged.global_features[len(subset) :].any()
         assert pair is not None
         log_probs, values = pair
         inp = adapter.pad_decisions(subset).to(device)
@@ -789,3 +806,35 @@ def test_cuda_packed_forward_gradients_and_partial_graph_replay(cuda) -> None:
         torch.testing.assert_close(
             torch.tensor(values, device=device), ref_vals, atol=3e-3, rtol=3e-3
         )
+
+
+@pytest.mark.parametrize(
+    "op", ["_efficient_attention_forward", "_efficient_attention_backward"]
+)
+def test_varlen_incompatible_abi_falls_back(cuda, monkeypatch, op):
+    device = torch.device("cuda:0")
+    cfg = TrainConfig(device=str(device), amp=True)
+    models = Models.create(build_policy(SMALL_V2, seed=7), cfg)
+
+    def incompatible(*args):
+        raise TypeError("incompatible ABI")
+
+    monkeypatch.setattr(torch.ops.aten, op, incompatible, raising=False)
+    assert not OptimizeRuntime(models, cfg).packed
+    runner = CUDAGraphV2Runner(models.actor, amp=True, device=device)
+    assert not runner._supports_packed
+    d = mahjong_eval.Env(encoding_version=2).reset(7)
+    pending = runner.submit(
+        [d], V2Adapter(), torch.Generator(device=device), pipelined=True
+    )
+    assert pending is not None
+    assert pending.finish()[0][0] in range(d.candidate_count)
+
+
+def test_packed_opt_out_and_deterministic_mode(cuda):
+    device = torch.device("cuda:0")
+    actor = build_policy(SMALL_V2, seed=7).to(device)
+    runner = CUDAGraphV2Runner(actor, amp=True, device=device, packed_attention=False)
+    assert not runner._supports_packed
+    torch.use_deterministic_algorithms(True)
+    assert not can_use_packed_attention(device, SMALL_V2, torch.float16)

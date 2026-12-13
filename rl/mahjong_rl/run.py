@@ -155,10 +155,15 @@ def _run_iterations(
             candidate_batch_capacity=config.candidate_batch_capacity,
             amp=config.amp,
             cuda_graphs=config.cuda_graphs,
+            packed_attention=config.packed_attention,
         )
         learner_joint_runner = (
             CUDAGraphV2Runner(
-                models.actor, critic=models.critic, amp=config.amp, device=device
+                models.actor,
+                critic=models.critic,
+                amp=config.amp,
+                device=device,
+                packed_attention=config.packed_attention,
             )
             if config.cuda_graphs
             else None

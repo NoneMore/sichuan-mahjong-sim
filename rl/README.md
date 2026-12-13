@@ -106,6 +106,7 @@ below:
 | `amp` | `false` | CUDA FP16 mixed precision with `GradScaler` (keeps probabilities, losses, and trainable weights in FP32) |
 | `length_bucketing` | `false` | Group Encoding v2 minibatches by history length without changing the configured window |
 | `cuda_graphs` | `false` | Bucketed static-shape CUDA Graph inference during Encoding v2 rollout (CUDA only) |
+| `packed_attention` | `true` | Allow v2 CUDA varlen attention in PPO and rollout graphs. Set `false` for padded execution without changing batch capacities. |
 
 ## Recovery and diagnostics
 
@@ -119,7 +120,10 @@ Resume uses these copies, not the original checkpoint paths.
 `resume` checks the resolved configuration, device, source identity, active
 snapshots, history boundary, and cursors before discarding any uncommitted tail.
 Keep the original runtime to resume after Python or native source changes.
-Dependency and hardware details are recorded but need not match.
+Dependency and hardware details are recorded but need not match. Graphs,
+FP16 templates and kernel support probes are rebuilt, not serialized. Keep
+PyTorch, GPU and deterministic settings fixed for comparisons; recovery does
+not promise bitwise CUDA replay across kernels or environments.
 `mahjong-rl verify-history --run-dir runs/rl` checks the entire committed
 diagnostics chain and every game shard.
 

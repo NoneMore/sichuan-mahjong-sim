@@ -164,6 +164,7 @@ class TrainConfig:
     amp: bool = False
     length_bucketing: bool = False
     cuda_graphs: bool = False
+    packed_attention: bool = True
 
     def __post_init__(self) -> None:
         for name in ("run_seed", "train_seed_start"):
@@ -247,7 +248,7 @@ class TrainConfig:
             raise ValueError("gradient norm limits and huber_delta must be positive")
 
         object.__setattr__(self, "device", training_device(self.device))
-        for name in ("amp", "length_bucketing", "cuda_graphs"):
+        for name in ("amp", "length_bucketing", "cuda_graphs", "packed_attention"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
         if (self.amp or self.cuda_graphs) and not self.device.startswith("cuda:"):

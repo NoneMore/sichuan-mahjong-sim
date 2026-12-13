@@ -171,18 +171,27 @@ class _Staging:
             inputs.history_recency.numpy()[:h_off] = recency
             inputs.history_indices.numpy()[:h_off] = h_idx
             # Tail tokens are outside all attention spans; keep their writes
-            # disjoint from real tokens and send surplus logits to the sink.
+            # disjoint from real tokens. Clear stale features on bucket reuse.
+            tiles[b:] = 0
+            players[b:] = 0
+            scores[b:] = 0
+            global_features[b:] = 0
+            lengths[b:] = 0
+            history[h_off:] = _HISTORY_PAD_NP
+            inputs.history_pos.numpy()[h_off:] = 0
+            inputs.history_recency.numpy()[h_off:] = 0
             inputs.history_indices.numpy()[h_off:] = np.arange(
                 cu_t[-1], len(static) + len(history)
             )
-            candidates[c_off : c_off + inputs.batch_size - b] = _CANDIDATE_PAD_NP
+            candidates[c_off:] = _CANDIDATE_PAD_NP
             cu_c, _, _, slots, valid = packed_candidate_layout(
                 c_counts, inputs.max_seqlen_c
             )
             mask[:] = valid
             inputs.cu_seqlens_c.numpy()[:] = cu_c
             inputs.candidate_slot_indices.numpy()[: len(slots)] = slots
-            inputs.candidate_slot_indices.numpy()[len(slots) :] = mask.size
+            tail = inputs.candidate_slot_indices.numpy()[len(slots) :]
+            tail[:] = np.arange(mask.size, mask.size + len(tail))
 
     def copy_to(self, dst: DecisionInputsV2 | PackedDecisionInputsV2, b: int) -> None:
         for field in fields(self.inputs):
@@ -244,6 +253,7 @@ class CUDAGraphV2Runner:
         critic: nn.Module | None = None,
         amp: bool,
         device: torch.device,
+        packed_attention: bool = True,
     ) -> None:
         if device.type != "cuda":
             raise ValueError("CUDAGraphV2Runner requires a CUDA device")
@@ -266,7 +276,8 @@ class CUDAGraphV2Runner:
         if critic is not None:
             self._params.extend(critic.parameters())
         self._supports_packed = (
-            isinstance(actor, MahjongTransformerPolicy)
+            packed_attention
+            and isinstance(actor, MahjongTransformerPolicy)
             and (critic is None or isinstance(critic, MahjongValueNetwork))
             and can_use_packed_attention(device, actor.config, self._params[0].dtype)
         )
