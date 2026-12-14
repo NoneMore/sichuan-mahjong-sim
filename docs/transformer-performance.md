@@ -304,6 +304,9 @@ No E2E MFU is inferred from learner rows alone; opponent work is not covered.
 
 ## Local PPO baseline (RTX 2070, driver 621.47)
 
+For the follow-up measurements on this configuration, see the
+[hardware bottleneck report](ppo-hardware-diagnosis.md) (in Chinese).
+
 Revision `bf42615`, Windows 10 WDDM, Python 3.12.10, NumPy 2.5.4.
 The current baseline uses **PyTorch 2.14.1+cu132 (CUDA 13.2, cuDNN 9.24)**.
 The system Toolkit (`nvcc 13.5.79`) is separate from the wheel runtime.
