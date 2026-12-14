@@ -302,6 +302,45 @@ reference forward even at zero KL. Exclude padding, embeddings, elementwise
 ops and optimizer math. This is a model-work estimate, not executed instructions.
 No E2E MFU is inferred from learner rows alone; opponent work is not covered.
 
+## Local PPO baseline (RTX 2070, driver 621.47)
+
+Revision `bf42615`, Windows 10 WDDM, Python 3.12.10, NumPy 2.5.4.
+The current baseline uses **PyTorch 2.14.1+cu132 (CUDA 13.2, cuDNN 9.24)**.
+The system Toolkit (`nvcc 13.5.79`) is separate from the wheel runtime.
+To reproduce in the project virtual environment on Windows x64:
+
+```sh
+python -m pip install --index-url https://download.pytorch.org/whl/cu132 torch==2.14.1+cu132
+python -m pip check
+```
+
+Reproduce with the Tier 3 PPO command above using `--ppo-iters 12`, removing
+`--with-profile --trace`, and using a fresh work directory per row. Keep the
+same distilled student (SHA-256 below), seed 7, single-thread OMP/MKL and
+128 games per iteration. Set `--kl-coef` as shown and add
+`"packed_attention":false` to `--extra-config` only for Padded. All three
+runs used CUDA Graphs for rollout. Packed FP16 and
+FP32 probes passed; Optimize ran eagerly (no Inductor).
+
+| Layout | KL | PPO 8–12 times (s) | Mean (s) | Mean games/s | Rollout (s) | Optimize (s) | Peak allocated (MiB) | Mean time vs cu126 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Packed | 0.02 | 3.979, 3.981, 3.990, 4.053, 3.979 | 3.996 | 32.03 | 0.894 | 2.895 | 1,112.6 | −4.1% |
+| Padded | 0.02 | 4.720, 4.565, 4.778, 5.199, 5.063 | 4.865 | 26.37 | 1.239 | 3.421 | 1,335.7 | −2.6% |
+| Packed | 0 | 3.970, 4.048, 4.041, 4.139, 4.087 | 4.057 | 31.56 | 0.879 | 2.968 | 1,106.6 | −4.6% |
+
+Rates are means of per-iteration rates. The cu126 control (PyTorch 2.14.1,
+same revision, driver, settings and starting checkpoint) averaged 4.167,
+4.995 and 4.251 seconds respectively. Each build ran once per configuration,
+cu126 first. Trajectories and desktop load can vary; these short runs do not
+isolate a driver effect or guarantee a speedup.
+
+`verify-history` validated all 13 commits per run. On the cu132 Packed KL 0.02
+run, `check_ppo_amp.py --games 32 --repeats 3` found 1,447 eligible rows,
+pre-update ratios 0.99134–1.01448 and no skipped steps in either layout.
+Padded vs packed first-minibatch gradient cosines exceeded 0.99999; two-epoch
+update cosines were 0.99658 (Actor) and 0.999999 (Critic). These compare layouts,
+not bitwise replay.
+
 ## Cross-Hardware Baseline & Inductor Optimization (RTX 2070, Colab T4, Colab L4)
 
 All measurements below use the PR #71 (`30423c9`) native build (`prebuilt-30423c976580`
