@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
-from mahjong_bc.transformer import RMSNorm, _INITIAL_TEMPORAL_CACHE
+from mahjong_bc.transformer import _INITIAL_TEMPORAL_CACHE, RMSNorm
 from mahjong_rl import rollout, training
 from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
 from mahjong_rl._optimize_batches import OptimizeBatches
@@ -159,7 +159,14 @@ def main():
         action="store_true",
         help="Also compare Inductor-compiled packed/padded Optimize against eager",
     )
+    parser.add_argument(
+        "--packed-only",
+        action="store_true",
+        help="With --torch-compile, skip both padded Optimize trials",
+    )
     args = parser.parse_args()
+    if args.packed_only and not args.torch_compile:
+        parser.error("--packed-only requires --torch-compile")
     commit = read_commit(args.run)
     cfg = replace(
         TrainConfig.from_dict(commit["config"]),
@@ -213,9 +220,10 @@ def main():
     }
     names = ["actor", "critic"]
     initial = [vector(models.actor), vector(models.critic)]
-    modes = ["packed", "padded"]
+    layouts = ["packed"] if args.packed_only else ["packed", "padded"]
+    modes = list(layouts)
     if args.torch_compile:
-        modes.extend(["packed_compiled", "padded_compiled"])
+        modes.extend(layout + "_compiled" for layout in layouts)
     grads, updates = {}, {}
     times = {mode: [] for mode in modes}
     ppo_step = commit["progress"]["ppo"]
@@ -271,12 +279,13 @@ def main():
                     for n in names
                 ]
     for label, pair in [("grad", grads), ("update", updates)]:
-        report[label] = {
-            n: compare(a, b)
-            for n, a, b in zip(names, pair["packed"], pair["padded"], strict=True)
-        }
+        if not args.packed_only:
+            report[label] = {
+                n: compare(a, b)
+                for n, a, b in zip(names, pair["packed"], pair["padded"], strict=True)
+            }
         if args.torch_compile:
-            for layout in ("packed", "padded"):
+            for layout in layouts:
                 report[f"{label}_{layout}_compiled_vs_eager"] = {
                     n: compare(a, b)
                     for n, a, b in zip(

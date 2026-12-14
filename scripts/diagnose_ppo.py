@@ -23,7 +23,7 @@ from mahjong_rl.planning import build_plan
 from mahjong_rl.recovery import Models, read_commit
 
 
-def fixture(path):
+def fixture(path, *, compile_override=None):
     commit = read_commit(path)
     cfg = replace(
         TrainConfig.from_dict(commit["config"]),
@@ -31,9 +31,13 @@ def fixture(path):
         games_per_iteration=32,
         concurrent_games=32,
     )
+    if compile_override is not None:
+        cfg = replace(cfg, torch_compile=compile_override)
     models = Models.restore(commit, cfg)
     rt = OptimizeRuntime(models, cfg)
-    assert rt.packed and cfg.amp and not rt.compiled and cfg.kl_coef > 0
+    assert rt.packed and cfg.amp and cfg.kl_coef > 0
+    if rt.compiled != cfg.torch_compile:
+        raise RuntimeError("requested Inductor, but Optimize is eager")
     device = torch.device(cfg.device)
     runner = CUDAGraphV2Runner(
         models.actor, critic=models.critic, device=device, amp=True
@@ -70,6 +74,7 @@ def fixture(path):
         "events",
         [sum(len(targets.rows[i].history) for i in p) for p in ordered],
     )
+    print("compiled", rt.compiled)
     return rt, batches, ordered, commit["progress"]["ppo"]
 
 
@@ -94,7 +99,7 @@ def probe(rt, batch, step, name, mode):
         if not bool(valid):
             raise ValueError("non-finite forward in diagnostic batch")
 
-    def eager():
+    def direct():
         model.zero_grad(set_to_none=True)
         loss, valid = forward()
         validate(valid)
@@ -102,7 +107,16 @@ def probe(rt, batch, step, name, mode):
         return loss.detach()
 
     for _ in range(4):
-        expected = eager()
+        expected = direct()
+    if cfg.torch_compile and (
+        not rt.compiled
+        or rt._prepare_compiled_inputs(
+            batch.policy.inputs if name == "actor" else batch.critic_inputs,
+            critic=name == "critic",
+        )
+        is None
+    ):
+        raise RuntimeError("batch would include eager fallback")
     grad = torch.nn.utils.parameters_to_vector(p.grad for p in model.parameters())
     model.zero_grad(set_to_none=True)
     fwd, bwd = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
@@ -134,7 +148,7 @@ def probe(rt, batch, step, name, mode):
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CUDA]
         ) as prof:
-            eager()
+            direct()
             torch.cuda.synchronize()
         output = Path(f"{name}.json")
         if output.exists():
@@ -144,14 +158,15 @@ def probe(rt, batch, step, name, mode):
     if mode in ("ncu", "nodes"):
         torch.cuda.synchronize()
         torch.cuda.cudart().cudaProfilerStart()
-        (replay if mode == "ncu" else eager)()
+        (replay if mode == "ncu" else direct)()
         torch.cuda.synchronize()
         torch.cuda.cudart().cudaProfilerStop()
         return
     times = []
+    variants = [("inductor" if rt.compiled else "eager", direct), ("graph", replay)]
     for i in range(7):
         row = {}
-        for label, fn in [("eager", eager), ("graph", replay)][:: 1 if i % 2 else -1]:
+        for label, fn in variants[:: 1 if i % 2 else -1]:
             torch.cuda.synchronize()
             start = perf_counter()
             for _ in range(6):
@@ -185,10 +200,10 @@ def calibrate():
         print(title, results[2:])
 
 
-def main(path, mode, *indices):
+def main(path, mode, *indices, compile_override=None):
     if mode == "time":
         calibrate()
-    rt, batches, ordered, step = fixture(path)
+    rt, batches, ordered, step = fixture(path, compile_override=compile_override)
     stream = torch.cuda.Stream()
     torch.cuda.synchronize()
     with torch.cuda.stream(stream):
@@ -209,7 +224,12 @@ if __name__ == "__main__":
         nargs="+",
         help="Full minibatch ranks by event count; one for trace",
     )
+    parser.add_argument(
+        "--inductor",
+        action=argparse.BooleanOptionalAction,
+        help="Override the saved torch_compile setting on identical fixed inputs",
+    )
     args = parser.parse_args()
     if args.mode == "trace" and len(args.indices) != 1:
         parser.error("trace requires exactly one index")
-    main(args.run, args.mode, *args.indices)
+    main(args.run, args.mode, *args.indices, compile_override=args.inductor)

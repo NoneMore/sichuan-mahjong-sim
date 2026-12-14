@@ -346,6 +346,10 @@ not bitwise replay.
 
 ## Cross-Hardware Baseline & Inductor Optimization (RTX 2070, Colab T4, Colab L4)
 
+For a newer same-VM comparison of eager and Inductor, including GPU clock
+experiments and counters, see the [Colab T4 diagnosis](ppo-t4-diagnosis.md)
+(in Chinese).
+
 All measurements below use the PR #71 (`30423c9`) native build (`prebuilt-30423c976580`
 on Colab Linux, matching local native build on Windows), the same distilled Small
 Transformer checkpoint (`student-v2-best.pt`, SHA-256
