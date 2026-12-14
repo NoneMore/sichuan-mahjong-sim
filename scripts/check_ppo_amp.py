@@ -7,13 +7,11 @@ from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
-from statistics import median
 from time import perf_counter
 from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
-from mahjong_bc.encoding_v2 import MAX_ACTION_TILES, MELD_SLOT_COUNT
 from mahjong_bc.transformer import RMSNorm, _INITIAL_TEMPORAL_CACHE
 from mahjong_rl import rollout, training
 from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
@@ -25,31 +23,6 @@ from mahjong_rl.model import FiniteChecks, critic_values, legal_log_probs
 from mahjong_rl.planning import build_plan
 from mahjong_rl.recovery import Models, read_commit
 from torch.nn.utils import parameters_to_vector
-
-
-def optimize_flops(actor, rows, epochs):
-    """Canonical valid-token MACs: full Critic, one reference even at KL=0."""
-    cfg = actor.config
-    enc = actor.state_encoder
-    d, f, s = cfg.d_model, cfg.ffn_hidden, enc.d_sem
-    static = (
-        27 * (4 * 2 * s * s + enc.tile_encoder.proj.in_features * d)
-        + 4 * (MELD_SLOT_COUNT * 3 * s * s + enc.player_encoder.proj.in_features * d)
-        + enc.global_encoder.proj.in_features * d
-    )
-    total = 0
-    for row in rows:
-        h, c = len(row.history), row.candidate_count
-        t = 32 + h
-        state = static + h * (enc.history_encoder.proj.in_features + d) * d
-        state += cfg.layers * (t * (4 * d * d + 3 * d * f) + 2 * t * t * d)
-        policy = state + c * (MAX_ACTION_TILES * s * s + 4 * s * d + d)
-        policy += cfg.decoder_layers * (
-            2 * (t + c) * d * d + 2 * c * t * d + 3 * c * d * f
-        )
-        critic = state + d * d + d
-        total += (3 * epochs + 1) * (policy + critic) + policy
-    return 2 * total
 
 
 def vector(model):
@@ -232,12 +205,10 @@ def main():
         if cfg.length_bucketing
         else None,
     )
-    flops = optimize_flops(models.actor, rows, cfg.epochs)
     report = {
         "rows": len(rows),
         "kl": cfg.kl_coef,
         "seed": seed,
-        "flops": flops,
         "consistency": check_rows(rt, runner, targets, positions),
     }
     names = ["actor", "critic"]
@@ -314,7 +285,6 @@ def main():
                 }
     report["first_optimize_seconds_after_gradients"] = compile_first
     report["seconds"] = times
-    report["mfu"] = {k: flops / median(v) / 34.56e12 for k, v in times.items()}
     print(json.dumps(report, indent=2, allow_nan=False))
 
 
