@@ -45,6 +45,9 @@ class FiniteChecks:
             finite = finite | ~mask
         self._checks.append((finite.all(), message))
 
+    def add_flag(self, ok: Tensor, message: str) -> None:
+        self._checks.append((ok, message))
+
     def sample(self, logs: Tensor, generator: torch.Generator) -> Tensor:
         # Reject invalid policy or value outputs before advancing the sampling RNG.
         self.validate()

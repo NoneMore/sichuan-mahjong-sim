@@ -23,7 +23,7 @@ from mahjong_bc.transformer import can_use_packed_attention
 from mahjong_rl import profiling, rollout, run, training
 from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
 from mahjong_rl._optimize_batches import OptimizeBatches, PolicyBatch
-from mahjong_rl._optimize_runtime import OptimizeRuntime
+from mahjong_rl._optimize_runtime import OptimizeRuntime, can_use_inductor
 from mahjong_rl._rollout_runtime import RolloutRuntime
 from mahjong_rl.config import AdamWConfig, TrainConfig
 from mahjong_rl.distill import (
@@ -282,6 +282,11 @@ def test_config_rejects_invalid_v1_and_cpu_perf_options(
         TrainConfig(device="cpu", amp=True)
     with pytest.raises(ValueError, match="CUDA"):
         TrainConfig(device="cpu", cuda_graphs=True)
+    with pytest.raises(ValueError, match="CUDA"):
+        TrainConfig(device="cpu", torch_compile=True)
+    with pytest.raises(ValueError, match="torch_compile"):
+        replace(cfg, torch_compile=1)
+    assert TrainConfig.from_dict(cfg.to_dict()).torch_compile is False
     with pytest.raises(ValueError, match="CUDA"):
         DistillConfig(device="cpu", amp=True)
     with pytest.raises(ValueError, match="Encoding v2"):
@@ -838,3 +843,149 @@ def test_packed_opt_out_and_deterministic_mode(cuda):
     assert not runner._supports_packed
     torch.use_deterministic_algorithms(True)
     assert not can_use_packed_attention(device, SMALL_V2, torch.float16)
+    assert not can_use_inductor(device)
+
+
+def test_torch_compile_safe_eager_fallback_and_finite_errors(
+    cuda, monkeypatch, tmp_path: Path
+):
+    device = torch.device("cuda:0")
+    cfg = TrainConfig(
+        device=str(device),
+        games_per_iteration=2,
+        concurrent_games=2,
+        batch_size=8,
+        mode_weights=(100, 0, 0),
+        warmup_iterations=1,
+        ppo_iterations=1,
+        epochs=1,
+        minibatch_size=16,
+        amp=True,
+        length_bucketing=True,
+        torch_compile=True,
+    )
+    assert TrainConfig.from_dict(cfg.to_dict()).torch_compile is True
+
+    # 1) Unavailable Inductor/Triton falls back cleanly to eager with a warning.
+    monkeypatch.setattr(
+        "mahjong_rl._optimize_runtime.can_use_inductor", lambda _dev: False
+    )
+    models = Models.create(build_policy(SMALL_V2, seed=7), cfg)
+    with pytest.warns(RuntimeWarning, match="falling back to eager"):
+        rt = OptimizeRuntime(models, cfg)
+    assert not rt.compiled
+    res = run.train(None, tmp_path / "fallback-probe", config=cfg, model_config=SMALL_V2)
+    assert res["progress"]["ppo"] == 1
+
+    # 2) Runtime failure during first compiled call falls back cleanly to eager.
+    monkeypatch.setattr(
+        "mahjong_rl._optimize_runtime.can_use_inductor", lambda _dev: True
+    )
+
+    def broken_compile(fn, **kwargs):
+        def _boom(*args, **kw):
+            raise RuntimeError("synthetic inductor compile failure")
+
+        return _boom
+
+    monkeypatch.setattr(torch, "compile", broken_compile)
+    models2 = Models.create(build_policy(SMALL_V2, seed=7), cfg)
+    rt2 = OptimizeRuntime(models2, cfg)
+    assert rt2.compiled
+    plan, _, _ = build_plan(cfg, "fb", 1, 0, {}, (), random.Random(7))
+    learner = LearnerSelector(
+        models2.actor,
+        models2.critic,
+        device,
+        torch.Generator(device=device).manual_seed(7),
+        1,
+        amp=True,
+    )
+    roll, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
+    with pytest.warns(RuntimeWarning, match="synthetic inductor compile failure"):
+        diag = rt2.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
+    assert not rt2.compiled
+    assert diag["actor_loss"] is not None
+
+    # 3) Nonfinite forward values still raise ValueError (never swallowed by fallback).
+    def nan_compile(fn, **kwargs):
+        if fn.__name__ != "actor_train":
+            return fn
+
+        def _nan_actor(*args, **kw):
+            loss = torch.tensor(float("nan"), device=device, requires_grad=True)
+            flags = torch.tensor([False, True, True, True, True], device=device)
+            return loss, flags
+
+        return _nan_actor
+
+    monkeypatch.setattr(torch, "compile", nan_compile)
+    models3 = Models.create(build_policy(SMALL_V2, seed=7), cfg)
+    rt3 = OptimizeRuntime(models3, cfg)
+    with pytest.raises(ValueError, match="legal log probabilities must be finite"):
+        rt3.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_cuda_inductor_optimize_parity_and_recovery(cuda, tmp_path: Path, packed: bool):
+    device = torch.device("cuda:0")
+    if not can_use_inductor(device):
+        pytest.skip("requires CUDA Inductor + Triton")
+    cfg_base = TrainConfig(
+        device=str(device),
+        games_per_iteration=4,
+        concurrent_games=4,
+        batch_size=16,
+        mode_weights=(100, 0, 0),
+        warmup_iterations=1,
+        ppo_iterations=2,
+        epochs=2,
+        minibatch_size=16,
+        kl_coef=0.02,
+        amp=True,
+        length_bucketing=True,
+        cuda_graphs=True,
+        packed_attention=packed,
+        torch_compile=False,
+    )
+    cfg_comp = replace(cfg_base, torch_compile=True)
+    actor0 = build_policy(SMALL_V2, seed=19)
+    m_eager = Models.create(actor0, cfg_base)
+    m_comp = Models.create(build_policy(SMALL_V2, seed=19), cfg_comp)
+    rt_eager = OptimizeRuntime(m_eager, cfg_base)
+    rt_comp = OptimizeRuntime(m_comp, cfg_comp)
+    assert rt_comp.compiled
+    if packed:
+        assert rt_eager.packed and rt_comp.packed
+
+    plan, _, _ = build_plan(cfg_base, "ind", 1, 0, {}, (), random.Random(7))
+    learner = LearnerSelector(
+        m_eager.actor,
+        m_eager.critic,
+        device,
+        torch.Generator(device=device).manual_seed(7),
+        1,
+        amp=True,
+    )
+    roll, _ = rollout.collect(plan, learner, {}, cfg_base, "ppo", None)
+    d_eager = rt_eager.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
+    d_comp = rt_comp.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
+    assert d_comp["actor_loss"] == pytest.approx(d_eager["actor_loss"], abs=5e-3)
+    assert d_comp["critic_loss"] == pytest.approx(d_eager["critic_loss"], abs=5e-3)
+    # Models are never wrapped in OptimizedModule, preserving checkpoint keys.
+    assert not any(k.startswith("_orig_mod.") for k in m_comp.actor.state_dict())
+    assert not any(k.startswith("_orig_mod.") for k in m_comp.critic.state_dict())
+
+    if packed:
+        # Full train + resume roundtrip with torch_compile enabled.
+        run_dir = tmp_path / "inductor-run"
+        run.train(
+            None,
+            run_dir,
+            config=cfg_comp,
+            model_config=SMALL_V2,
+            iteration_limit=2,
+        )
+        res = run.resume(run_dir)
+        assert res["progress"]["ppo"] == 2
+        assert read_commit(run_dir)["config"]["torch_compile"] is True

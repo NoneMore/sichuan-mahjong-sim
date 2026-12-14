@@ -107,6 +107,7 @@ below:
 | `length_bucketing` | `false` | Group Encoding v2 minibatches by history length without changing the configured window |
 | `cuda_graphs` | `false` | Bucketed static-shape CUDA Graph inference during Encoding v2 rollout (CUDA only) |
 | `packed_attention` | `true` | Allow v2 CUDA varlen attention in PPO and rollout graphs. Set `false` for padded execution without changing batch capacities. |
+| `torch_compile` | `false` | Compile Encoding v2 CUDA PPO Optimize forward/loss/backward and eval/reference passes with `torch.compile(backend="inductor", dynamic=True)` (requires CUDA and Triton; safely falls back to eager if unavailable) |
 
 ## Recovery and diagnostics
 

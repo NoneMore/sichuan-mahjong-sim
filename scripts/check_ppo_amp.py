@@ -179,6 +179,11 @@ def main():
     parser.add_argument("run", type=Path)
     parser.add_argument("--games", type=int, default=32)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument(
+        "--torch-compile",
+        action="store_true",
+        help="Also compare Inductor-compiled packed/padded Optimize against eager",
+    )
     args = parser.parse_args()
     commit = read_commit(args.run)
     cfg = replace(
@@ -230,14 +235,38 @@ def main():
     }
     names = ["actor", "critic"]
     initial = [vector(models.actor), vector(models.critic)]
+    modes = ["packed", "padded"]
+    if args.torch_compile:
+        modes.extend(["packed_compiled", "padded_compiled"])
     grads, updates = {}, {}
-    times = {"packed": [], "padded": []}
+    times = {mode: [] for mode in modes}
+    compile_first = {}
+    runtimes = {}
+    for mode in modes:
+        trial = replace(
+            cfg,
+            packed_attention=mode.startswith("packed"),
+            torch_compile=mode.endswith("_compiled"),
+        )
+        m = Models.restore(commit, trial)
+        opt = OptimizeRuntime(m, trial)
+        assert opt.packed == trial.packed_attention
+        if trial.torch_compile and not opt.compiled:
+            raise RuntimeError(f"{mode} requested torch_compile but Inductor is unavailable")
+        runtimes[mode] = (trial, m, opt)
+
     for i in range(args.repeats + 1):
         for mode in list(times) if i % 2 else reversed(times):
-            trial = replace(cfg, packed_attention=mode == "packed")
-            m = Models.restore(commit, trial)
-            opt = OptimizeRuntime(m, trial)
-            assert opt.packed == trial.packed_attention
+            trial, m, opt = runtimes[mode]
+            # Restore weights/optimizer/scaler in place so compiled graphs persist across repeats.
+            fresh = Models.restore(commit, trial)
+            m.actor.load_state_dict(fresh.actor.state_dict())
+            m.critic.load_state_dict(fresh.critic.state_dict())
+            m.reference.load_state_dict(fresh.reference.state_dict())
+            m.actor_optimizer.load_state_dict(fresh.actor_optimizer.state_dict())
+            m.critic_optimizer.load_state_dict(fresh.critic_optimizer.state_dict())
+            m.actor_scaler.load_state_dict(fresh.actor_scaler.state_dict())
+            m.critic_scaler.load_state_dict(fresh.critic_scaler.state_dict())
             if not i:
                 grads[mode] = gradients(opt, targets, positions[0])
             shuffle = torch.Generator().manual_seed(seed)
@@ -249,6 +278,7 @@ def main():
             if i:
                 times[mode].append(elapsed)
             else:
+                compile_first[mode] = elapsed
                 updates[mode] = [
                     vector(m.actor) - initial[0],
                     vector(m.critic) - initial[1],
@@ -264,6 +294,20 @@ def main():
             n: compare(a, b)
             for n, a, b in zip(names, pair["packed"], pair["padded"], strict=True)
         }
+        if args.torch_compile:
+            report[label + "_packed_compiled_vs_eager"] = {
+                n: compare(a, b)
+                for n, a, b in zip(
+                    names, pair["packed_compiled"], pair["packed"], strict=True
+                )
+            }
+            report[label + "_padded_compiled_vs_eager"] = {
+                n: compare(a, b)
+                for n, a, b in zip(
+                    names, pair["padded_compiled"], pair["padded"], strict=True
+                )
+            }
+    report["first_seconds"] = compile_first
     report["seconds"] = times
     report["mfu"] = {k: flops / median(v) / 34.56e12 for k, v in times.items()}
     print(json.dumps(report, indent=2, allow_nan=False))
