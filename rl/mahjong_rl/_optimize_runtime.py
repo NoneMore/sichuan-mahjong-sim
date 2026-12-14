@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-import importlib.util
 import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -13,7 +11,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from mahjong_bc.encoding_v2 import DecisionInputsV2
-from mahjong_bc.policy import _masked_log_softmax
 from mahjong_bc.transformer import (
     _INITIAL_TEMPORAL_CACHE,
     PackedDecisionInputsV2,
@@ -25,7 +22,7 @@ from torch.nn import functional as F
 from . import training
 from ._optimize_batches import OptimizeBatches, PolicyBatch
 from .encoding import V2Adapter, adapter_for_encoding, shuffled_minibatches
-from .model import FiniteChecks, amp_context, critic_values, legal_log_probs
+from .model import FiniteChecks, critic_values, legal_log_probs
 
 if TYPE_CHECKING:
     from .config import TrainConfig
@@ -46,15 +43,12 @@ def can_use_inductor(device: torch.device) -> bool:
         or not hasattr(torch.library, "custom_op")
     ):
         return False
-    for module_name in ("torch.utils._triton", "torch._inductor.utils"):
-        try:
-            module = importlib.import_module(module_name)
-            has_triton = getattr(module, "has_triton", None)
-            if callable(has_triton):
-                return bool(has_triton())
-        except (ImportError, AttributeError, RuntimeError):
-            continue
-    return importlib.util.find_spec("triton") is not None
+    try:
+        from torch.utils._triton import has_triton
+
+        return has_triton()
+    except (ImportError, OSError, RuntimeError):
+        return False
 
 
 class OptimizeRuntime:
@@ -82,12 +76,7 @@ class OptimizeRuntime:
                 torch.float16 if config.amp else torch.float32,
             )
         )
-        self.compiled = False
-        self._actor_train_fn = None
-        self._critic_train_fn = None
-        self._ref_eval_fn = None
-        self._actor_eval_fn = None
-        self._critic_eval_fn = None
+        self._actor_train_fn = self._policy_fn = self._critic_fn = None
         self._entropy_buf: Tensor | None = None
         self._last_entropy_value: float | None = None
         self._dummy_c_packed: tuple[Tensor, Tensor, Tensor, Tensor] | None = None
@@ -106,115 +95,49 @@ class OptimizeRuntime:
     def _init_compiled(self, device: torch.device) -> None:
         config = self.config
         amp = config.amp
-        clip_eps = config.clip_epsilon
-        kl_coef = config.kl_coef
-        huber_delta = config.huber_delta
         actor = self.models.actor
         critic = self.models.critic
-        reference = self.models.reference
         compile_kwargs = {"backend": "inductor", "dynamic": True}
 
         def restore_packed(
             inputs: DecisionInputsV2 | PackedDecisionInputsV2,
             max_h_tok: Tensor | None,
-            *,
-            include_candidates: bool,
         ) -> DecisionInputsV2 | PackedDecisionInputsV2:
             if max_h_tok is not None:
                 return replace(
                     inputs,
                     max_history_len=max_h_tok.shape[0] - 2,
-                    max_seqlen_c=inputs.candidate_mask.shape[1]
-                    if include_candidates
-                    else 0,
+                    max_seqlen_c=inputs.candidate_mask.shape[1],
                 )
             return inputs
 
+        def policy_logs(inputs, max_h_tok, checks, model):
+            inputs = restore_packed(inputs, max_h_tok)
+            return legal_log_probs(model, inputs, checks=checks, validate=False, amp=amp)
+
         def actor_train(
-            inputs: DecisionInputsV2 | PackedDecisionInputsV2,
-            selected: Tensor,
-            old_logs: Tensor,
-            advantages: Tensor,
-            ref_logs: Tensor | None,
-            entropy_coef: Tensor,
-            max_h_tok: Tensor | None,
-        ) -> tuple[Tensor, Tensor]:
-            resolved = restore_packed(inputs, max_h_tok, include_candidates=True)
-            with amp_context(device, amp):
-                logits = actor(resolved, validate=False).float()
-            mask = resolved.mask
-            logs = _masked_log_softmax(logits, mask)
-            ok_logs = (torch.isfinite(logs) | ~mask).all()
-            zero_padded = logs.masked_fill(~mask, 0)
-            probs = logs.exp()
-            new_logs = logs.gather(1, selected[:, None]).squeeze(1)
-            ok_sel = torch.isfinite(new_logs).all()
-            ratio = (new_logs - old_logs).exp()
-            ok_ratio = torch.isfinite(ratio).all()
-            entropy = -(probs * zero_padded).sum(dim=1)
-            ok_ent = torch.isfinite(entropy).all()
-            surrogate = torch.minimum(
-                ratio * advantages,
-                ratio.clamp(1 - clip_eps, 1 + clip_eps) * advantages,
+            inputs, max_h_tok, checks, selected, old_logs, advantages, reference,
+            entropy_coef,
+        ):
+            logs = policy_logs(inputs, max_h_tok, checks, actor)
+            ratio, _, kl, entropy = training.policy_terms(
+                logs, reference, inputs.mask, selected, old_logs, checks=checks
             )
-            objective = -surrogate
-            if ref_logs is not None:
-                ref_zero = ref_logs.masked_fill(~mask, 0)
-                kl = (probs * (zero_padded - ref_zero)).sum(dim=1)
-                ok_kl = torch.isfinite(kl).all()
-                objective = objective + kl_coef * kl
-            else:
-                ok_kl = ok_logs
-            loss = (objective - entropy_coef * entropy).mean()
-            flags = torch.stack((ok_logs, ok_sel, ok_ratio, ok_kl, ok_ent))
-            return loss, flags
+            return training.actor_loss(
+                ratio, advantages, kl, entropy, config, entropy_coef
+            )
 
-        def critic_train(
-            inputs: DecisionInputsV2 | PackedDecisionInputsV2,
-            targets: Tensor,
-            max_h_tok: Tensor | None,
-        ) -> tuple[Tensor, Tensor]:
-            resolved = restore_packed(inputs, max_h_tok, include_candidates=False)
-            with amp_context(device, amp):
-                values = critic(resolved, validate=False).float()
-            ok_values = torch.isfinite(values).all()
-            return F.huber_loss(values, targets, delta=huber_delta), ok_values
-
-        def ref_eval(
-            inputs: DecisionInputsV2 | PackedDecisionInputsV2,
-            max_h_tok: Tensor | None,
-        ) -> tuple[Tensor, Tensor]:
-            resolved = restore_packed(inputs, max_h_tok, include_candidates=True)
-            with amp_context(device, amp):
-                logits = reference(resolved, validate=False).float()
-            logs = _masked_log_softmax(logits, resolved.mask)
-            return logs, (torch.isfinite(logs) | ~resolved.mask).all()
-
-        def actor_eval(
-            inputs: DecisionInputsV2 | PackedDecisionInputsV2,
-            max_h_tok: Tensor | None,
-        ) -> tuple[Tensor, Tensor]:
-            resolved = restore_packed(inputs, max_h_tok, include_candidates=True)
-            with amp_context(device, amp):
-                logits = actor(resolved, validate=False).float()
-            logs = _masked_log_softmax(logits, resolved.mask)
-            return logs, (torch.isfinite(logs) | ~resolved.mask).all()
-
-        def critic_eval(
-            inputs: DecisionInputsV2 | PackedDecisionInputsV2,
-            max_h_tok: Tensor | None,
-        ) -> tuple[Tensor, Tensor]:
-            resolved = restore_packed(inputs, max_h_tok, include_candidates=False)
-            with amp_context(device, amp):
-                values = critic(resolved, validate=False).float()
-            return values, torch.isfinite(values).all()
+        def critic_forward(inputs, max_h_tok, checks, targets):
+            inputs = restore_packed(inputs, max_h_tok)
+            values = critic_values(critic, inputs, checks=checks, validate=False, amp=amp)
+            if targets is None:
+                return values
+            return F.huber_loss(values, targets, delta=config.huber_delta)
 
         try:
             self._actor_train_fn = torch.compile(actor_train, **compile_kwargs)
-            self._critic_train_fn = torch.compile(critic_train, **compile_kwargs)
-            self._ref_eval_fn = torch.compile(ref_eval, **compile_kwargs)
-            self._actor_eval_fn = torch.compile(actor_eval, **compile_kwargs)
-            self._critic_eval_fn = torch.compile(critic_eval, **compile_kwargs)
+            self._policy_fn = torch.compile(policy_logs, **compile_kwargs)
+            self._critic_fn = torch.compile(critic_forward, **compile_kwargs)
             self._entropy_buf = torch.zeros((), dtype=torch.float32, device=device)
             # Constant dummy candidate tensors keep Critic input shapes identical
             # between Critic warmup (no candidates) and PPO (populated candidates).
@@ -228,7 +151,6 @@ class OptimizeRuntime:
                 torch.empty((1, 0, 6), dtype=torch.uint8, device=device),
                 torch.empty((1, 0), dtype=torch.bool, device=device),
             )
-            self.compiled = True
         except torch.cuda.OutOfMemoryError:
             raise
         except _COMPILE_FALLBACK_ERRORS as error:
@@ -241,18 +163,37 @@ class OptimizeRuntime:
             RuntimeWarning,
             stacklevel=3,
         )
-        self.compiled = False
-        self._actor_train_fn = None
-        self._critic_train_fn = None
-        self._ref_eval_fn = None
-        self._actor_eval_fn = None
-        self._critic_eval_fn = None
+        self._actor_train_fn = self._policy_fn = self._critic_fn = None
+
+    @property
+    def compiled(self) -> bool:
+        return self._actor_train_fn is not None
+
+    def _try_compiled(
+        self, fn, inputs, checks: FiniteChecks, *args, critic: bool = False
+    ) -> Tensor | None:
+        if fn is None:
+            return None
+        prepared = self._prepare_compiled_inputs(inputs, critic=critic)
+        if prepared is None:
+            return None
+        # A failed trace must not leak partial checks into the eager retry.
+        pending = FiniteChecks()
+        try:
+            result = fn(*prepared, pending, *args)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except _COMPILE_FALLBACK_ERRORS as error:
+            self._fallback_to_eager(error)
+            return None
+        checks.extend(pending)
+        return result
 
     def _prepare_compiled_inputs(
         self,
         inputs: Tensor | DecisionInputsV2 | PackedDecisionInputsV2,
         *,
-        include_candidates: bool = True,
+        critic: bool,
     ) -> tuple[DecisionInputsV2 | PackedDecisionInputsV2, Tensor | None] | None:
         if isinstance(inputs, PackedDecisionInputsV2):
             if inputs.max_history_len > _INITIAL_TEMPORAL_CACHE:
@@ -263,7 +204,8 @@ class OptimizeRuntime:
                 (inputs.max_history_len + 2,), dtype=torch.uint8, device="cpu"
             )
             torch._dynamo.mark_dynamic(tok, 0)
-            if not include_candidates and self._dummy_c_packed is not None:
+            if critic:
+                assert self._dummy_c_packed is not None
                 cands, cu_c, c_mask, c_slots = self._dummy_c_packed
                 return (
                     replace(
@@ -281,7 +223,8 @@ class OptimizeRuntime:
         if isinstance(inputs, DecisionInputsV2):
             if inputs.history_mask.shape[1] > _INITIAL_TEMPORAL_CACHE:
                 return None
-            if not include_candidates and self._dummy_c_padded is not None:
+            if critic:
+                assert self._dummy_c_padded is not None
                 b = inputs.tiles.shape[0]
                 cands, c_mask = self._dummy_c_padded
                 return (
@@ -331,38 +274,22 @@ class OptimizeRuntime:
         entropy_coef: float,
         section,
     ) -> Tensor:
-        if self._actor_train_fn is not None and (
+        if self.compiled and (
             policy.reference_logs is not None or self.config.kl_coef == 0.0
         ):
-            prepared = self._prepare_compiled_inputs(policy.inputs)
-            if prepared is not None:
-                inp, max_h_tok = prepared
-                ent = self._entropy_tensor(entropy_coef)
-                try:
-                    with section("forward"):
-                        loss, flags = self._actor_train_fn(
-                            inp,
-                            policy.selected,
-                            policy.old_logs,
-                            policy.advantages,
-                            policy.reference_logs,
-                            ent,
-                            max_h_tok,
-                        )
-                except torch.cuda.OutOfMemoryError:
-                    raise
-                except _COMPILE_FALLBACK_ERRORS as error:
-                    self._fallback_to_eager(error)
-                else:
-                    checks.add_flag(flags[0], "legal log probabilities must be finite")
-                    checks.add_flag(
-                        flags[1], "selected log probabilities must be finite"
-                    )
-                    checks.add_flag(flags[2], "PPO ratios must be finite")
-                    if policy.reference_logs is not None:
-                        checks.add_flag(flags[3], "reference KL must be finite")
-                    checks.add_flag(flags[4], "entropy must be finite")
-                    return loss
+            with section("forward"):
+                loss = self._try_compiled(
+                    self._actor_train_fn,
+                    policy.inputs,
+                    checks,
+                    policy.selected,
+                    policy.old_logs,
+                    policy.advantages,
+                    policy.reference_logs,
+                    self._entropy_tensor(entropy_coef),
+                )
+            if loss is not None:
+                return loss
 
         amp = self.config.amp
         with section("forward"):
@@ -402,22 +329,11 @@ class OptimizeRuntime:
         targets: Tensor,
         checks: FiniteChecks,
     ) -> Tensor:
-        if self._critic_train_fn is not None:
-            prepared = self._prepare_compiled_inputs(
-                critic_inputs, include_candidates=False
-            )
-            if prepared is not None:
-                inp, max_h_tok = prepared
-                try:
-                    loss, ok_values = self._critic_train_fn(inp, targets, max_h_tok)
-                except torch.cuda.OutOfMemoryError:
-                    raise
-                except _COMPILE_FALLBACK_ERRORS as error:
-                    self._fallback_to_eager(error)
-                else:
-                    checks.add_flag(ok_values, "Critic values must be finite")
-                    return loss
-
+        loss = self._try_compiled(
+            self._critic_fn, critic_inputs, checks, targets, critic=True
+        )
+        if loss is not None:
+            return loss
         return F.huber_loss(
             critic_values(
                 self.models.critic,
@@ -433,23 +349,12 @@ class OptimizeRuntime:
     def _eval_policy_logs(
         self,
         model: torch.nn.Module,
-        compiled_fn,
         inputs: DecisionInputsV2 | PackedDecisionInputsV2,
         checks: FiniteChecks,
     ) -> Tensor:
-        if compiled_fn is not None:
-            prepared = self._prepare_compiled_inputs(inputs)
-            if prepared is not None:
-                inp, max_h_tok = prepared
-                try:
-                    logs, ok = compiled_fn(inp, max_h_tok)
-                except torch.cuda.OutOfMemoryError:
-                    raise
-                except _COMPILE_FALLBACK_ERRORS as error:
-                    self._fallback_to_eager(error)
-                else:
-                    checks.add_flag(ok, "legal log probabilities must be finite")
-                    return logs
+        logs = self._try_compiled(self._policy_fn, inputs, checks, model)
+        if logs is not None:
+            return logs
         return legal_log_probs(
             model, inputs, checks=checks, validate=False, amp=self.config.amp
         )
@@ -459,19 +364,9 @@ class OptimizeRuntime:
         inputs: Tensor | DecisionInputsV2 | PackedDecisionInputsV2,
         checks: FiniteChecks,
     ) -> Tensor:
-        if self._critic_eval_fn is not None:
-            prepared = self._prepare_compiled_inputs(inputs, include_candidates=False)
-            if prepared is not None:
-                inp, max_h_tok = prepared
-                try:
-                    values, ok = self._critic_eval_fn(inp, max_h_tok)
-                except torch.cuda.OutOfMemoryError:
-                    raise
-                except _COMPILE_FALLBACK_ERRORS as error:
-                    self._fallback_to_eager(error)
-                else:
-                    checks.add_flag(ok, "Critic values must be finite")
-                    return values
+        values = self._try_compiled(self._critic_fn, inputs, checks, None, critic=True)
+        if values is not None:
+            return values
         return critic_values(
             self.models.critic,
             inputs,
@@ -495,9 +390,7 @@ class OptimizeRuntime:
         for positions in batches.eval_positions:
             inputs, _, candidate_idx = batches.gather_inputs(positions)
             assert candidate_idx is not None
-            logs = self._eval_policy_logs(
-                self.models.reference, self._ref_eval_fn, inputs, checks
-            )
+            logs = self._eval_policy_logs(self.models.reference, inputs, checks)
             # Each legal candidate is unique. All padding writes the same -inf
             # to the extra slot, never into another decision's distribution.
             flat.scatter_(0, candidate_idx.flatten(), logs.flatten())
@@ -517,11 +410,11 @@ class OptimizeRuntime:
                     policy.reference_logs
                     if policy.reference_logs is not None
                     else self._eval_policy_logs(
-                        self.models.reference, self._ref_eval_fn, policy.inputs, checks
+                        self.models.reference, policy.inputs, checks
                     )
                 )
                 actor_logs = self._eval_policy_logs(
-                    self.models.actor, self._actor_eval_fn, policy.inputs, checks
+                    self.models.actor, policy.inputs, checks
                 )
                 values = training.evaluation_rows(
                     values,

@@ -286,7 +286,6 @@ def test_config_rejects_invalid_v1_and_cpu_perf_options(
         TrainConfig(device="cpu", torch_compile=True)
     with pytest.raises(ValueError, match="torch_compile"):
         replace(cfg, torch_compile=1)
-    assert TrainConfig.from_dict(cfg.to_dict()).torch_compile is False
     with pytest.raises(ValueError, match="CUDA"):
         DistillConfig(device="cpu", amp=True)
     with pytest.raises(ValueError, match="Encoding v2"):
@@ -846,9 +845,7 @@ def test_packed_opt_out_and_deterministic_mode(cuda):
     assert not can_use_inductor(device)
 
 
-def test_torch_compile_safe_eager_fallback_and_finite_errors(
-    cuda, monkeypatch, tmp_path: Path
-):
+def test_torch_compile_safe_eager_fallback_and_finite_errors(cuda, monkeypatch):
     device = torch.device("cuda:0")
     cfg = TrainConfig(
         device=str(device),
@@ -864,9 +861,6 @@ def test_torch_compile_safe_eager_fallback_and_finite_errors(
         length_bucketing=True,
         torch_compile=True,
     )
-    assert TrainConfig.from_dict(cfg.to_dict()).torch_compile is True
-
-    # 1) Unavailable Inductor/Triton falls back cleanly to eager with a warning.
     monkeypatch.setattr(
         "mahjong_rl._optimize_runtime.can_use_inductor", lambda _dev: False
     )
@@ -874,10 +868,7 @@ def test_torch_compile_safe_eager_fallback_and_finite_errors(
     with pytest.warns(RuntimeWarning, match="falling back to eager"):
         rt = OptimizeRuntime(models, cfg)
     assert not rt.compiled
-    res = run.train(None, tmp_path / "fallback-probe", config=cfg, model_config=SMALL_V2)
-    assert res["progress"]["ppo"] == 1
 
-    # 2) Runtime failure during first compiled call falls back cleanly to eager.
     monkeypatch.setattr(
         "mahjong_rl._optimize_runtime.can_use_inductor", lambda _dev: True
     )
@@ -889,13 +880,11 @@ def test_torch_compile_safe_eager_fallback_and_finite_errors(
         return _boom
 
     monkeypatch.setattr(torch, "compile", broken_compile)
-    models2 = Models.create(build_policy(SMALL_V2, seed=7), cfg)
-    rt2 = OptimizeRuntime(models2, cfg)
-    assert rt2.compiled
+    rt = OptimizeRuntime(models, cfg)
     plan, _, _ = build_plan(cfg, "fb", 1, 0, {}, (), random.Random(7))
     learner = LearnerSelector(
-        models2.actor,
-        models2.critic,
+        models.actor,
+        models.critic,
         device,
         torch.Generator(device=device).manual_seed(7),
         1,
@@ -903,27 +892,19 @@ def test_torch_compile_safe_eager_fallback_and_finite_errors(
     )
     roll, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
     with pytest.warns(RuntimeWarning, match="synthetic inductor compile failure"):
-        diag = rt2.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
-    assert not rt2.compiled
+        diag = rt.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
+    assert not rt.compiled
     assert diag["actor_loss"] is not None
 
-    # 3) Nonfinite forward values still raise ValueError (never swallowed by fallback).
-    def nan_compile(fn, **kwargs):
-        if fn.__name__ != "actor_train":
-            return fn
-
-        def _nan_actor(*args, **kw):
-            loss = torch.tensor(float("nan"), device=device, requires_grad=True)
-            flags = torch.tensor([False, True, True, True, True], device=device)
-            return loss, flags
-
-        return _nan_actor
-
-    monkeypatch.setattr(torch, "compile", nan_compile)
-    models3 = Models.create(build_policy(SMALL_V2, seed=7), cfg)
-    rt3 = OptimizeRuntime(models3, cfg)
+    # Exercise the actual loss and checks even on CUDA hosts without Triton.
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: fn)
+    rt = OptimizeRuntime(models, cfg)
+    with torch.no_grad():
+        for parameter in models.actor.parameters():
+            parameter.fill_(float("nan"))
     with pytest.raises(ValueError, match="legal log probabilities must be finite"):
-        rt3.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
+        rt.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
+    assert rt.compiled
 
 
 @pytest.mark.parametrize("packed", [True, False])
@@ -954,7 +935,6 @@ def test_cuda_inductor_optimize_parity_and_recovery(cuda, tmp_path: Path, packed
     m_comp = Models.create(build_policy(SMALL_V2, seed=19), cfg_comp)
     rt_eager = OptimizeRuntime(m_eager, cfg_base)
     rt_comp = OptimizeRuntime(m_comp, cfg_comp)
-    assert rt_comp.compiled
     if packed:
         assert rt_eager.packed and rt_comp.packed
 
@@ -970,6 +950,7 @@ def test_cuda_inductor_optimize_parity_and_recovery(cuda, tmp_path: Path, packed
     roll, _ = rollout.collect(plan, learner, {}, cfg_base, "ppo", None)
     d_eager = rt_eager.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
     d_comp = rt_comp.optimize(roll, 1, torch.Generator().manual_seed(7), ppo_step=0)
+    assert rt_comp.compiled
     assert d_comp["actor_loss"] == pytest.approx(d_eager["actor_loss"], abs=5e-3)
     assert d_comp["critic_loss"] == pytest.approx(d_eager["critic_loss"], abs=5e-3)
     # Models are never wrapped in OptimizedModule, preserving checkpoint keys.

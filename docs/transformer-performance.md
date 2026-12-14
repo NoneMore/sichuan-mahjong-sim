@@ -161,17 +161,12 @@ The rollout path uses explicit CUDA graphs, not `torch.compile`.
 - **`torch_compile`**: opt-in (`false` by default) CUDA `torch.compile(backend="inductor", dynamic=True)`
   compilation for Encoding v2 PPO Optimize (Actor/Critic forward, loss and
   backward plus no-grad reference and rollout evaluation). Rollout continues to
-  use explicit CUDA Graphs (`cuda_graphs`). Packed varlen attention and token
-  packing are exposed via `torch.library.custom_op` so Dynamo traces a single
-  graph per compiled callable with zero graph breaks and zero steady-state
-  recompiles across variable history/candidate lengths, warmup-to-PPO phase
-  transitions, and entropy schedules. Models themselves are not wrapped in
-  `OptimizedModule`, preserving checkpoint and recovery keys. Unavailable
-  Triton/Inductor (e.g., Windows without Triton), deterministic mode, oversized
-  histories (`>256`), or first-compile backend errors safely fall back to eager
-  execution while keeping `FiniteChecks` nonfinite `ValueError` checks strict.
-  Recommended for Linux CUDA runs above ~100–150 PPO iterations (cold compile)
-  or resumed runs with a warm Inductor cache; keep `false` for short runs.
+  use explicit CUDA Graphs when requested. Compiling functions rather than
+  wrapping modules preserves checkpoint keys. Unavailable Triton/Inductor,
+  deterministic mode and histories longer than 256 events use eager execution.
+  A backend failure during setup or forward disables compilation for the rest
+  of the runtime. Nonfinite values still fail before backward; OOM and errors
+  during backward or optimizer steps are not retried.
 
 ## End-to-End Results (RTX 2070, Full History, Seed 7)
 
@@ -340,7 +335,7 @@ iterations 8–12 (`--warmup-iters 1 --ppo-iters 12 --ensure-full-pool`).
 | RTX 2070 | 0.0 | Packed Eager | 3.944 | 32.48 | 0.957 | 2.785 | 1,110.2 | 0 |
 | Colab T4 | 0.02 | Padded Eager | 5.901 | 21.73 | 1.396 | 4.184 | 1,364.9 | 0 |
 | Colab T4 | 0.02 | Packed Eager | 4.917 | 26.16 | 0.993 | 3.639 | 1,111.1 | 0 |
-| **Colab T4** | **0.02** | **Packed + Inductor** | **3.293** | **39.07 (1.49x)** | **0.972** | **2.059 (1.77x)** | **1,020.2** | ~334\* / ~157\*\* |
+| **Colab T4** | **0.02** | **Packed + Inductor** | **3.293** | **39.07 (1.49x)** | **0.972** | **2.059 (1.77x)** | **1,020.2** | 333.9\* |
 | Colab T4 | 0.0 | Packed Eager | 4.622 | 27.81 | 0.933 | 3.419 | 1,109.4 | 0 |
 | **Colab T4** | **0.0** | **Packed + Inductor** | **3.541** | **36.31 (1.31x)** | **1.001** | **2.247 (1.52x)** | **1,021.2** | **156.7** |
 | Colab L4 | 0.02 | Padded Eager | 4.142 | 30.94 | 0.759 | 3.150 | 1,366.4 | 0 |
@@ -349,7 +344,9 @@ iterations 8–12 (`--warmup-iters 1 --ppo-iters 12 --ensure-full-pool`).
 | Colab L4 | 0.0 | Packed Eager | 3.974 | 32.23 | 0.748 | 2.997 | 1,104.0 | 0 |
 | **Colab L4** | **0.0** | **Packed + Inductor** | **2.721** | **47.07 (1.46x)** | **0.754** | **1.735 (1.73x)** | **1,025.4** | **118.9** (warm) |
 
-\* T4 KL=0.02 was measured prior to stripping unused Critic candidate tensors between warmup and PPO (`333.9 s` cold compile across warmup + PPO iter 1). \*\* With the warmup→PPO Critic fix enabled (verified in T4 KL=0 and L4 KL=0.02), cold compile drops to `~157 s` on T4 and `~187 s` on L4 (and `12–24 s` on a warm disk cache).
+\* T4 KL=0.02 was measured before removing unused Critic candidates across
+warmup and PPO. The 156.7 s T4 run used the revised code **and KL=0**;
+it is not a measured cold start for KL=0.02.
 
 Key cross-hardware observations:
 
@@ -372,7 +369,7 @@ python scripts/check_ppo_amp.py runs/ppo_packed_inductor_kl002/ppo-unprofiled \
 | Packed Eager median (s) | 1.078 (1.25x) | 0.787 (1.07x) |
 | Padded + Inductor median (s) | 0.972 (1.38x) | 0.523 (1.62x) |
 | **Packed + Inductor median (s)** | **0.661 (2.03x vs Padded, 1.63x vs Packed)** | **0.445 (1.90x vs Padded, 1.77x vs Packed)** |
-| Packed + Inductor warm first-call (s) | 12.64 | 23.74 |
+| Packed + Inductor first Optimize after gradient probe (s) | 12.64 | 23.74 |
 | Skipped steps (all 4 modes, Actor / Critic) | `0 / 0` | `0 / 0` |
 | 1st-MB grad cosine (`packed_compiled` vs `packed`, Actor / Critic) | `0.999991` / `0.9999995` | `0.999992` / `0.9999998` |
 | 2-epoch update delta cosine (`packed_compiled` vs `packed`, Actor / Critic) | `0.999189` / `0.999998` | `0.999552` / `0.999998` |
@@ -380,39 +377,42 @@ python scripts/check_ppo_amp.py runs/ppo_packed_inductor_kl002/ppo-unprofiled \
 
 On a separate 128-game fixed rollout (`~5,922–5,968` rows, 48 minibatches), compiling Actor/Critic training only gave `1.50x` (T4: `4.336 → 2.889 s`, 2 frames) and `1.63x` (L4: `3.300 → 2.027 s`, 2 frames), while adding Eval/Reference compilation improved Optimize further to `1.61x` (T4: `2.699 s`, 5 frames) and `1.75x` (L4: `1.888 s`, 5 frames) with zero steady-state recompiles.
 
-### Compilation Diagnostics & Falsified Hypotheses
+### Compilation trade-offs
 
-- **Graph breaks & custom ops**: passing `_PackedAttention` (`NamedTuple` containing `cu_q`/`cu_k` tensors) into a `torch.autograd.Function` failed Dynamo tracing (`lift_tracked_freevar_to_input`). Registering `_varlen_efficient_attention_fwd/bwd` and `_pack_tokens_fwd` via `torch.library.custom_op` with exact fake/autograd kernels achieved `graph_count=1, graph_break_count=0`.
-- **Recompilation elimination**: passing raw Python `int` fields (`max_history_len`, `max_seqlen_c`) triggered 19–22 recompiles per epoch; passing a standalone `max_history_len + 2` `mark_dynamic` token (avoiding Dynamo `0/1` specialization on opening decisions and avoiding duck-shaping against a fixed base buffer), deriving `max_seqlen_c` from `candidate_mask.shape[1]`, using an in-place 0-D GPU tensor for `entropy_coef`, and replacing unused Critic candidate tensors with constant dummies reduced total compiled frames to **5** (`actor_train`, `critic_train`, `ref_eval`, `actor_eval`, `critic_eval`) with **0** steady-state recompiles.
-- **Training-time CUDA Graphs (`mode="reduce-overhead"`) — NOT retained**:
-  - On **T4**, a static-shape 16× repeat ceiling test (`B=256`, identical packed minibatch) measured `19.79 ms/mb` (`inductor dynamic=True`) vs `20.01 ms/mb` (`static`) vs `19.96 ms/mb` (`reduce-overhead`): **0% speedup** because fused Triton kernels already saturate the 70 W Turing GPU.
-  - On **L4**, the same static-shape ceiling test showed `28.94 ms/mb` (Eager) → `13.00 ms/mb` (`inductor dynamic=True`) → `4.53 ms/mb` (`reduce-overhead static`), confirming remaining host-launch headroom on Ada Lovelace. However, combining `mode="reduce-overhead"` with `dynamic=True` across multi-bucket training caused native kernel restarts on both T4 (padded) and L4 (packed), while static per-bucket compilation (`dynamic=False`) would multiply cold compile time across every `(H, C, C_max)` bucket and add CUDA graph pool/tail-gradient complexity. Training-time CUDA Graphs were therefore not retained.
+Dynamo could not trace the original packed autograd function containing a
+nested attention layout. Flat custom ops, dynamic history lengths, tensor
+entropy coefficients and constant Critic candidate shapes reduced 19–22
+recompilations per epoch to five observed graphs and no steady-state
+recompilations in the packed benchmark. This is workload-specific.
+
+Training-time CUDA Graphs (`mode="reduce-overhead"`) did not improve the
+static T4 minibatch (19.96 vs 19.79 ms). L4 improved from 13.00 to 4.53 ms
+on identical static inputs, but dynamic multi-bucket runs caused kernel
+restarts. Only rollout uses explicit CUDA Graphs.
 
 ### Realistic Training Scale: Cumulative Wall Time & `games/CU`
 
-Cumulative time includes measured cold/warm compile overhead (`comp_s + iters × steady_iter_s`). Colab CU rates below are live account measurements from `colab usage` (`T4 = 1.32 CU/hr`, `L4 = 2.73 CU/hr`; Colab burn rates are dynamic and may vary by tier/time).
+These are projections, not training runs. Approximate every iteration
+(including two warmups) by the steady PPO time above. For `N` iterations,
+`seconds = compile_cost + N × steady_iter_s` and
+`games/CU = 128 × N × 3600 / (seconds × CU_per_hour)`. Rates are account
+snapshots and can change. Each row uses its own measured startup cost.
 
-| Scale (128g/iter) | Hardware & Config | Wall Time | Compute Units | Effective `games/CU` | Steady `games/CU` |
-| --- | --- | ---: | ---: | ---: | ---: |
-| **Baseline-v2** (`2W+320P`, 41,216g) | T4 Packed Eager (KL=0.02) | 26.4 min (0.44 h) | 0.58 CU | 71,000 | 71,000 |
-| Baseline-v2 (41,216g) | **T4 Packed + Inductor (KL=0.02, 334s\* / 157s\*\*)** | **23.2 / 20.3 min** | **0.51 / 0.45 CU** | **80,600 / 92,300** | **106,000** |
-| Baseline-v2 (41,216g) | T4 Packed Eager (KL=0) | 24.8 min (0.41 h) | 0.55 CU | 75,500 | 75,500 |
-| Baseline-v2 (41,216g) | **T4 Packed + Inductor (KL=0, 157s cold)** | **21.6 min (0.36 h)** | **0.48 CU** | **86,700** | **98,600** |
-| Baseline-v2 (41,216g) | L4 Packed Eager (KL=0.02) | 21.4 min (0.36 h) | 0.97 CU | 42,400 | 42,400 |
-| Baseline-v2 (41,216g) | **L4 Packed + Inductor (KL=0.02, 187s cold)** | **17.4 min (0.29 h)** | **0.79 CU** | **52,000** | **63,300** |
-| Baseline-v2 (41,216g) | **L4 Packed + Inductor (KL=0, 119s warm)** | **16.6 min (0.28 h)** | **0.75 CU** | **54,600** | **62,000** |
-| **Extended** (`2W+768P`, 98,560g) | T4 Packed Eager (KL=0.02) | 63.1 min (1.05 h) | 1.39 CU | 71,000 | 71,000 |
-| Extended (98,560g) | **T4 Packed + Inductor (KL=0.02, 334s\* / 157s\*\*)** | **47.8 / 44.9 min** | **1.05 / 0.99 CU** | **93,700 / 99,800** | **106,000** |
-| Extended (98,560g) | **T4 Packed + Inductor (KL=0, 157s cold)** | **48.1 min (0.80 h)** | **1.06 CU** | **93,200** | **98,600** |
-| Extended (98,560g) | L4 Packed Eager (KL=0.02) | 51.1 min (0.85 h) | 2.32 CU | 42,400 | 42,400 |
-| Extended (98,560g) | **L4 Packed + Inductor (KL=0.02, 187s cold)** | **37.4 min (0.62 h)** | **1.70 CU** | **58,000** | **63,300** |
-| Extended (98,560g) | **L4 Packed + Inductor (KL=0, 119s warm)** | **36.9 min (0.62 h)** | **1.68 CU** | **58,700** | **62,000** |
+| Hardware & config | 322 iters (min, games/CU) | 770 iters (min, games/CU) | Break-even vs same-KL packed eager |
+| --- | ---: | ---: | ---: |
+| T4 eager, KL=0.02 | 26.4, 71000 | 63.1, 71000 | — |
+| T4 Inductor, KL=0.02 (earlier build) | 23.2, 80600 | 47.8, 93700 | 206 iters |
+| T4 eager, KL=0 | 24.8, 75500 | 59.3, 75500 | — |
+| T4 Inductor, KL=0 | 21.6, 86700 | 48.1, 93200 | 145 iters |
+| L4 eager, KL=0.02 | 21.4, 42400 | 51.1, 42400 | — |
+| L4 Inductor, KL=0.02 | 17.4, 52000 | 37.4, 58000 | 143 iters |
+| L4 eager, KL=0 | 21.3, 42500 | 51.0, 42500 | — |
+| L4 Inductor, KL=0 (warm) | 16.6, 54600 | 36.9, 58700 | 95 iters |
 
-**Hardware selection**:
-
-- **Lowest cost (`games/CU`)**: **Colab T4 + Packed + Inductor** delivers **1.5–1.7× more games per Compute Unit** than L4 + Inductor (`93K–106K` vs `58K–63K games/CU`) because L4 burns `2.07×` more CU/hr for `1.23–1.30×` higher E2E throughput.
-- **Fastest wall-clock**: **Colab L4 + Packed + Inductor** cuts wall time by `~22–25%` vs T4 + Inductor (`17.4 min` vs `23.2 min` at Baseline-v2; `37.4 min` vs `47.8 min` at Extended) and saves `27%` CU compared to L4 Eager.
-- **Break-even**: cold compile breaks even around `~100–150` PPO iterations (`~15–40` iterations on a warm disk cache); leave `torch_compile=false` for short smoke tests or Windows runs.
+At these rates T4 gives more games per CU, while L4 finishes sooner.
+For short runs leave `torch_compile=false`: break-even depends on the cache,
+hardware and objective. Estimate it as startup seconds divided by seconds
+saved per iteration; do not change KL just to improve throughput.
 
 ## Example configuration fragments
 
