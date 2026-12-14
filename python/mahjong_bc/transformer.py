@@ -120,8 +120,8 @@ def can_use_packed_attention(
         cu = torch.tensor([0, 1, 3], device=device, dtype=torch.int32)
         try:
             layout = _PackedAttention(cu, cu, 2, 2)
-            _VarlenEfficientAttention.apply(*qkv.detach().unbind(2), layout)
-            out = _VarlenEfficientAttention.apply(*qkv.unbind(2), layout)
+            _varlen_attention(*qkv.detach().unbind(2), layout)
+            out = _varlen_attention(*qkv.unbind(2), layout)
             torch.autograd.grad(out.sum(), qkv)
         except torch.cuda.OutOfMemoryError:
             raise
@@ -184,75 +184,163 @@ class _PackedAttention(NamedTuple):
     max_k: int
 
 
-class _VarlenEfficientAttention(torch.autograd.Function):
-    """Differentiable CUTLASS varlen attention for dropout-free PPO."""
-
-    @staticmethod
-    def forward(
-        ctx, q: Tensor, k: Tensor, v: Tensor, layout: _PackedAttention
-    ) -> Tensor:
-        need_grad = any(ctx.needs_input_grad[:3])
-        out, logsumexp, seed, offset, _, _ = (
-            torch.ops.aten._efficient_attention_forward(
-                q, k, v, None, *layout, 0.0, 0, need_grad
-            )
+def _attention_forward(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    cu_q: Tensor,
+    cu_k: Tensor,
+    max_q: int,
+    max_k: int,
+    compute_log_sumexp: bool,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    out, logsumexp, seed, offset, _, _ = (
+        torch.ops.aten._efficient_attention_forward(
+            q, k, v, None, cu_q, cu_k, max_q, max_k, 0.0, 0, compute_log_sumexp
         )
-        if need_grad:
-            ctx.save_for_backward(q, k, v, out, logsumexp, seed, offset)
-            ctx.layout = layout
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: Tensor):
-        q, k, v, out, logsumexp, seed, offset = ctx.saved_tensors
-        dq, dk, dv, _ = torch.ops.aten._efficient_attention_backward(
-            grad_out.contiguous(),
-            q,
-            k,
-            v,
-            None,
-            out,
-            *ctx.layout,
-            logsumexp,
-            0.0,
-            seed,
-            offset,
-            0,
-            False,
-        )
-        return dq, dk, dv, None
+    )
+    return out, logsumexp, seed, offset
 
 
-class _PackTokens(torch.autograd.Function):
-    """Interleave disjoint static and history tokens with zero-atomic coalesced backward."""
+def _attention_backward(
+    grad_out: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out: Tensor,
+    cu_q: Tensor,
+    cu_k: Tensor,
+    max_q: int,
+    max_k: int,
+    logsumexp: Tensor,
+    seed: Tensor,
+    offset: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    dq, dk, dv, _ = torch.ops.aten._efficient_attention_backward(
+        grad_out.contiguous(),
+        q,
+        k,
+        v,
+        None,
+        out,
+        cu_q,
+        cu_k,
+        max_q,
+        max_k,
+        logsumexp,
+        0.0,
+        seed,
+        offset,
+        0,
+        False,
+    )
+    return dq, dk, dv
 
-    @staticmethod
-    def forward(
-        ctx,
-        static_flat: Tensor,
-        history_flat: Tensor,
-        static_indices: Tensor,
-        history_indices: Tensor,
-    ) -> Tensor:
-        out = torch.empty(
-            (static_flat.shape[0] + history_flat.shape[0], static_flat.shape[1]),
-            device=static_flat.device,
-            dtype=static_flat.dtype,
-        )
-        out.index_copy_(0, static_indices, static_flat)
-        out.index_copy_(0, history_indices, history_flat)
-        ctx.save_for_backward(static_indices, history_indices)
-        return out
 
-    @staticmethod
-    def backward(ctx, grad_out: Tensor):
-        static_indices, history_indices = ctx.saved_tensors
-        return (
-            grad_out.index_select(0, static_indices),
-            grad_out.index_select(0, history_indices),
-            None,
-            None,
-        )
+def _varlen_setup_context(ctx, inputs, output) -> None:
+    q, k, v, cu_q, cu_k, max_q, max_k, _ = inputs
+    out, logsumexp, seed, offset = output
+    ctx.save_for_backward(q, k, v, out, cu_q, cu_k, logsumexp, seed, offset)
+    ctx.max_q = max_q
+    ctx.max_k = max_k
+
+
+def _varlen_backward(ctx, grad_out: Tensor, _g_lse, _g_seed, _g_offset):
+    q, k, v, out, cu_q, cu_k, logsumexp, seed, offset = ctx.saved_tensors
+    dq, dk, dv = _attention_bwd(
+        grad_out,
+        q,
+        k,
+        v,
+        out,
+        cu_q,
+        cu_k,
+        ctx.max_q,
+        ctx.max_k,
+        logsumexp,
+        seed,
+        offset,
+    )
+    return dq, dk, dv, None, None, None, None, None
+
+
+def _interleave_tokens(
+    static_flat: Tensor,
+    history_flat: Tensor,
+    static_indices: Tensor,
+    history_indices: Tensor,
+) -> Tensor:
+    out = torch.empty(
+        (static_flat.shape[0] + history_flat.shape[0], static_flat.shape[1]),
+        device=static_flat.device,
+        dtype=static_flat.dtype,
+    )
+    out.index_copy_(0, static_indices, static_flat)
+    out.index_copy_(0, history_indices, history_flat)
+    return out
+
+
+def _pack_tokens_setup_context(ctx, inputs, output) -> None:
+    _, _, static_indices, history_indices = inputs
+    ctx.save_for_backward(static_indices, history_indices)
+
+
+def _pack_tokens_backward(ctx, grad_out: Tensor):
+    static_indices, history_indices = ctx.saved_tensors
+    return (
+        grad_out.index_select(0, static_indices),
+        grad_out.index_select(0, history_indices),
+        None,
+        None,
+    )
+
+
+# Dynamo cannot lift the tensor fields of _PackedAttention through a custom
+# autograd.Function. Expose flat inputs and keep the private CUTLASS ABI opaque.
+if hasattr(torch.library, "custom_op"):
+    _attention_fwd = torch.library.custom_op(
+        "mahjong_bc::varlen_efficient_attention_fwd", _attention_forward, mutates_args=()
+    )
+    # ATen already implements the corresponding fake forward.
+    _attention_fwd.register_fake(_attention_forward)
+    _attention_bwd = torch.library.custom_op(
+        "mahjong_bc::varlen_efficient_attention_bwd", _attention_backward, mutates_args=()
+    )
+
+    @_attention_bwd.register_fake
+    def _attention_backward_fake(grad_out, q, k, v, *args):
+        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+
+    _attention_fwd.register_autograd(_varlen_backward, setup_context=_varlen_setup_context)
+    _pack_tokens = torch.library.custom_op(
+        "mahjong_bc::pack_tokens_fwd", _interleave_tokens, mutates_args=()
+    )
+    _pack_tokens.register_fake(_interleave_tokens)
+    _pack_tokens.register_autograd(
+        _pack_tokens_backward, setup_context=_pack_tokens_setup_context
+    )
+else:
+    # PyTorch 2.1–2.3 supports the same autograd formulas but not custom_op.
+    class _Attention(torch.autograd.Function):
+        forward = staticmethod(_attention_forward)
+        setup_context = staticmethod(_varlen_setup_context)
+        backward = staticmethod(_varlen_backward)
+
+    class _PackTokens(torch.autograd.Function):
+        forward = staticmethod(_interleave_tokens)
+        setup_context = staticmethod(_pack_tokens_setup_context)
+        backward = staticmethod(_pack_tokens_backward)
+
+    _attention_fwd = _Attention.apply
+    _attention_bwd = _attention_backward
+    _pack_tokens = _PackTokens.apply
+
+
+def _varlen_attention(q: Tensor, k: Tensor, v: Tensor, layout: _PackedAttention) -> Tensor:
+    need_grad = torch.is_grad_enabled() and (
+        q.requires_grad or k.requires_grad or v.requires_grad
+    )
+    return _attention_fwd(q, k, v, *layout, need_grad)[0]
 
 
 def _embedding(name: str, dim: int) -> nn.Embedding:
@@ -377,7 +465,7 @@ class MultiHeadAttention(nn.Module):
         if isinstance(key_mask, _PackedAttention):
             if self.training and self.dropout:
                 raise ValueError("packed attention requires dropout-free PPO")
-            out = _VarlenEfficientAttention.apply(
+            out = _varlen_attention(
                 q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), key_mask
             ).squeeze(0)
         else:
@@ -530,11 +618,18 @@ class _HistoryTemporalEncoding(nn.Module):
     def forward_packed(
         self, pos: Tensor, recency: Tensor, length: int, *, dtype: torch.dtype
     ) -> Tensor:
-        if not length:
-            return self.proj(
-                torch.empty((*pos.shape, self.d_model), device=pos.device, dtype=dtype)
-            )
-        pos_t, rec_t = self._sinusoidal_tables(length, pos.device, dtype)
+        if hasattr(torch.compiler, "is_compiling") and torch.compiler.is_compiling():
+            # Compiled callers fall back to eager when length exceeds the cached table.
+            pos_t = self._sin_pos_table.to(dtype=dtype)
+            rec_t = self._sin_rec_table.to(dtype=dtype)
+        else:
+            if not length:
+                return self.proj(
+                    torch.empty(
+                        (*pos.shape, self.d_model), device=pos.device, dtype=dtype
+                    )
+                )
+            pos_t, rec_t = self._sinusoidal_tables(length, pos.device, dtype)
         if not torch.is_grad_enabled():
             # In inference/eval, pre-projecting the small basis tables skips the
             # B*H GEMM and cat without triggering embedding_dense_backward.
@@ -959,7 +1054,7 @@ class MahjongStateEncoder(nn.Module):
     ) -> Tensor:
         global_tok, players, tiles, history = self._embed(inputs)
         static = torch.cat((global_tok, players, tiles), dim=1).flatten(0, 1)
-        tokens = _PackTokens.apply(
+        tokens = _pack_tokens(
             static, history, inputs.static_indices, inputs.history_indices
         )
         cu, width = inputs.cu_seqlens_t, inputs.max_seqlen_t
@@ -1183,8 +1278,9 @@ class MahjongTransformerPolicy(nn.Module):
             flat_logits = self.candidate_decoder(
                 inputs.candidates, None, memory, layout, self.state_encoder.embeddings
             )
-            batch_size = inputs.batch_size
-            slots = batch_size * inputs.max_seqlen_c
+            batch_size = inputs.tiles.shape[0]
+            max_c = inputs.candidate_mask.shape[1]
+            slots = batch_size * max_c
             # Graph tails get distinct scratch slots, never duplicate writes.
             out = torch.zeros(
                 (slots + flat_logits.numel(),),
@@ -1193,7 +1289,7 @@ class MahjongTransformerPolicy(nn.Module):
             )
             return out.index_copy_(0, inputs.candidate_slot_indices, flat_logits)[
                 :slots
-            ].view(batch_size, inputs.max_seqlen_c)
+            ].view(batch_size, max_c)
         encoded = self.encode_state(inputs, validate=validate)
         return self.score_encoded(encoded, inputs.candidates, inputs.candidate_mask)
 

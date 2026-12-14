@@ -3,9 +3,9 @@
 The three tiers separate model execution, simulation and data movement, and
 end-to-end training. The first measurements are historical RTX 2070 results
 from PR #68 (`119ce33`) relative to `38a3779`. They predate the single-tail
-minibatch planner and pre-backward AMP checks. The packed PPO comparison below
-uses a different baseline and workload. Neither is a sizing guarantee for
-other hardware; no T4 timings were collected.
+minibatch planner and pre-backward AMP checks. The packed PPO comparison and
+cross-hardware RTX 2070 / Colab T4 / Colab L4 Inductor measurements below use
+the PR #71 (`30423c9`) full-pool distilled checkpoint workload.
 
 ## Environment & Model
 
@@ -158,6 +158,15 @@ The rollout path uses explicit CUDA graphs, not `torch.compile`.
 - With `kl_coef=0` PPO skips the frozen reference only during training and
   still evaluates `reference_kl`. Changing the coefficient **changes the
   objective**; it is not a transparent performance option.
+- **`torch_compile`**: opt-in (`false` by default) CUDA `torch.compile(backend="inductor", dynamic=True)`
+  compilation for Encoding v2 PPO Optimize (Actor/Critic forward, loss and
+  backward plus no-grad reference and rollout evaluation). Rollout continues to
+  use explicit CUDA Graphs when requested. Compiling functions rather than
+  wrapping modules preserves checkpoint keys. Unavailable Triton/Inductor,
+  deterministic mode and histories longer than 256 events use eager execution.
+  A backend failure during setup or forward disables compilation for the rest
+  of the runtime. Nonfinite values still fail before backward; OOM and errors
+  during backward or optimizer steps are not retried.
 
 ## End-to-End Results (RTX 2070, Full History, Seed 7)
 
@@ -293,6 +302,118 @@ reference forward even at zero KL. Exclude padding, embeddings, elementwise
 ops and optimizer math. This is a model-work estimate, not executed instructions.
 No E2E MFU is inferred from learner rows alone; opponent work is not covered.
 
+## Cross-Hardware Baseline & Inductor Optimization (RTX 2070, Colab T4, Colab L4)
+
+All measurements below use the PR #71 (`30423c9`) native build (`prebuilt-30423c976580`
+on Colab Linux, matching local native build on Windows), the same distilled Small
+Transformer checkpoint (`student-v2-best.pt`, SHA-256
+`0ca583579e0169197ddda2e6749811bb1a7a5cf23001b7817311406442084d01`), full history
+(`max_history_len=null`), `128` games/iter, `concurrent_games=128`, `batch_size=128`,
+`minibatch_size=256`, `epochs=2`, `history_capacity=8`, `publication_interval=1`,
+`amp=true`, `length_bucketing=true`, `cuda_graphs=true`, seed 7,
+`OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`, averaging steady-state full-pool PPO
+iterations 8–12 (`--warmup-iters 1 --ppo-iters 12 --ensure-full-pool`).
+
+### Hardware, runtime environment & Packed Attention status
+
+| Item | Local RTX 2070 | Colab T4 | Colab L4 |
+| --- | --- | --- | --- |
+| GPU / Arch / SMs | RTX 2070 (SM 7.5, 36 SMs) | Tesla T4 (SM 7.5, 40 SMs) | NVIDIA L4 (SM 8.9, 58 SMs) |
+| VRAM / Power / Max SM Clock | 8 GiB / 115 W / WDDM | 15 GiB / 70 W / 1,590 MHz | 22.5 GiB / 72 W / 2,040 MHz |
+| Host CPU / RAM | Ryzen 7 3700X (16T) / 32 GiB | Xeon 2.0 GHz (2 vCPU) / 12.7 GiB | Xeon 2.2 GHz (12 vCPU) / 53.0 GiB |
+| OS / Python / PyTorch | Win 10 / 3.12.10 / 2.14.1+cu126 | Linux 6.6 / 3.13.18 / 2.14.1+cu130 | Linux 6.6 / 3.13.18 / 2.14.1+cu130 |
+| Triton / `can_use_inductor` | Unavailable (`false`) | Triton 3.8.0 (`true`) | Triton 3.8.0 (`true`) |
+| `can_use_packed_attention` (FP16 / FP32) | `true` / `true` | `true` / `true` | `true` / `true` |
+| Live Colab CU rate (`colab usage`) | — | `1.32 CU/hr` | `2.73 CU/hr` |
+
+### End-to-End PPO Throughput (Steady Full-Pool Iters 8–12)
+
+| Hardware | KL | Variant | Steady Iter (s) | E2E (games/s) | Rollout (s) | Optimize (s) | Peak Alloc (MiB) | Compile Cost (s) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX 2070 | 0.02 | Padded Eager | 4.726 | 27.09 | 1.263 | 3.264 | 1,364.2 | 0 |
+| RTX 2070 | 0.02 | Packed Eager | 3.965 | 32.29 | 1.003 | 2.763 | 1,114.0 | 0 |
+| RTX 2070 | 0.0 | Packed Eager | 3.944 | 32.48 | 0.957 | 2.785 | 1,110.2 | 0 |
+| Colab T4 | 0.02 | Padded Eager | 5.901 | 21.73 | 1.396 | 4.184 | 1,364.9 | 0 |
+| Colab T4 | 0.02 | Packed Eager | 4.917 | 26.16 | 0.993 | 3.639 | 1,111.1 | 0 |
+| **Colab T4** | **0.02** | **Packed + Inductor** | **3.293** | **39.07 (1.49x)** | **0.972** | **2.059 (1.77x)** | **1,020.2** | 333.9\* |
+| Colab T4 | 0.0 | Packed Eager | 4.622 | 27.81 | 0.933 | 3.419 | 1,109.4 | 0 |
+| **Colab T4** | **0.0** | **Packed + Inductor** | **3.541** | **36.31 (1.31x)** | **1.001** | **2.247 (1.52x)** | **1,021.2** | **156.7** |
+| Colab L4 | 0.02 | Padded Eager | 4.142 | 30.94 | 0.759 | 3.150 | 1,366.4 | 0 |
+| Colab L4 | 0.02 | Packed Eager | 3.979 | 32.18 | 0.765 | 2.980 | 1,110.4 | 0 |
+| **Colab L4** | **0.02** | **Packed + Inductor** | **2.668** | **48.03 (1.49x)** | **0.754** | **1.678 (1.78x)** | **1,022.4** | **186.8** |
+| Colab L4 | 0.0 | Packed Eager | 3.974 | 32.23 | 0.748 | 2.997 | 1,104.0 | 0 |
+| **Colab L4** | **0.0** | **Packed + Inductor** | **2.721** | **47.07 (1.46x)** | **0.754** | **1.735 (1.73x)** | **1,025.4** | **118.9** (warm) |
+
+\* T4 KL=0.02 was measured before removing unused Critic candidates across
+warmup and PPO. The 156.7 s T4 run used the revised code **and KL=0**;
+it is not a measured cold start for KL=0.02.
+
+Key cross-hardware observations:
+
+- **Linux Rollout vs Windows WDDM**: T4 Linux Rollout (`0.993 s`) matches RTX 2070 Windows (`1.003 s`), while L4 Rollout reaches `0.754 s` (`170 games/s`).
+- **Why L4 Eager underperformed**: in Eager mode on L4, `actor_check` / `critic_check` sync waits were only `8.8 ms` / `9.6 ms` across 36 updates (`<0.3 ms/step`), showing that the 58-SM L4 GPU finished work faster than the 2.2 GHz Xeon could launch eager ops. That left L4 Eager (`32.18 g/s`) no faster than RTX 2070 (`32.29 g/s`) and Packed only `1.06x` faster than Padded. Inductor kernel fusion eliminates most eager launches and unlocks `48.03 g/s` (`1.49x` E2E, `1.78x` Optimize).
+- **Peak memory**: Inductor reduces peak allocated VRAM by `~88–91 MiB` vs Packed Eager (`1,111 → 1,020 MiB`) and `~345 MiB` vs Padded Eager by fusing intermediate activations.
+
+### Fixed Real-Rollout Ablation & AMP Numerical Verification (`check_ppo_amp.py --torch-compile`, KL=0.02)
+
+Run on the trained KL=0.02 checkpoint with 32 concurrent 4N games and 3 alternating timed repeats after 1 warmup/compile repeat:
+
+```sh
+python scripts/check_ppo_amp.py runs/ppo_packed_inductor_kl002/ppo-unprofiled \
+  --games 32 --repeats 3 --torch-compile
+```
+
+| Metric (KL=0.02, 32g) | Colab T4 (`1,563` rows) | Colab L4 (`1,484` rows) |
+| --- | ---: | ---: |
+| Padded Eager median (s) | 1.344 (1.00x) | 0.845 (1.00x) |
+| Packed Eager median (s) | 1.078 (1.25x) | 0.787 (1.07x) |
+| Padded + Inductor median (s) | 0.972 (1.38x) | 0.523 (1.62x) |
+| **Packed + Inductor median (s)** | **0.661 (2.03x vs Padded, 1.63x vs Packed)** | **0.445 (1.90x vs Padded, 1.77x vs Packed)** |
+| Packed + Inductor first Optimize after gradient probe (s) | 12.64 | 23.74 |
+| Skipped steps (all 4 modes, Actor / Critic) | `0 / 0` | `0 / 0` |
+| 1st-MB grad cosine (`packed_compiled` vs `packed`, Actor / Critic) | `0.999991` / `0.9999995` | `0.999992` / `0.9999998` |
+| 2-epoch update delta cosine (`packed_compiled` vs `packed`, Actor / Critic) | `0.999189` / `0.999998` | `0.999552` / `0.999998` |
+| 2-epoch update max abs diff (Actor / Critic) | `0.000911` / `0.000027` | `0.002928` / `0.000015` |
+
+On a separate 128-game fixed rollout (`~5,922–5,968` rows, 48 minibatches), compiling Actor/Critic training only gave `1.50x` (T4: `4.336 → 2.889 s`, 2 frames) and `1.63x` (L4: `3.300 → 2.027 s`, 2 frames), while adding Eval/Reference compilation improved Optimize further to `1.61x` (T4: `2.699 s`, 5 frames) and `1.75x` (L4: `1.888 s`, 5 frames) with zero steady-state recompiles.
+
+### Compilation trade-offs
+
+Dynamo could not trace the original packed autograd function containing a
+nested attention layout. Flat custom ops, dynamic history lengths, tensor
+entropy coefficients and constant Critic candidate shapes reduced 19–22
+recompilations per epoch to five observed graphs and no steady-state
+recompilations in the packed benchmark. This is workload-specific.
+
+Training-time CUDA Graphs (`mode="reduce-overhead"`) did not improve the
+static T4 minibatch (19.96 vs 19.79 ms). L4 improved from 13.00 to 4.53 ms
+on identical static inputs, but dynamic multi-bucket runs caused kernel
+restarts. Only rollout uses explicit CUDA Graphs.
+
+### Realistic Training Scale: Cumulative Wall Time & `games/CU`
+
+These are projections, not training runs. Approximate every iteration
+(including two warmups) by the steady PPO time above. For `N` iterations,
+`seconds = compile_cost + N × steady_iter_s` and
+`games/CU = 128 × N × 3600 / (seconds × CU_per_hour)`. Rates are account
+snapshots and can change. Each row uses its own measured startup cost.
+
+| Hardware & config | 322 iters (min, games/CU) | 770 iters (min, games/CU) | Break-even vs same-KL packed eager |
+| --- | ---: | ---: | ---: |
+| T4 eager, KL=0.02 | 26.4, 71000 | 63.1, 71000 | — |
+| T4 Inductor, KL=0.02 (earlier build) | 23.2, 80600 | 47.8, 93700 | 206 iters |
+| T4 eager, KL=0 | 24.8, 75500 | 59.3, 75500 | — |
+| T4 Inductor, KL=0 | 21.6, 86700 | 48.1, 93200 | 145 iters |
+| L4 eager, KL=0.02 | 21.4, 42400 | 51.1, 42400 | — |
+| L4 Inductor, KL=0.02 | 17.4, 52000 | 37.4, 58000 | 143 iters |
+| L4 eager, KL=0 | 21.3, 42500 | 51.0, 42500 | — |
+| L4 Inductor, KL=0 (warm) | 16.6, 54600 | 36.9, 58700 | 95 iters |
+
+At these rates T4 gives more games per CU, while L4 finishes sooner.
+For short runs leave `torch_compile=false`: break-even depends on the cache,
+hardware and objective. Estimate it as startup seconds divided by seconds
+saved per iteration; do not change KL just to improve throughput.
+
 ## Example configuration fragments
 
 ### Distillation
@@ -331,7 +452,8 @@ No E2E MFU is inferred from learner rows alone; opponent work is not covered.
   "max_history_len": null,
   "amp": true,
   "length_bucketing": true,
-  "cuda_graphs": true
+  "cuda_graphs": true,
+  "torch_compile": true
 }
 ```
 

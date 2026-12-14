@@ -384,10 +384,11 @@ def validate_encoding_config(
             or config.history_batch_capacity is not None
             or config.length_bucketing
             or config.cuda_graphs
+            or config.torch_compile
         ):
             raise ValueError(
-                "max_history_len, history_batch_capacity, length_bucketing, and "
-                "cuda_graphs require Encoding v2"
+                "max_history_len, history_batch_capacity, length_bucketing, "
+                "cuda_graphs, and torch_compile require Encoding v2"
             )
         return
     if checkpoint_window is not None and config.max_history_len != checkpoint_window:
