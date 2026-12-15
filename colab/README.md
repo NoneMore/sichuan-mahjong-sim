@@ -73,6 +73,13 @@ colab exec -s mahjong --timeout 900 -f colab/v2_gpu_smoke.py
 Override defaults with `--env` variables such as `MAHJONG_V2_CHECKPOINT`,
 `MAHJONG_V1_OPPONENT`, `MAHJONG_RL_GAMES_PER_ITER`, `MAHJONG_RL_MAX_HISTORY_LEN`,
 `MAHJONG_RL_HISTORY_BATCH_CAPACITY`, or `MAHJONG_RL_CANDIDATE_BATCH_CAPACITY`.
+For production AAC/execution-stack validation set
+`MAHJONG_RL_CRITIC_ARCHITECTURE=privileged`, `MAHJONG_RL_AMP=1`,
+`MAHJONG_RL_LENGTH_BUCKETING=1`, `MAHJONG_RL_CUDA_GRAPHS=1`,
+`MAHJONG_RL_PACKED_ATTENTION=1`, `MAHJONG_RL_TORCH_COMPILE=1` and optionally
+`MAHJONG_RL_GRADIENT_PROBE_INTERVAL`; the smoke script fails if the Actor falls
+back to eager when compile is requested. See the
+[AAC validation protocol](../docs/aac-validation-protocol.md).
 
 ## Policy distillation GPU smoke and small-scale run
 

@@ -22,6 +22,17 @@ def _env_int(name: str, default: int | None = None) -> int | None:
     return default if not raw else int(raw)
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise SystemExit(f"invalid boolean value for {name}: {raw!r}")
+
+
 def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> str:
     print("\n$ " + " ".join(cmd), flush=True)
     completed = subprocess.run(
@@ -82,6 +93,17 @@ def main() -> int:
     history_cap = _env_int("MAHJONG_RL_HISTORY_BATCH_CAPACITY", None)
     candidate_cap = _env_int("MAHJONG_RL_CANDIDATE_BATCH_CAPACITY", None)
     arena_seeds = _env_int("MAHJONG_ARENA_SEEDS", 2)
+    critic_architecture = os.environ.get("MAHJONG_RL_CRITIC_ARCHITECTURE", "").strip()
+    amp = _env_bool("MAHJONG_RL_AMP", False)
+    length_bucketing = _env_bool("MAHJONG_RL_LENGTH_BUCKETING", False)
+    cuda_graphs = _env_bool("MAHJONG_RL_CUDA_GRAPHS", False)
+    packed_attention = _env_bool("MAHJONG_RL_PACKED_ATTENTION", True)
+    torch_compile = _env_bool("MAHJONG_RL_TORCH_COMPILE", False)
+    gradient_probe = _env_int("MAHJONG_RL_GRADIENT_PROBE_INTERVAL", None)
+    critic_d_model = _env_int("MAHJONG_RL_CRITIC_D_MODEL", None)
+    critic_layers = _env_int("MAHJONG_RL_CRITIC_LAYERS", None)
+    critic_heads = _env_int("MAHJONG_RL_CRITIC_HEADS", None)
+    critic_ffn_hidden = _env_int("MAHJONG_RL_CRITIC_FFN_HIDDEN", None)
 
     rl_config: dict = {
         "device": device,
@@ -95,7 +117,24 @@ def main() -> int:
         "minibatch_size": minibatch_size,
         "history_capacity": 2,
         "publication_interval": 1,
+        "amp": amp,
+        "length_bucketing": length_bucketing,
+        "cuda_graphs": cuda_graphs,
+        "packed_attention": packed_attention,
+        "torch_compile": torch_compile,
     }
+    if critic_architecture:
+        rl_config["critic_architecture"] = critic_architecture
+    if gradient_probe is not None:
+        rl_config["actor_gradient_probe_interval"] = gradient_probe
+    for key, value in (
+        ("critic_d_model", critic_d_model),
+        ("critic_layers", critic_layers),
+        ("critic_heads", critic_heads),
+        ("critic_ffn_hidden", critic_ffn_hidden),
+    ):
+        if value is not None:
+            rl_config[key] = value
     if max_history_len is not None:
         rl_config["max_history_len"] = max_history_len
     if history_cap is not None:
@@ -163,6 +202,37 @@ def main() -> int:
 
     # 3) Verify committed history and export standalone v3 policy checkpoint.
     _run([*rl_cmd, "verify-history", "--run-dir", str(run_dir)], cwd=work, env=env)
+    from mahjong_rl.recovery import read_commit
+
+    commit = read_commit(run_dir)
+    last_diagnostics = commit["last_diagnostics"]
+    compile_execution = last_diagnostics.get("compile_execution")
+    if torch_compile:
+        if not isinstance(compile_execution, dict):
+            raise SystemExit(
+                "torch_compile instrumentation missing compile_execution diagnostics"
+            )
+        calls = compile_execution["calls"]
+        if not compile_execution.get("compiled_initialized"):
+            raise SystemExit("torch_compile fell back to eager Optimize initialization")
+        if calls["actor_train"]["compiled"] <= 0 or calls["actor_train"]["eager"]:
+            raise SystemExit(
+                "Actor did not stay on the compiled production path: "
+                f"{compile_execution.get('eager_reasons')}"
+            )
+        if calls["actor_eval"]["eager"]:
+            raise SystemExit(
+                "Actor evaluation fell back to eager: "
+                f"{compile_execution.get('eager_reasons')}"
+            )
+        if critic_architecture == "full":
+            if calls["critic_train"]["compiled"] <= 0 or calls["critic_train"]["eager"]:
+                raise SystemExit("full Critic did not stay on compiled path")
+        elif critic_architecture == "privileged":
+            if calls["critic_train"]["compiled"] != 0:
+                raise SystemExit("privileged Critic unexpectedly used compile")
+            if not compile_execution.get("privileged_critic_eager"):
+                raise SystemExit("privileged Critic eager path not recorded")
     _run(
         [*rl_cmd, "export", "--run-dir", str(run_dir), "--out", str(export_path)],
         cwd=work,
@@ -231,6 +301,11 @@ def main() -> int:
         "rollout_decisions_per_second": prof["rollout_eligible_learner_decisions_per_second"],
         "optimize_rows_per_second": prof["optimize_rows_per_second"],
         "history_length_distribution": prof["history_length_distribution"],
+        "critic_architecture": commit["config"]["critic_architecture"],
+        "compile_execution": compile_execution,
+        "out_of_sample_explained_variance": last_diagnostics.get(
+            "out_of_sample_explained_variance"
+        ),
         "gpu_memory": gpu_mem,
         "max_allocated_mib": None
         if gpu_mem is None
