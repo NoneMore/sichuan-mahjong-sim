@@ -30,10 +30,9 @@ Heuristic Teacher, outperforming the RL Baseline v2 panel by `+0.1075 ± 0.0100`
 vs-Teacher gain over `p0` (`+0.0121 ± 0.0109`, `95% CI [-0.0093, +0.0335]`) is
 positive on all three seeds but does not reach per-seed 95% CI significance.
 
-An opt-in lightweight asymmetric Critic with a separate training-only
-privileged state channel is available for experimental comparison; see the
-[asymmetric Critic protocol](../docs/asymmetric-critic.md). It is not part of
-the confirmed Baseline v3 panel and is not yet Baseline v4.
+[Asymmetric Actor-Critic training](../docs/asymmetric-critic.md) optionally
+gives a lightweight Critic access to a separate training-only state channel.
+It is not part of the confirmed Baseline v3 panel.
 
 Follow-up validation-only tuning on Colab T4 showed that
 `games_per_iteration = 512`, `minibatch_size = 1024`, `critic_lr = 1e-4`, and
@@ -150,7 +149,7 @@ below:
 | `critic_architecture` | `full` | `full` keeps the existing control Critic; `privileged` selects the experimental fixed-size, history-free Critic using `TrainingHiddenView` (Encoding v2 only) |
 | `critic_d_model`, `critic_layers`, `critic_heads`, `critic_ffn_hidden` | 64, 1, 4, 128 | Privileged Critic size and depth (`critic_d_model` must be divisible by `critic_heads`) |
 | `actor_lr_schedule`, `critic_lr_schedule`, `entropy_schedule` | Constant | Optional `linear` or `cosine` schedules with `horizon` and `end_factor` |
-| `actor_gradient_probe_interval` | 0 | Probe pre-update Actor gradient variance every N PPO iterations (0 disables); see the [diagnostic protocol](../docs/asymmetric-critic.md#diagnostics) |
+| `actor_gradient_probe_interval` | 0 | Probe pre-update Actor gradient variance every N PPO iterations (0 disables); see the [AAC diagnostics](../docs/asymmetric-critic.md#diagnostics) |
 | `actor_max_grad_norm`, `critic_max_grad_norm` | 0.5, 0.5 | Independent gradient clipping limits |
 | `gae_lambda`, `clip_epsilon` | 0.95, 0.2 | GAE parameter in [0, 1] and PPO clipping parameter in (0, 1) |
 | `kl_coef`, `entropy_coef` | 0.02, 0.01 | Nonnegative coefficients for Actor KL to the frozen reference and entropy |
