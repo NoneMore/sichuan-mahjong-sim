@@ -90,6 +90,7 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
         concurrent_games=2,
         batch_size=8,
         minibatch_size=32,
+        length_bucketing=True,
         teacher_cache_bytes=0,
     )
     models = Models.create(small_v2_model, config)
@@ -122,7 +123,6 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
         history = runtime.history_selectors(plan)
         learner = LearnerSelector(
             models.actor,
-            models.critic,
             torch.device("cpu"),
             gen,
             1,
@@ -190,20 +190,28 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
             if opp_draws.any():
                 assert (step.history[opp_draws, tile_col] == unknown_tile).all()
 
-    # Rollout log_prob and value match recomputation with the un-updated model,
-    # both individually and via dynamic + static-capacity OptimizeBatches.
+    # Rollout log_prob and batched pre-optimize Critic values match recomputation.
     with torch.no_grad():
         sample_steps = all_steps[: min(24, len(all_steps))]
         for step in sample_steps:
             solo = pad_decision_inputs_v2([step])
             logs = legal_log_probs(models.actor, solo)
-            val = critic_values(models.critic, solo)
             assert logs[0, step.behavior.index].item() == pytest.approx(
                 step.behavior.log_prob, abs=2e-5
             )
-            assert val[0].item() == pytest.approx(step.behavior.value, abs=2e-5)
 
-        targets = training.prepare_targets(fast_out, 1, config)
+        opt = OptimizeRuntime(models, config)
+        original, targets, rollout_values = opt._prepare_batches(fast_out, 1, ppo=True)
+        assert len(rollout_values) == len(all_steps)
+        assert not torch.equal(original.eval_order, torch.arange(len(all_steps)))
+        for step, value in zip(
+            sample_steps, rollout_values[: len(sample_steps)], strict=True
+        ):
+            solo = pad_decision_inputs_v2([step])
+            assert critic_values(models.critic, solo)[0].item() == pytest.approx(
+                value.item(), abs=2e-5
+            )
+
         for adapter in (
             adapter_for_encoding(models.actor.encoding_version),
             adapter_for_encoding(
@@ -212,7 +220,8 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
                 candidate_batch_capacity=32,
             ),
         ):
-            batches = OptimizeBatches(targets, config, ppo=True, adapter=adapter)
+            batches = OptimizeBatches(targets.rows, config, ppo=True, adapter=adapter)
+            batches.bind_targets(targets)
             batch = batches.batch(torch.arange(len(sample_steps)), training=True)
             assert batch.policy is not None
             if adapter.history_batch_capacity is not None:
@@ -233,16 +242,12 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
             recomputed_v = critic_values(
                 models.critic, batch.critic_inputs, validate=False
             )
-            expected_v = torch.tensor(
-                [s.behavior.value for s in sample_steps], dtype=torch.float32
+            torch.testing.assert_close(
+                recomputed_v, rollout_values[: len(sample_steps)], rtol=0, atol=2e-5
             )
-            torch.testing.assert_close(recomputed_v, expected_v, rtol=0, atol=2e-5)
 
         # Before any update, OptimizeRuntime._evaluate must see zero clipping and ~0 old/new KL.
-        opt = OptimizeRuntime(models, config)
-        eval_metrics = opt._evaluate(
-            OptimizeBatches(targets, config, ppo=True, adapter=opt.adapter)
-        )
+        eval_metrics = opt._evaluate(original)
         assert eval_metrics["clipping_fraction"] == 0.0
         assert eval_metrics["approx_old_new_kl"] == pytest.approx(0.0, abs=1e-6)
 
@@ -386,7 +391,7 @@ def test_v2_padding_invariance_disjoint_params_finite_grads_and_validation(
     ):
         d = _mock_decision(**kwargs)
         req = DecisionRequest(spec.game_id, spec.seed, "N", d)
-        beh = Behavior(decision_key(req), 1, 0, -0.5, 0.0)
+        beh = Behavior(decision_key(req), 1, 0, -0.5)
         with pytest.raises(ValueError, match=match):
             Collector(1, "ppo", adapter=adapter_for_encoding(2)).accept(
                 AcceptedDecision(req, 0, False, beh)

@@ -344,6 +344,13 @@ def test_observation_surface_is_isolated_and_hidden_information_free() -> None:
         "seat_encoding_versions",
         "step",
         "teacher_index",
+        "training_hidden_view",
+    }
+
+    # Only a separate training snapshot may reveal concealed opponent hands.
+    hidden = env.training_hidden_view()
+    assert {name for name in dir(hidden) if not name.startswith("__")} == {
+        "exchange_complete", "exchanges", "hand_counts", "pass_locks"
     }
 
     # The encoded state has exactly one per-tile own-hand vector; every other

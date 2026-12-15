@@ -71,6 +71,7 @@ class _HistorySelector:
                 self.adapter,
                 self.generator,
                 params=self._graph_params,
+                return_log_probs=False,
                 pipelined=pipelined,
             )
             if pending is not None:

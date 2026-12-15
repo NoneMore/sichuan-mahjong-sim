@@ -13,7 +13,7 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 from mahjong_bc.transformer import _INITIAL_TEMPORAL_CACHE, RMSNorm
-from mahjong_rl import rollout, training
+from mahjong_rl import rollout
 from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
 from mahjong_rl._optimize_batches import OptimizeBatches
 from mahjong_rl._optimize_runtime import OptimizeRuntime
@@ -56,18 +56,17 @@ def padded_attention(q, k, v, layout):
     return out.transpose(1, 2)[queries].unsqueeze(0)
 
 
-def check_rows(rt, runner, targets, positions):
-    cfg, models = rt.config, rt.models
-    batches = OptimizeBatches(targets, cfg, ppo=True, adapter=rt.adapter, packed=True)
-    behavior = torch.stack(
-        (targets.old_logs, torch.tensor([r.behavior.value for r in targets.rows])), 1
-    )
+def check_rows(rt, runner, batches, targets, positions, rollout_values):
+    models = rt.models
+    behavior = torch.stack((targets.old_logs, rollout_values), 1)
+    half_critic = deepcopy(models.critic).eval().requires_grad_(False).half()
 
     def predict(inputs, selected, *, half=False, grad=False):
-        source = runner if half else models
+        actor = runner.actor if half else models.actor
+        critic = half_critic if half else models.critic
         with torch.set_grad_enabled(grad):
-            logs = legal_log_probs(source.actor, inputs, validate=False, amp=not half)
-            values = critic_values(source.critic, inputs, validate=False, amp=not half)
+            logs = legal_log_probs(actor, inputs, validate=False, amp=not half)
+            values = critic_values(critic, inputs, validate=False, amp=not half)
             return (
                 torch.stack((logs.gather(1, selected[:, None]).flatten(), values), 1)
                 .detach()
@@ -98,7 +97,8 @@ def check_rows(rt, runner, targets, positions):
                     train - padded,
                     train - sdpa,
                     train - fp32_norm,
-                    template - behavior[pos],
+                    # Only the Actor uses the half template during rollout.
+                    torch.stack((template[:, 0], inference[:, 1]), 1) - behavior[pos],
                 )
             )
         )
@@ -116,7 +116,7 @@ def check_rows(rt, runner, targets, positions):
     ]
     return {
         "ratio": [ratio.min().item(), ratio.max().item()],
-        "clipped": int(((ratio - 1).abs() > cfg.clip_epsilon).sum()),
+        "clipped": int(((ratio - 1).abs() > rt.config.clip_epsilon).sum()),
         "abs_p99_max": {
             k: v.abs().quantile(torch.tensor([0.99, 1.0]), dim=0).tolist()
             for k, v in zip(names, errors, strict=True)
@@ -126,8 +126,13 @@ def check_rows(rt, runner, targets, positions):
 
 def gradients(rt, targets, pos, ppo_step):
     batches = OptimizeBatches(
-        targets, rt.config, ppo=True, adapter=rt.adapter, packed=rt.packed
+        targets.rows,
+        rt.config,
+        ppo=True,
+        adapter=rt.adapter,
+        packed=rt.packed,
     )
+    batches.bind_targets(targets)
     checks = FiniteChecks()
     if rt.config.kl_coef:
         # Match the production no-grad reference pass (including batch size).
@@ -176,13 +181,13 @@ def main():
         packed_attention=True,
         torch_compile=False,
     )
+    if cfg.critic_architecture != "full":
+        parser.error("check_ppo_amp targets the full-history control Critic")
     if not cfg.amp or cfg.max_history_len is not None or args.repeats < 1:
         parser.error("requires CUDA AMP, full history and positive repeats")
     device = torch.device(cfg.device)
     models = Models.restore(commit, cfg)
-    runner = CUDAGraphV2Runner(
-        models.actor, critic=models.critic, device=device, amp=True
-    )
+    runner = CUDAGraphV2Runner(models.actor, device=device, amp=True)
     rt = OptimizeRuntime(models, cfg)
     if not runner._supports_packed or not rt.packed:
         raise RuntimeError("requires packed CUDA support")
@@ -190,15 +195,14 @@ def main():
     plan, _, _ = build_plan(cfg, "fixed", 1, 0, {}, (), random.Random(seed))
     learner = rollout.LearnerSelector(
         models.actor,
-        models.critic,
         device,
         torch.Generator(device=device).manual_seed(seed),
         1,
         amp=True,
-        joint_runner=runner,
+        graph_runner=runner,
     )
     fixed, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
-    targets = training.prepare_targets(fixed, 1, cfg)
+    batches, targets, rollout_values = rt._prepare_batches(fixed, 1, ppo=True)
     rows = targets.rows
     if args.torch_compile and any(
         len(row.history) > _INITIAL_TEMPORAL_CACHE for row in rows
@@ -216,8 +220,9 @@ def main():
         "rows": len(rows),
         "kl": cfg.kl_coef,
         "seed": seed,
-        "consistency": check_rows(rt, runner, targets, positions),
+        "consistency": check_rows(rt, runner, batches, targets, positions, rollout_values),
     }
+    del batches
     names = ["actor", "critic"]
     initial = [vector(models.actor), vector(models.critic)]
     layouts = ["packed"] if args.packed_only else ["packed", "padded"]

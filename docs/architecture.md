@@ -57,9 +57,14 @@ deal-paired analysis.
 [RL](../rl/README.md) uses policy checkpoints and online execution to collect
 player-scoped learner trajectories from complete games. Final settlement
 supplies returns, including changes after early Hu. An independent Critic warms
-up before PPO; a frozen reference policy regularizes the Actor. Each committed
-iteration is a recovery boundary, and exported policies use the same v3
-checkpoint contract consumed by Arena.
+up before PPO; a frozen reference policy regularizes the Actor. The optional
+asymmetric Critic consumes a separate training-only snapshot of
+`TrainingHiddenView` (concealed hands, passed-Hu locks, completed exchanges,
+never ordered wall tiles), delivered directly to a learner-only training observer;
+player-visible Encoding v2 and inference interfaces stay unchanged. Critic
+values are computed in batched pre-optimization passes rather than during
+rollout. Each committed iteration is a recovery boundary, and exported policies
+use the same v3 checkpoint contract consumed by Arena.
 
 ## Cross-language handoffs
 

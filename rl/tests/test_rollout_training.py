@@ -41,9 +41,9 @@ def request(game, seat, decision_id, kinds, marker=0.0, stage=2):
     return DecisionRequest(game.game_id, game.seed, game.seat_policies[seat], decision)
 
 
-def eligible(req, index, value, version=1):
+def eligible(req, index):
     return AcceptedDecision(
-        req, index, False, Behavior(decision_key(req), version, index, -0.7, value)
+        req, index, False, Behavior(decision_key(req), 1, index, -0.7)
     )
 
 
@@ -53,15 +53,15 @@ def complete_example():
     collector = Collector(1, "warmup")
     first = request(spec, 0, 1, [7, 8], marker=0.25)
     win = request(spec, 0, 3, [7, 8], marker=0.5)
-    collector.accept(eligible(first, 1, 0.25))
+    collector.accept(eligible(first, 1))
     collector.accept(AcceptedDecision(request(spec, 1, 2, [2]), 0, True))
-    collector.accept(eligible(win, 0, 0.5))
+    collector.accept(eligible(win, 0))
     first.decision.candidate_features.fill(8)
     first.decision.state.fill(8)
     collector.accept(AcceptedDecision(request(spec, 2, 4, [2]), 0, True))
     collector.accept(AcceptedDecision(request(spec, 3, 5, [7, 8]), 1, False))
     collector.accept(AcceptedDecision(request(other, 3, 3, [7]), 0, True))
-    collector.accept(eligible(request(other, 0, 4, [2, 2, 2], marker=0.75), 2, -0.5))
+    collector.accept(eligible(request(other, 0, 4, [2, 2, 2], marker=0.75), 2))
     plan = [PlannedGame(spec, "2N2T", None), PlannedGame(other, "2N2T", None)]
     # Seat 0 already used Hu. The complete wall settlement includes the later refund.
     games = (
@@ -119,7 +119,12 @@ def test_complete_settlement_supplies_each_learner_seats_return():
     inputs = pad_decision_inputs([first, second, rollout.trajectories[1].steps[0]])
     assert torch.equal(inputs.mask[0], inputs.mask[1])
     assert not torch.equal(inputs.candidates[0], inputs.candidates[1])
-    targets = training.prepare_targets(rollout, 1, TrainConfig(gae_lambda=0.5))
+    targets = training.prepare_targets(
+        rollout,
+        training.rollout_rows(rollout, 1),
+        TrainConfig(gae_lambda=0.5),
+        torch.tensor([0.25, 0.5, -0.5]),
+    )
     torch.testing.assert_close(targets.returns, torch.tensor([1.25, 2.0, -1.0]))
     torch.testing.assert_close(targets.mc, torch.tensor([2.0, 2.0, -1.0]))
 
@@ -128,7 +133,7 @@ def test_collector_rejects_bad_metadata_features_and_empty_rollouts():
     spec = GameSpec("g", 12, ("N", "N", "T", "T"))
     item = PlannedGame(spec, "2N2T", None)
     req = request(spec, 0, 1, [2, 2])
-    event = eligible(req, 0, 0.0)
+    event = eligible(req, 0)
     for metadata in (
         None,
         replace(event.metadata, version=2),
@@ -175,7 +180,7 @@ def test_collector_preserves_shape_dtype_and_kind_validation(change, message):
     req = request(spec, 0, 1, [2, 2])
     vars(req.decision).update(change)
     with pytest.raises(ValueError, match=message):
-        Collector(1, "warmup").accept(eligible(req, 0, 0.0))
+        Collector(1, "warmup").accept(eligible(req, 0))
 
 
 def test_learner_sampling_log_prob_matches_recollated_ppo(small_model):
@@ -189,7 +194,6 @@ def test_learner_sampling_log_prob_matches_recollated_ppo(small_model):
     ]
     selector = LearnerSelector(
         models.actor,
-        models.critic,
         torch.device("cpu"),
         torch.Generator().manual_seed(17),
         1,
@@ -202,9 +206,6 @@ def test_learner_sampling_log_prob_matches_recollated_ppo(small_model):
         # float32 CPU GEMM may round differently after padding and batching.
         assert logs[0, choice.index].item() == pytest.approx(
             choice.metadata.log_prob, abs=2e-6
-        )
-        assert models.critic(inputs.states).item() == pytest.approx(
-            choice.metadata.value, abs=2e-6
         )
 
 
@@ -319,7 +320,7 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
     rollout = collector.complete(plan, games)
     config = TrainConfig(epochs=2, minibatch_size=2)
     with pytest.raises(ValueError, match="stale rollout"):
-        training.prepare_targets(rollout, 2, config)
+        training.rollout_rows(rollout, 2)
     trajectory = rollout.trajectories[0]
     step = replace(
         trajectory.steps[0], behavior=replace(trajectory.steps[0].behavior, version=2)
@@ -329,8 +330,10 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
         trajectories=(replace(trajectory, steps=(step,)), *rollout.trajectories[1:]),
     )
     with pytest.raises(ValueError, match="mixed learner"):
-        training.prepare_targets(mixed, 1, config)
-    targets = training.prepare_targets(rollout, 1, config)
+        training.rollout_rows(mixed, 1)
+    targets = training.prepare_targets(
+        rollout, training.rollout_rows(rollout, 1), config, torch.tensor([0.25, 0.5, -0.5])
+    )
     saved = [
         tensor.clone()
         for tensor in (
@@ -457,7 +460,6 @@ def test_rl_collect_selector_only_matches_observing_all_decisions(small_model):
         history = runtime.history_selectors(plan)
         learner = LearnerSelector(
             models.actor,
-            models.critic,
             torch.device("cpu"),
             gen,
             1,
@@ -525,7 +527,7 @@ def test_trusted_native_collector_zero_copy_behavior_checks_and_fallback():
     decision = env.reset(0)
     spec = GameSpec("native-g", 0, ("N", "N", "N", "N"))
     req = DecisionRequest(spec.game_id, spec.seed, "N", decision)
-    good = Behavior(decision_key(req), 1, 0, -0.5, 0.25)
+    good = Behavior(decision_key(req), 1, 0, -0.5)
 
     # A genuine native snapshot doesn't make stale behavior metadata valid.
     with pytest.raises(ValueError, match="metadata"):
@@ -548,10 +550,10 @@ def test_trusted_native_collector_zero_copy_behavior_checks_and_fallback():
     fake_req = request(spec, 0, 1, [2, 2], marker=0.5)
     fake_req.decision.state[0] = float("nan")
     with pytest.raises(ValueError, match="finite"):
-        Collector(1, "ppo", trusted_native=True).accept(eligible(fake_req, 0, 0.0))
+        Collector(1, "ppo", trusted_native=True).accept(eligible(fake_req, 0))
 
     clean_req = request(spec, 0, 1, [2, 2], marker=0.5)
     fallback = Collector(1, "ppo", trusted_native=True)
-    fallback.accept(eligible(clean_req, 0, 0.0))
+    fallback.accept(eligible(clean_req, 0))
     clean_req.decision.state.fill(9.0)
     assert fallback.steps[(spec.game_id, 0)][0].state[0] == 0.5

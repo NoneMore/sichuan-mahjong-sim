@@ -37,6 +37,7 @@ def test_native_smoke_train_extend_export_and_evaluate(
                 "minibatch_size": 64,
                 "epochs": 1,
                 "ppo_iterations": 1,
+                "actor_gradient_probe_interval": 2,
                 "history_capacity": 1,
             }
         ),
@@ -102,6 +103,12 @@ def test_native_smoke_train_extend_export_and_evaluate(
     for ordinal, iteration in enumerate(final_full["iterations"], 1):
         diagnostics = iteration["diagnostics"]
         assert diagnostics["collection_version"] == ordinal
+        # The interval uses the PPO step, including when extended across resume.
+        if ordinal == 3:
+            assert diagnostics["actor_gradient_groups"] == 3
+            assert diagnostics["actor_gradient_variance"] > 0
+        else:
+            assert "actor_gradient_variance" not in diagnostics
         assert diagnostics["critic_grad_norms"]
         assert len(iteration["games"]) == 3
         for entry in iteration["games"]:

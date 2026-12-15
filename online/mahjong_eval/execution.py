@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from ._terminal import SEAT_COUNT, U64_MAX, is_int, validate_settlement
 
 if TYPE_CHECKING:
-    from . import Decision, TeacherCache
+    from . import Decision, TeacherCache, TrainingHidden
 
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_CONCURRENT_GAMES = 6
@@ -342,9 +342,9 @@ class _RunningGame:
                 )
             )
 
-    def notify(self, name: str, callback: Callable, event: object) -> None:
+    def notify(self, name: str, callback: Callable, *args: object) -> None:
         try:
-            returned = callback(event)
+            returned = callback(*args)
             if returned is not None and isawaitable(returned):
                 if iscoroutine(returned):
                     returned.close()
@@ -414,6 +414,9 @@ def execute_games(
     trace: bool = False,
     diagnostics: bool = False,
     env_factory: Callable[..., Any] | None = None,
+    training_observers: Mapping[
+        str, Callable[[AcceptedDecision, TrainingHidden], None]
+    ] | None = None,
 ) -> ExecutionResult:
     """Execute one plan synchronously using fast-forward scheduling.
 
@@ -421,7 +424,9 @@ def execute_games(
     decisions. When ``on_decision`` and ``trace`` are omitted on the native
     ``Env``, forced and native Teacher progression runs inside Rust without
     feature encoding or NumPy allocation; pass ``on_selector_decision`` to
-    observe only accepted non-forced selector decisions.
+    observe only accepted non-forced selector decisions. Training callers can
+    register per-policy observers for those same decisions. They receive the
+    pre-action hidden state after acceptance, separately from public requests.
     """
 
     plan, registry = _validate_inputs(
@@ -462,6 +467,11 @@ def execute_games(
 
         decision_limit = DEFAULT_DECISION_LIMIT
 
+    observers = {} if training_observers is None else dict(training_observers)
+    for policy, callback in observers.items():
+        if policy not in registry or policy in teachers:
+            raise ExecutionError(f"training observer requires a selector: {policy!r}")
+        _require_synchronous(callback, "training observer")
     stats = _RunStats(registry) if diagnostics else None
     started = time.perf_counter() if stats is not None else 0.0
     running: list[_RunningGame] = []
@@ -495,6 +505,13 @@ def execute_games(
         return False
 
     def step(game: _RunningGame) -> bool:
+        forced = game.count == FORCED_CANDIDATE_COUNT
+        training = observers.get(game.policy_id) if observers and not forced else None
+        if training is not None:
+            try:
+                hidden = game.env.training_hidden_view()
+            except Exception as exc:
+                raise game.error("training hidden snapshot failed", exc) from exc
         begin = time.perf_counter() if stats is not None else 0.0
         try:
             if native_fast_forward:
@@ -507,18 +524,17 @@ def execute_games(
             ) from exc
         if stats is not None:
             stats.step_seconds += time.perf_counter() - begin
-        forced = game.count == FORCED_CANDIDATE_COUNT
         if not native_fast_forward:
             game.record_decision(forced)
         observer = on_decision
         if observer is None and not forced and game.policy_id not in teachers:
             observer = on_selector_decision
-        if observer is not None:
-            game.notify(
-                "accepted-decision",
-                observer,
-                AcceptedDecision(game.request(), game.index, forced, game.metadata),
-            )
+        if observer is not None or training is not None:
+            event = AcceptedDecision(game.request(), game.index, forced, game.metadata)
+            if training is not None:
+                game.notify("training", training, event, hidden)
+            if observer is not None:
+                game.notify("accepted-decision", observer, event)
         game.metadata = None
         if native_fast_forward:
             if outcome is not None:

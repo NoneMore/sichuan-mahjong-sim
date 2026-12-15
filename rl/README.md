@@ -30,6 +30,10 @@ Heuristic Teacher, outperforming the RL Baseline v2 panel by `+0.1075 ± 0.0100`
 vs-Teacher gain over `p0` (`+0.0121 ± 0.0109`, `95% CI [-0.0093, +0.0335]`) is
 positive on all three seeds but does not reach per-seed 95% CI significance.
 
+[Asymmetric Actor-Critic training](../docs/asymmetric-critic.md) optionally
+gives a lightweight Critic access to a separate training-only state channel.
+It is not part of the confirmed Baseline v3 panel.
+
 Follow-up validation-only tuning on Colab T4 showed that
 `games_per_iteration = 512`, `minibatch_size = 1024`, `critic_lr = 1e-4`, and
 `weight_decay = 0.05` eliminates full-history Critic in-batch overfitting
@@ -142,7 +146,10 @@ below:
 | `warmup_iterations`, `ppo_iterations` | 1, 2 | Committed iterations in each phase |
 | `epochs`, `minibatch_size` | 2, 128 | Shared passes and eligible rows per minibatch |
 | `actor_optimizer`, `critic_optimizer` | AdamW, `lr` of 0.0001 and 0.0003 | Accepts `lr`, `betas`, `eps`, `weight_decay`, `amsgrad`, and on CUDA `fused`/`foreach` (defaults to `fused=true` on CUDA) |
+| `critic_architecture` | `full` | `full` keeps the existing control Critic; `privileged` selects the experimental fixed-size, history-free Critic using `TrainingHiddenView` (Encoding v2 only) |
+| `critic_d_model`, `critic_layers`, `critic_heads`, `critic_ffn_hidden` | 64, 1, 4, 128 | Privileged Critic size and depth (`critic_d_model` must be divisible by `critic_heads`) |
 | `actor_lr_schedule`, `critic_lr_schedule`, `entropy_schedule` | Constant | Optional `linear` or `cosine` schedules with `horizon` and `end_factor` |
+| `actor_gradient_probe_interval` | 0 | Probe pre-update Actor gradient variance every N PPO iterations (0 disables); see the [AAC diagnostics](../docs/asymmetric-critic.md#diagnostics) |
 | `actor_max_grad_norm`, `critic_max_grad_norm` | 0.5, 0.5 | Independent gradient clipping limits |
 | `gae_lambda`, `clip_epsilon` | 0.95, 0.2 | GAE parameter in [0, 1] and PPO clipping parameter in (0, 1) |
 | `kl_coef`, `entropy_coef` | 0.02, 0.01 | Nonnegative coefficients for Actor KL to the frozen reference and entropy |
@@ -155,7 +162,7 @@ below:
 | `length_bucketing` | `false` | Group Encoding v2 minibatches by history length without changing the configured window |
 | `cuda_graphs` | `false` | Bucketed static-shape CUDA Graph inference during Encoding v2 rollout (CUDA only) |
 | `packed_attention` | `true` | Allow v2 CUDA varlen attention in PPO and rollout graphs. Set `false` for padded execution without changing batch capacities. |
-| `torch_compile` | `false` | Compile Encoding v2 CUDA PPO Optimize forward/loss/backward and eval/reference passes with `torch.compile(backend="inductor", dynamic=True)` (requires CUDA and Triton; safely falls back to eager if unavailable) |
+| `torch_compile` | `false` | Compile Encoding v2 CUDA PPO Optimize forward/loss/backward and eval/reference passes with `torch.compile(backend="inductor", dynamic=True)` (requires CUDA and Triton; falls back to eager if unavailable; the privileged Critic always runs eagerly) |
 
 ## Recovery and diagnostics
 
@@ -164,7 +171,9 @@ optimizers, RNG and collection cursors, the active snapshot manifest, budget
 audit, `last_diagnostics`, and a fixed-size `history` anchor referencing
 `diagnostics.jsonl` and `games/iter-NNNNNN.jsonl.gz`. `snapshots/` holds
 immutable v3 opponents beginning at P0 and copies of any fixed opponents.
-Resume uses these copies, not the original checkpoint paths.
+Resume uses these copies, not the original checkpoint paths. Privileged
+runs also check the Critic input schema and architecture, including changes
+to the attention head count that preserve parameter shapes.
 
 `resume` checks the resolved configuration, device, source identity, active
 snapshots, history boundary, and cursors before discarding any uncommitted tail.

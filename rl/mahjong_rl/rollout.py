@@ -19,7 +19,6 @@ from mahjong_bc.constants import (
 )
 from mahjong_bc.encoding_v2 import DecisionInputsV2
 from mahjong_bc.policy import PolicyModel
-from mahjong_bc.transformer import MahjongValueNetwork
 from mahjong_eval.execution import (
     AcceptedDecision,
     Choice,
@@ -40,7 +39,7 @@ from .encoding import (
     RolloutStep,
     adapter_for_encoding,
 )
-from .model import Critic, FiniteChecks, critic_values, legal_log_probs
+from .model import FiniteChecks, legal_log_probs
 from .planning import LEARNER, SEATS, TEACHER, PlannedGame
 
 if TYPE_CHECKING:
@@ -58,7 +57,6 @@ class LearnerSelector:
     def __init__(
         self,
         actor: PolicyModel,
-        critic: Critic | MahjongValueNetwork,
         device: torch.device,
         generator: torch.Generator,
         version: int,
@@ -67,16 +65,15 @@ class LearnerSelector:
         history_batch_capacity: int | None = None,
         candidate_batch_capacity: int | None = None,
         amp: bool = False,
-        joint_runner: CUDAGraphV2Runner | None = None,
+        graph_runner: CUDAGraphV2Runner | None = None,
         profiler: IterationProfile | None = None,
     ) -> None:
         self.actor = actor
-        self.critic = critic
         self.device = device
         self.generator = generator
         self.version = version
         self.amp = amp
-        self.joint_runner = joint_runner
+        self.graph_runner = graph_runner
         self.profiler = profiler
         self.adapter = adapter_for_encoding(
             actor.encoding_version,
@@ -94,14 +91,11 @@ class LearnerSelector:
         requests: Sequence[DecisionRequest],
         chosen: list[int],
         log_probs: list[float],
-        estimates: list[float],
     ) -> list[Choice]:
         return [
-            Choice(
-                index, Behavior(decision_key(request), self.version, index, log_prob, value)
-            )
-            for request, index, log_prob, value in zip(
-                requests, chosen, log_probs, estimates, strict=True
+            Choice(index, Behavior(decision_key(request), self.version, index, log_prob))
+            for request, index, log_prob in zip(
+                requests, chosen, log_probs, strict=True
             )
         ]
 
@@ -115,8 +109,8 @@ class LearnerSelector:
         profiler = self.profiler
         section = profiler.rollout_section if profiler is not None else nullcontext
         decisions = [request.decision for request in requests]
-        if self.joint_runner is not None:
-            pending = self.joint_runner.submit(
+        if self.graph_runner is not None:
+            pending = self.graph_runner.submit(
                 decisions,
                 self.adapter,
                 self.generator,
@@ -149,22 +143,14 @@ class LearnerSelector:
                 validate=False,
                 amp=self.amp,
             )
-        with section("learner_critic"):
-            values = critic_values(
-                self.critic,
-                inputs,
-                checks=checks,
-                validate=False,
-                amp=self.amp,
-            )
         with section("learner_sample"):
             indices = checks.sample(logs, self.generator)
             selected = logs.gather(1, indices[:, None]).squeeze(1)
         with section("learner_readback"):
             chosen_cpu = indices.to("cpu", non_blocking=True)
-            log_probs, estimates = torch.stack((selected, values)).tolist()
+            log_probs = selected.tolist()
             chosen = chosen_cpu.tolist()
-        return self._build_choices(requests, chosen, log_probs, estimates)
+        return self._build_choices(requests, chosen, log_probs)
 
     def finish_select(
         self, handle: list[Choice] | tuple[Sequence[DecisionRequest], PendingSample]
@@ -176,9 +162,9 @@ class LearnerSelector:
             self.profiler.rollout_section if self.profiler is not None else nullcontext
         )
         with section("learner_readback"):
-            chosen, pair = pending.finish()
-        assert pair is not None
-        return self._build_choices(requests, chosen, *pair)
+            chosen, log_probs = pending.finish()
+        assert log_probs is not None
+        return self._build_choices(requests, chosen, log_probs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,7 +200,9 @@ class Collector:
         self._forced_stages = dict.fromkeys(STAGE_NAMES, 0)
         self._forced_kinds = dict.fromkeys(ACTION_KIND_NAMES, 0)
 
-    def accept(self, event: AcceptedDecision) -> None:
+    def accept(
+        self, event: AcceptedDecision, hidden: mahjong_eval.TrainingHidden | None = None
+    ) -> None:
         request = event.request
         if request.policy_id != LEARNER:
             return
@@ -237,13 +225,15 @@ class Collector:
             or old.index != index
             or not 0 <= index < decision.candidate_count
             or not math.isfinite(old.log_prob)
-            or not math.isfinite(old.value)
             or old.log_prob > 0.0
         ):
             raise ValueError("learner metadata is invalid, misaligned or stale")
 
         step = self.adapter.extract_step(
-            decision, old, trusted_native=self._trusted_native
+            decision,
+            old,
+            trusted_native=self._trusted_native,
+            training_hidden=hidden,
         )
         self.steps.setdefault((request.game_id, request.seat), []).append(step)
 
@@ -414,13 +404,14 @@ def collect(
         }
 
     section = profiler.rollout_section if profiler is not None else nullcontext
-    on_selector_decision = collector.accept
+    accept = collector.accept
     if profiler is not None:
 
-        def on_selector_decision(event: AcceptedDecision) -> None:
+        def accept(event: AcceptedDecision, hidden=None) -> None:
             with section("collector_accept"):
-                collector.accept(event)
+                collector.accept(event, hidden)
 
+    privileged = config.critic_architecture == "privileged"
     result = execute_games(
         [item.spec for item in plan],
         policies={**selectors, TEACHER: NativeTeacher()},
@@ -428,7 +419,8 @@ def collect(
         batch_size=config.batch_size,
         concurrent_games=config.concurrent_games,
         decision_limit=config.decision_limit,
-        on_selector_decision=on_selector_decision,
+        on_selector_decision=None if privileged else accept,
+        training_observers={LEARNER: accept} if privileged else None,
         diagnostics=profiler is not None,
     )
     with section("collector_complete"):

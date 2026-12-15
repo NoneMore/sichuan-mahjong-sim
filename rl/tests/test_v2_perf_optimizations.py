@@ -312,9 +312,9 @@ def test_cuda_amp_and_cuda_graph_parity_and_padding_mask_invariance(cuda) -> Non
     critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
 
     learner = LearnerSelector(
-        actor, critic, device, torch.Generator(device=device).manual_seed(7), 1,
+        actor, device, torch.Generator(device=device).manual_seed(7), 1,
         amp=True,
-        joint_runner=CUDAGraphV2Runner(actor, critic=critic, amp=True, device=device),
+        graph_runner=CUDAGraphV2Runner(actor, amp=True, device=device),
     )
     requests = [
         mahjong_eval.execution.DecisionRequest(str(i), 7, "N", d)
@@ -328,26 +328,18 @@ def test_cuda_amp_and_cuda_graph_parity_and_padding_mask_invariance(cuda) -> Non
         torch.testing.assert_close(logs_fp16, logs_fp32, atol=1e-2, rtol=1e-2)
         torch.testing.assert_close(val_fp16, val_fp32, atol=1e-2, rtol=1e-2)
 
-        # Reuse one graph with changing weights while the second readback
-        # is still outstanding. Each result must belong to its own replay.
+        # Reversing the same batch forces different results from the same graph
+        # while the first asynchronous readback is still outstanding.
         first = learner.submit_select(requests)
-        critic.value_head.out.bias.add_(1.0)
-        learner.joint_runner.refresh_learner()
-        second = learner.submit_select(requests)
-        results = [learner.finish_select(first)]
-        critic.value_head.out.bias.add_(1.0)
-        learner.joint_runner.refresh_learner()
-        third = learner.submit_select(requests)
-        results.extend([learner.finish_select(second), learner.finish_select(third)])
+        second = learner.submit_select(requests[::-1])
+        results = [learner.finish_select(first), learner.finish_select(second)[::-1]]
 
-    for offset, choices in enumerate(results):
+    for choices in results:
         indices = torch.tensor([choice.index for choice in choices], device=device)
         logs = torch.tensor([choice.metadata.log_prob for choice in choices], device=device)
-        values = torch.tensor([choice.metadata.value for choice in choices], device=device)
         expected = logs_fp16.gather(1, indices[:, None]).squeeze(1)
         assert torch.isfinite(expected).all()  # No padded candidate was sampled.
         torch.testing.assert_close(logs, expected, atol=2e-3, rtol=2e-3)
-        torch.testing.assert_close(values, val_fp16 + offset, atol=2e-3, rtol=2e-3)
 
 
 def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
@@ -390,25 +382,18 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
     rt.adopt(snapshot, models.actor)
     learner = LearnerSelector(
         models.actor,
-        models.critic,
         device,
         gen,
         1,
         amp=True,
-        joint_runner=CUDAGraphV2Runner(
-            models.actor, critic=models.critic, amp=True, device=device
-        ),
+        graph_runner=CUDAGraphV2Runner(models.actor, amp=True, device=device),
     )
     out, _ = rollout.collect(
         plan, learner, rt.history_selectors(plan), cfg, "ppo", None
     )
-    targets = training.prepare_targets(out, 1, cfg)
     opt_rt = OptimizeRuntime(models, cfg)
-    eval_metrics = opt_rt._evaluate(
-        OptimizeBatches(
-            targets, cfg, ppo=True, adapter=opt_rt.adapter, packed=opt_rt.packed
-        )
-    )
+    batches, _, _ = opt_rt._prepare_batches(out, 1, ppo=True)
+    eval_metrics = opt_rt._evaluate(batches)
     assert eval_metrics["clipping_fraction"] == 0.0
     assert abs(eval_metrics["approx_old_new_kl"]) < 1e-4
 
@@ -575,19 +560,19 @@ def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None
     )
     learner = LearnerSelector(
         models.actor,
-        models.critic,
         torch.device("cpu"),
         torch.Generator().manual_seed(7),
         1,
         max_history_len=cfg.max_history_len,
     )
     collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
-    targets = training.prepare_targets(collected, 1, cfg)
     opt = OptimizeRuntime(models, cfg)
+    _, targets, _ = opt._prepare_batches(collected, 1, ppo=True)
     positions = torch.tensor([len(targets.rows) - 1, 0, 3, 1])
     rows = [targets.rows[i] for i in positions.tolist()]
     for ppo in (True, False):
-        batches = OptimizeBatches(targets, cfg, ppo=ppo, adapter=opt.adapter)
+        batches = OptimizeBatches(targets.rows, cfg, ppo=ppo, adapter=opt.adapter)
+        batches.bind_targets(targets)
         batch = batches.batch(positions, training=True)
         expected, _ = opt.adapter.collate_steps(
             rows, torch.device("cpu"), include_candidates=ppo
@@ -619,7 +604,9 @@ def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None
 
     # Re-evaluate the updated policy without cached logs or length sorting.
     plain = replace(cfg, length_bucketing=False)
-    eager = opt._evaluate(OptimizeBatches(targets, plain, ppo=True, adapter=opt.adapter))
+    plain_batches = OptimizeBatches(targets.rows, plain, ppo=True, adapter=opt.adapter)
+    plain_batches.bind_targets(targets)
+    eager = opt._evaluate(plain_batches)
     for name, value in eager.items():
         assert diagnostics[name] == pytest.approx(value, abs=1e-5)
 
@@ -627,7 +614,6 @@ def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None
 def test_cuda_rotating_snapshots_and_invalid_graph_outputs(cuda) -> None:
     device = torch.device("cuda:0")
     actor = build_policy(SMALL_V2, seed=7).to(device).eval()
-    critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
     generator = torch.Generator(device=device).manual_seed(7)
     runtime = RolloutRuntime(actor, device, generator, 2, amp=True, cuda_graphs=True)
     first, other, replacement = [Snapshot("pipe", i, str(i) * 64) for i in range(3)]
@@ -651,20 +637,13 @@ def test_cuda_rotating_snapshots_and_invalid_graph_outputs(cuda) -> None:
     assert good.finish_select(accepted)[0] in range(decision.candidate_count)
 
     learner = LearnerSelector(
-        actor, critic, device, generator, 1, amp=True,
-        joint_runner=CUDAGraphV2Runner(actor, critic=critic, amp=True, device=device),
+        actor, device, generator, 1, amp=True,
+        graph_runner=CUDAGraphV2Runner(actor, amp=True, device=device),
     )
     before = generator.get_state()
     with pytest.raises(ValueError, match="legal log probabilities must be finite"):
         learner.select(requests)
     assert torch.equal(generator.get_state(), before)
-    with torch.no_grad():
-        actor.candidate_decoder.logit_head.bias.zero_()
-        critic.value_head.out.bias.fill_(float("nan"))
-    learner.joint_runner.refresh_learner()
-    pending = learner.submit_select(requests)
-    with pytest.raises(ValueError, match="Critic values must be finite"):
-        learner.finish_select(pending)
 
 
 def test_cuda_packed_optimize_matches_padded_updates_and_diagnostics(cuda) -> None:
@@ -692,7 +671,6 @@ def test_cuda_packed_optimize_matches_padded_updates_and_diagnostics(cuda) -> No
     )
     learner = LearnerSelector(
         models_pack.actor,
-        models_pack.critic,
         device,
         torch.Generator(device=device).manual_seed(7),
         1,
@@ -754,7 +732,7 @@ def test_cuda_packed_forward_gradients_and_partial_graph_replay(cuda) -> None:
 
     actor = build_policy(SMALL_V2, seed=53).to(device).eval()
     critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
-    runner = CUDAGraphV2Runner(actor, critic=critic, amp=True, device=device)
+    runner = CUDAGraphV2Runner(actor, amp=True, device=device)
     adapter = V2Adapter()
     gen = torch.Generator(device=device).manual_seed(9)
 
@@ -784,7 +762,7 @@ def test_cuda_packed_forward_gradients_and_partial_graph_replay(cuda) -> None:
     for subset in ([opening], decisions, decisions[::-1], decisions[:5]):
         pending = runner.submit(subset, adapter, gen, pipelined=True)
         assert pending is not None
-        indices, pair = pending.finish()
+        indices, log_probs = pending.finish()
         staged = pending.staging.inputs
         slots = staged.candidate_slot_indices
         assert slots.unique().numel() == slots.numel()
@@ -796,19 +774,13 @@ def test_cuda_packed_forward_gradients_and_partial_graph_replay(cuda) -> None:
         assert not staged.history_lengths[len(subset) :].any()
         assert not staged.tiles[len(subset) :].any()
         assert not staged.global_features[len(subset) :].any()
-        assert pair is not None
-        log_probs, values = pair
         inp = adapter.pad_decisions(subset).to(device)
         with torch.no_grad():
             ref_logs = legal_log_probs(actor, inp, validate=False, amp=True)
-            ref_vals = critic_values(critic, inp, validate=False, amp=True)
         chosen_t = torch.tensor(indices, device=device)
         expected_lp = ref_logs.gather(1, chosen_t[:, None]).squeeze(1)
         torch.testing.assert_close(
             torch.tensor(log_probs, device=device), expected_lp, atol=3e-3, rtol=3e-3
-        )
-        torch.testing.assert_close(
-            torch.tensor(values, device=device), ref_vals, atol=3e-3, rtol=3e-3
         )
 
 
@@ -884,7 +856,6 @@ def test_torch_compile_safe_eager_fallback_and_finite_errors(cuda, monkeypatch):
     plan, _, _ = build_plan(cfg, "fb", 1, 0, {}, (), random.Random(7))
     learner = LearnerSelector(
         models.actor,
-        models.critic,
         device,
         torch.Generator(device=device).manual_seed(7),
         1,
@@ -941,7 +912,6 @@ def test_cuda_inductor_optimize_parity_and_recovery(cuda, tmp_path: Path, packed
     plan, _, _ = build_plan(cfg_base, "ind", 1, 0, {}, (), random.Random(7))
     learner = LearnerSelector(
         m_eager.actor,
-        m_eager.critic,
         device,
         torch.Generator(device=device).manual_seed(7),
         1,

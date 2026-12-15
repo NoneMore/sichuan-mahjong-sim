@@ -134,7 +134,7 @@ enum PendingKind {
 struct ResponseStage {
     context: ResponseContext,
     discard_index: Option<usize>,
-    hu_eligible: [bool; PLAYER_COUNT],
+    hu_offered: [bool; PLAYER_COUNT],
     can_peng: [bool; PLAYER_COUNT],
     can_open_kong: [bool; PLAYER_COUNT],
 
@@ -147,7 +147,7 @@ impl ResponseStage {
         Self {
             context: ResponseContext { source, tile, kind },
             discard_index,
-            hu_eligible: [false; PLAYER_COUNT],
+            hu_offered: [false; PLAYER_COUNT],
             can_peng: [false; PLAYER_COUNT],
             can_open_kong: [false; PLAYER_COUNT],
 
@@ -814,13 +814,14 @@ impl Game {
                 continue;
             }
             if let Some(missing) = self.missing[index] {
-                response.hu_eligible[index] = self.can_hu_on_tile(seat, tile);
+                response.hu_offered[index] =
+                    !self.pass_lock[index] && self.can_hu_on_tile(seat, tile);
                 response.can_peng[index] =
                     rules::can_peng(&self.hands[index], &self.melds[index], missing, tile);
                 response.can_open_kong[index] = self.wall_remaining() > 0
                     && rules::can_open_kong(&self.hands[index], &self.melds[index], missing, tile);
             }
-            let has_choice = (response.hu_eligible[index] && !self.pass_lock[index])
+            let has_choice = response.hu_offered[index]
                 || response.can_peng[index]
                 || response.can_open_kong[index];
             if has_choice {
@@ -841,8 +842,8 @@ impl Game {
                 response.choices[index] = Some(Action::Pass);
                 continue;
             }
-            response.hu_eligible[index] = self.can_hu_on_tile(seat, tile);
-            if response.hu_eligible[index] && !self.pass_lock[index] {
+            response.hu_offered[index] = !self.pass_lock[index] && self.can_hu_on_tile(seat, tile);
+            if response.hu_offered[index] {
                 response.pending[index] = true;
             } else {
                 response.choices[index] = Some(Action::Pass);
@@ -870,7 +871,7 @@ impl Game {
     ) {
         let index = seat.index();
         out.clear();
-        if response.hu_eligible[index] && !pass_locked {
+        if response.hu_offered[index] && !pass_locked {
             out.push(Action::Hu);
         }
         if response.can_peng[index] {

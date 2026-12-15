@@ -8,7 +8,6 @@ from mahjong_bc.data import pad_decision_inputs
 from mahjong_bc.policy import sample_indices
 from mahjong_eval.execution import DecisionRequest
 from mahjong_rl._rollout_runtime import RolloutRuntime
-from mahjong_rl.model import Critic
 from mahjong_rl.planning import Snapshot
 from mahjong_rl.rollout import LearnerSelector
 
@@ -42,7 +41,7 @@ def snapshot(index):
 def learner_and_history(small_model):
     device = torch.device("cpu")
     generator = torch.Generator(device).manual_seed(21)
-    learner = LearnerSelector(small_model, Critic(small_model), device, generator, 1)
+    learner = LearnerSelector(small_model, device, generator, 1)
     history = RolloutRuntime(small_model, device, generator, 1)
     history.adopt(snapshot(0), small_model)
     return learner, history
@@ -73,9 +72,6 @@ def test_nonfinite_outputs_rejected_before_sampling(
 ):
     learner, history = learner_and_history
     sample = requests([3, 11])
-    learner.critic.head.bias.fill_(float("nan"))
-    with pytest.raises(ValueError, match="Critic values must be finite"):
-        learner.select(sample)
 
     small_model.candidate_scorer[-1].bias.fill_(float("inf"))
     before = learner.generator.get_state()

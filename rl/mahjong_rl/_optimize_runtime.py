@@ -21,7 +21,12 @@ from torch.nn import functional as F
 
 from . import training
 from ._optimize_batches import OptimizeBatches, PolicyBatch
-from .encoding import V2Adapter, adapter_for_encoding, shuffled_minibatches
+from .encoding import (
+    CriticInputs,
+    V2Adapter,
+    adapter_for_encoding,
+    shuffled_minibatches,
+)
 from .model import FiniteChecks, critic_values, legal_log_probs
 
 if TYPE_CHECKING:
@@ -137,8 +142,10 @@ class OptimizeRuntime:
         try:
             self._actor_train_fn = torch.compile(actor_train, **compile_kwargs)
             self._policy_fn = torch.compile(policy_logs, **compile_kwargs)
-            self._critic_fn = torch.compile(critic_forward, **compile_kwargs)
             self._entropy_buf = torch.zeros((), dtype=torch.float32, device=device)
+            if config.critic_architecture == "privileged":
+                return
+            self._critic_fn = torch.compile(critic_forward, **compile_kwargs)
             # Constant dummy candidate tensors keep Critic input shapes identical
             # between Critic warmup (no candidates) and PPO (populated candidates).
             self._dummy_c_packed = (
@@ -325,7 +332,7 @@ class OptimizeRuntime:
 
     def _critic_loss(
         self,
-        critic_inputs: Tensor | DecisionInputsV2 | PackedDecisionInputsV2,
+        critic_inputs: CriticInputs,
         targets: Tensor,
         checks: FiniteChecks,
     ) -> Tensor:
@@ -361,7 +368,7 @@ class OptimizeRuntime:
 
     def _eval_critic_values(
         self,
-        inputs: Tensor | DecisionInputsV2 | PackedDecisionInputsV2,
+        inputs: CriticInputs,
         checks: FiniteChecks,
     ) -> Tensor:
         values = self._try_compiled(self._critic_fn, inputs, checks, None, critic=True)
@@ -374,6 +381,75 @@ class OptimizeRuntime:
             validate=False,
             amp=self.config.amp,
         )
+
+    @torch.no_grad()
+    def _rollout_values(self, batches: OptimizeBatches) -> Tensor:
+        checks = FiniteChecks()
+        values = [
+            self._eval_critic_values(batches.valuation_inputs(pos), checks)
+            for pos in batches.eval_positions
+        ]
+        checks.validate()
+        # Evaluation buckets are sorted by history length, GAE is trajectory-major.
+        ordered = torch.cat(values).float().cpu()
+        return torch.empty_like(ordered).index_copy_(0, batches.eval_order, ordered)
+
+    def _prepare_batches(
+        self, rollout: Rollout, version: int, *, ppo: bool, section=nullcontext
+    ) -> tuple[OptimizeBatches, training.Targets, Tensor]:
+        with section("collate"):
+            rows = training.rollout_rows(rollout, version)
+            batches = OptimizeBatches(
+                rows,
+                self.config,
+                ppo=ppo,
+                adapter=self.adapter,
+                packed=self.packed,
+            )
+        with section("critic_values"):
+            values = self._rollout_values(batches)
+        with section("prepare_targets"):
+            targets = training.prepare_targets(rollout, rows, self.config, values)
+            batches.bind_targets(targets)
+        return batches, targets, values
+
+    def _actor_gradient_probe(
+        self, batches: OptimizeBatches, targets: training.Targets, ppo_step: int
+    ) -> dict:
+        """Pre-update score-function gradients, without KL, entropy, AMP or clipping."""
+        groups = training.gradient_probe_positions(
+            targets.rows,
+            seed=self.config.run_seed + ppo_step,
+            max_rows=min(128, self.config.minibatch_size),
+        )
+        if not groups:
+            return {"actor_gradient_groups": 0}
+        actor = self.models.actor
+        params = tuple(p for p in actor.parameters() if p.requires_grad)
+        device = torch.device(self.config.device)
+
+        def gradient(pos: Tensor) -> Tensor:
+            # Padded FP32 also works on devices with FP16-only packed attention.
+            if batches.table is not None:
+                inputs = batches.table.gather(pos)[0]
+            else:
+                rows = [targets.rows[i] for i in pos.tolist()]
+                _, inputs = self.adapter.collate_steps(
+                    rows, device, include_candidates=True
+                )
+                assert inputs is not None
+            selected = targets.indices[pos].to(device)
+            advantages = targets.advantages[pos].to(device)
+            logs = legal_log_probs(actor, inputs, validate=False)
+            chosen = logs.gather(1, selected[:, None]).squeeze(1)
+            loss = -(chosen * advantages).mean()
+            grads = torch.autograd.grad(loss, params)
+            return torch.nn.utils.parameters_to_vector(grads)
+
+        stats = training.gradient_statistics(gradient(pos) for pos in groups)
+        stats["actor_gradient_rows_per_group"] = len(groups[0])
+        training.finite_state(stats, "actor gradient probe")
+        return stats
 
     @torch.no_grad()
     def _precompute_reference_logs(self, batches: OptimizeBatches) -> None:
@@ -465,18 +541,16 @@ class OptimizeRuntime:
                 config.actor_optimizer.lr, ppo_step
             )
             entropy_coef = config.entropy_schedule.value(config.entropy_coef, ppo_step)
-        with section("prepare_targets"):
-            targets = training.prepare_targets(rollout, version, config)
+        batches, targets, values = self._prepare_batches(
+            rollout, version, ppo=ppo, section=section
+        )
+        out_of_sample_ev = training.explained_variance(values, targets.mc)
         rows = len(targets.rows)
-        with section("collate"):
-            batches = OptimizeBatches(
-                targets, config, ppo=ppo, adapter=self.adapter, packed=self.packed
-            )
         if ppo and config.kl_coef > 0.0 and batches.table is not None:
             with actor_section("reference"):
                 self._precompute_reference_logs(batches)
         if profiler is not None:
-            if batches.table is not None:
+            if batches.table is not None and (ppo or config.critic_architecture == "full"):
                 profiler.valid_history_events = (
                     int(batches.table.history_counts.sum()) * config.epochs
                 )
@@ -486,6 +560,12 @@ class OptimizeRuntime:
                     else sum(step.candidate_count for step in targets.rows)
                 )
                 profiler.valid_candidates = candidates * config.epochs
+
+        probe = {}
+        interval = config.actor_gradient_probe_interval
+        if interval and ppo_step is not None and (ppo_step + 1) % interval == 0:
+            with section("actor_gradient_probe"):
+                probe = self._actor_gradient_probe(batches, targets, ppo_step)
 
         actor_updates, critic_updates = [], []
         models = self.models
@@ -500,13 +580,19 @@ class OptimizeRuntime:
                     size = len(positions)
                     with section("collate"):
                         batch = batches.batch(positions, training=True)
-                    if profiler is not None and isinstance(
-                        batch.critic_inputs, (DecisionInputsV2, PackedDecisionInputsV2)
-                    ):
-                        history = batch.critic_inputs.history
-                        profiler.padded_history_events += (
-                            history.numel() // history.shape[-1]
+                    if profiler is not None:
+                        profile_inputs = (
+                            batch.policy.inputs
+                            if batch.policy is not None
+                            else batch.critic_inputs
                         )
+                        if isinstance(
+                            profile_inputs, (DecisionInputsV2, PackedDecisionInputsV2)
+                        ):
+                            history = profile_inputs.history
+                            profiler.padded_history_events += (
+                                history.numel() // history.shape[-1]
+                            )
                     if batch.policy is not None:
                         if profiler is not None:
                             candidates = batch.policy.inputs.candidates
@@ -553,6 +639,8 @@ class OptimizeRuntime:
                 actor_lr=actor_lr,
                 critic_lr=critic_lr,
                 entropy_coef=entropy_coef,
+                out_of_sample_explained_variance=out_of_sample_ev,
+                **probe,
             )
             if config.amp:
                 diagnostics["actor_optimizer_steps"] = training.optimizer_steps(

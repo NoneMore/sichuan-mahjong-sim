@@ -12,7 +12,9 @@ use sichuan_mahjong_neural::encoding_v2::{
     CANDIDATE_FEATURE_WIDTH, ENCODING_V2_VERSION, HISTORY_FEATURE_WIDTH, PLAYER_FEATURE_WIDTH,
     PLAYER_TOKEN_COUNT, TILE_FEATURE_WIDTH, TILE_TOKEN_COUNT,
 };
-use sichuan_mahjong_sim::{Action, EndReason, GameResult, PlayerDecision, PlayerObservation};
+use sichuan_mahjong_sim::{
+    Action, EndReason, Game, GameResult, PlayerDecision, PlayerObservation, Seat,
+};
 
 const STAGE_COUNT: usize = 5;
 const ACTION_KIND_COUNT: usize = ACTION_KIND_NAMES.len();
@@ -220,6 +222,77 @@ fn build_v2_decision(
             &packed.candidates,
         ),
     }
+}
+
+/// Training-only privileged snapshot captured from [`Game::training_hidden_view`].
+///
+/// Arrays are relative to the deciding actor and contain only concealed hands,
+/// passed-Hu locks, and completed exchange triples. They deliberately exclude
+/// the ordered wall, future draws, and RNG state. Inference policies never
+/// receive this object; it is delivered separately to training observers.
+#[pyclass(module = "mahjong_eval._native", frozen)]
+pub(super) struct TrainingHidden {
+    /// Concealed hand counts, `uint8[4, 27]` in relative seat order.
+    #[pyo3(get)]
+    hand_counts: Py<PyArray2<u8>>,
+    /// Passed-Hu lock flags, `uint8[4]` in relative seat order.
+    #[pyo3(get)]
+    pass_locks: Py<PyArray1<u8>>,
+    /// Completed exchange triples in relative seat order, `uint8[4, 3]`.
+    /// Entries are tile IDs `0..=26` or sentinel `27` before exchange completion.
+    #[pyo3(get)]
+    exchanges: Py<PyArray2<u8>>,
+    /// Whether all four seats completed the opening exchange.
+    #[pyo3(get)]
+    exchange_complete: bool,
+}
+
+#[pymethods]
+impl TrainingHidden {
+    fn __repr__(&self) -> String {
+        format!(
+            "TrainingHidden(exchange_complete={})",
+            self.exchange_complete
+        )
+    }
+}
+
+/// Snapshots training-only hidden facts for `actor` at the current decision.
+///
+/// Uses [`Game::training_hidden_view`] and exposes neither wall order nor any
+/// future information. Seat-indexed fields are rotated into actor-relative order.
+pub(super) fn capture_training_hidden(
+    py: Python<'_>,
+    game: &Game,
+    actor: Seat,
+) -> PyResult<Py<TrainingHidden>> {
+    const SENTINEL: u8 = TILE_TOKEN_COUNT as u8;
+    let hidden = game.training_hidden_view();
+    let actor_index = actor.index();
+    let pass_locks_raw = hidden.pass_locks();
+    let exchanges_raw = hidden.completed_exchanges();
+    let mut hand_counts = [0u8; PLAYER_TOKEN_COUNT * TILE_TOKEN_COUNT];
+    let mut pass_locks = [0u8; PLAYER_TOKEN_COUNT];
+    let mut exchanges = [SENTINEL; PLAYER_TOKEN_COUNT * 3];
+    for relative in 0..PLAYER_TOKEN_COUNT {
+        let absolute = (actor_index + relative) % PLAYER_TOKEN_COUNT;
+        let seat = Seat::new(absolute).expect("relative seat stays in range");
+        let start = relative * TILE_TOKEN_COUNT;
+        hand_counts[start..start + TILE_TOKEN_COUNT].copy_from_slice(hidden.hand(seat).counts());
+        pass_locks[relative] = u8::from(pass_locks_raw[absolute]);
+        if let Some(completed) = exchanges_raw {
+            for index in 0..3 {
+                exchanges[relative * 3 + index] = completed[absolute][index].index();
+            }
+        }
+    }
+    let object = TrainingHidden {
+        hand_counts: u8_2d_array(py, PLAYER_TOKEN_COUNT, TILE_TOKEN_COUNT, &hand_counts),
+        pass_locks: PyArray1::from_slice(py, &pass_locks).unbind(),
+        exchanges: u8_2d_array(py, PLAYER_TOKEN_COUNT, 3, &exchanges),
+        exchange_complete: exchanges_raw.is_some(),
+    };
+    Py::new(py, object)
 }
 
 /// One pending Encoding v1 decision with an owned, player-visible numeric

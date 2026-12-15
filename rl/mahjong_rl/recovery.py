@@ -40,14 +40,15 @@ from mahjong_bc.constants import (
 )
 from mahjong_bc.encoding_v2 import encoding_v2_contract
 from mahjong_bc.policy import PolicyModel, build_policy
-from mahjong_bc.transformer import MahjongTransformerPolicy, MahjongValueNetwork
+from mahjong_bc.transformer import MahjongTransformerPolicy
 from mahjong_eval.records import hash_source_directory, load_checkpoint_with_identity
 from torch import nn
 
+from .asymmetric import PrivilegedCritic
 from .config import U64_MAX, TrainConfig, allocate_games, integer
 from .history import read_committed_entries, read_iteration_games
 from .model import (
-    Critic,
+    CriticModel,
     build_critic,
     frozen,
     make_optimizer,
@@ -203,7 +204,7 @@ def _normalize_actor_for_rl(actor: PolicyModel) -> PolicyModel:
 @dataclass
 class Models:
     actor: PolicyModel
-    critic: Critic | MahjongValueNetwork
+    critic: CriticModel
     reference: PolicyModel
     actor_optimizer: torch.optim.AdamW
     critic_optimizer: torch.optim.AdamW
@@ -215,7 +216,7 @@ class Models:
         actor = _normalize_actor_for_rl(actor)
         with torch.random.fork_rng(devices=[]), torch.device("cpu"):
             torch.random.default_generator.manual_seed(config.run_seed)
-            critic = build_critic(actor).to(config.device)
+            critic = build_critic(actor, config).to(config.device)
         actor.to(config.device).eval().requires_grad_(True)
         critic.eval().requires_grad_(True)
         reference = frozen(actor)
@@ -365,6 +366,10 @@ def load_model_state(model: nn.Module, state: dict, label: str) -> None:
             or value.layout != template.layout
         ):
             raise ValueError(f"incompatible {label} tensor {name}")
+    if isinstance(model, PrivilegedCritic) and not torch.equal(
+        state["privileged_spec"].cpu(), model.privileged_spec.cpu()
+    ):
+        raise ValueError("incompatible privileged Critic architecture or input schema")
     finite_state(state, label)
     model.load_state_dict(state, strict=True)
 
@@ -390,6 +395,8 @@ def validate_encoding_config(
                 "max_history_len, history_batch_capacity, length_bucketing, "
                 "cuda_graphs, and torch_compile require Encoding v2"
             )
+        if config.critic_architecture == "privileged":
+            raise ValueError("privileged Critic requires Encoding v2")
         return
     if checkpoint_window is not None and config.max_history_len != checkpoint_window:
         raise ValueError(
