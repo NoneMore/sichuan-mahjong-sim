@@ -150,6 +150,7 @@ below:
 | `critic_architecture` | `full` | `full` keeps the existing control Critic; `privileged` selects the experimental fixed-size, history-free Critic using `TrainingHiddenView` (Encoding v2 only) |
 | `critic_d_model`, `critic_layers`, `critic_heads`, `critic_ffn_hidden` | 64, 1, 4, 128 | Privileged Critic size and depth (`critic_d_model` must be divisible by `critic_heads`) |
 | `actor_lr_schedule`, `critic_lr_schedule`, `entropy_schedule` | Constant | Optional `linear` or `cosine` schedules with `horizon` and `end_factor` |
+| `actor_gradient_probe_interval` | 0 | Probe pre-update Actor gradient variance every N PPO iterations (0 disables); see the [diagnostic protocol](../docs/asymmetric-critic.md#diagnostics) |
 | `actor_max_grad_norm`, `critic_max_grad_norm` | 0.5, 0.5 | Independent gradient clipping limits |
 | `gae_lambda`, `clip_epsilon` | 0.95, 0.2 | GAE parameter in [0, 1] and PPO clipping parameter in (0, 1) |
 | `kl_coef`, `entropy_coef` | 0.02, 0.01 | Nonnegative coefficients for Actor KL to the frozen reference and entropy |
@@ -176,7 +177,9 @@ Resume uses these copies, not the original checkpoint paths. The resolved
 committed configuration, so recovery rejects a mismatched Critic architecture
 or state. Rollout does not evaluate the Critic; `OptimizeRuntime` computes
 batched values before PPO targets and records `out_of_sample_explained_variance`
-plus actor/critic gradient-norm mean and variance diagnostics.
+plus actor/critic gradient-norm mean and variance diagnostics. The optional
+Actor gradient probe measures vector variance separately and does not change
+the optimizer, AMP scaler, or training RNG streams.
 
 `resume` checks the resolved configuration, device, source identity, active
 snapshots, history boundary, and cursors before discarding any uncommitted tail.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, nullcontext
@@ -317,6 +318,48 @@ def _update_metrics(
     for loss, size in zip(stats[len(norms) :], sizes, strict=True):
         total += loss * size
     return stats[: len(norms)], total
+
+
+def gradient_probe_positions(
+    rows: tuple[RolloutStep, ...], *, seed: int, max_rows: int
+) -> list[Tensor]:
+    """Sample equal row counts from disjoint games without consuming training RNG."""
+    by_game = defaultdict(list)
+    for index, step in enumerate(rows):
+        by_game[step.behavior.key[0]].append(index)
+    groups = min(4, len(by_game))
+    if groups < 2:
+        return []
+    rng = random.Random(seed)
+    games = list(by_game.values())
+    rng.shuffle(games)
+    pools = [[] for _ in range(groups)]
+    for i, game in enumerate(games):
+        pools[i % groups].extend(game)
+    size = min(max_rows, *(len(pool) for pool in pools))
+    return [torch.tensor(rng.sample(pool, size)) for pool in pools]
+
+
+def gradient_statistics(vectors: Iterator[Tensor]) -> dict:
+    """Welford estimate of trace(sample covariance), not variance of norms."""
+    mean = next(vectors).clone()
+    squared_deviations = mean.new_zeros(())
+    count = 1
+    for count, vector in enumerate(vectors, start=2):
+        delta = vector - mean
+        mean.add_(delta, alpha=1 / count)
+        squared_deviations.add_(delta.dot(delta), alpha=(count - 1) / count)
+    if count < 2:
+        raise ValueError("gradient variance requires at least two groups")
+    variance, signal = torch.stack(
+        (squared_deviations / (count - 1), mean.dot(mean))
+    ).tolist()
+    return {
+        "actor_gradient_groups": count,
+        "actor_gradient_variance": variance,
+        "actor_gradient_mean_norm_sq": signal,
+        "actor_gradient_noise_ratio": variance / signal if signal else None,
+    }
 
 
 def _norm_statistics(norms: list[float]) -> tuple[float | None, float | None]:

@@ -23,7 +23,6 @@ from . import training
 from ._optimize_batches import OptimizeBatches, PolicyBatch
 from .asymmetric import PrivilegedCritic, PrivilegedInputs
 from .encoding import (
-    PrepackedV2Table,
     V2Adapter,
     adapter_for_encoding,
     shuffled_minibatches,
@@ -393,53 +392,74 @@ class OptimizeRuntime:
         )
 
     @torch.no_grad()
-    def _rollout_values(self, rollout: Rollout, version: int) -> Tensor:
-        """Evaluate all rollout rows with the Critic in batched pre-update passes."""
-        rows = training.rollout_rows(rollout, version)
-        device = torch.device(self.config.device)
+    def _rollout_values(self, batches: OptimizeBatches) -> Tensor:
         checks = FiniteChecks()
-        values: list[Tensor] = []
-        batch_size = self.config.minibatch_size
-        if isinstance(self.adapter, V2Adapter):
-            table = PrepackedV2Table(
-                rows, self.adapter, device, include_candidates=False
-            )
-            if self.privileged and not table.has_privileged:
-                raise ValueError(
-                    "privileged Critic requires training hidden state for every rollout row"
-                )
-            for chunk in torch.arange(len(rows)).split(batch_size):
-                inputs = (
-                    table.gather_privileged(chunk)
-                    if self.privileged
-                    else table.gather(chunk)[0]
-                )
-                values.append(
-                    critic_values(
-                        self.models.critic,
-                        inputs,
-                        checks=checks,
-                        validate=False,
-                        amp=self.config.amp,
-                    )
-                )
-        else:
-            for start in range(0, len(rows), batch_size):
-                chunk = list(rows[start : start + batch_size])
-                inputs, _ = self.adapter.collate_steps(
-                    chunk, device, include_candidates=False
-                )
-                values.append(
-                    critic_values(
-                        self.models.critic,
-                        inputs,
-                        checks=checks,
-                        validate=False,
-                        amp=self.config.amp,
-                    )
-                )
+        values = [
+            self._eval_critic_values(batches.valuation_inputs(pos), checks)
+            for pos in batches.eval_positions
+        ]
         checks.validate()
-        return torch.cat(values).detach().float().cpu()
+        # Evaluation buckets are sorted by history length, GAE is trajectory-major.
+        ordered = torch.cat(values).float().cpu()
+        return torch.empty_like(ordered).index_copy_(0, batches.eval_order, ordered)
+
+    def _prepare_batches(
+        self, rollout: Rollout, version: int, *, ppo: bool, section=nullcontext
+    ) -> tuple[OptimizeBatches, training.Targets, Tensor]:
+        with section("collate"):
+            rows = training.rollout_rows(rollout, version)
+            batches = OptimizeBatches(
+                rows,
+                self.config,
+                ppo=ppo,
+                adapter=self.adapter,
+                packed=self.packed,
+                privileged=self.privileged,
+            )
+        with section("critic_values"):
+            values = self._rollout_values(batches)
+        with section("prepare_targets"):
+            targets = training.prepare_targets(rollout, version, self.config, values)
+            batches.bind_targets(targets)
+        return batches, targets, values
+
+    def _actor_gradient_probe(
+        self, batches: OptimizeBatches, targets: training.Targets, ppo_step: int
+    ) -> dict:
+        """Pre-update score-function gradients, without KL, entropy, AMP or clipping."""
+        groups = training.gradient_probe_positions(
+            targets.rows,
+            seed=self.config.run_seed + ppo_step,
+            max_rows=min(128, self.config.minibatch_size),
+        )
+        if not groups:
+            return {"actor_gradient_groups": 0}
+        actor = self.models.actor
+        params = tuple(p for p in actor.parameters() if p.requires_grad)
+        device = torch.device(self.config.device)
+
+        def gradient(pos: Tensor) -> Tensor:
+            # Padded FP32 also works on devices with FP16-only packed attention.
+            if batches.table is not None:
+                inputs = batches.table.gather(pos)[0]
+            else:
+                rows = [targets.rows[i] for i in pos.tolist()]
+                _, inputs = self.adapter.collate_steps(
+                    rows, device, include_candidates=True
+                )
+                assert inputs is not None
+            selected = targets.indices[pos].to(device)
+            advantages = targets.advantages[pos].to(device)
+            logs = legal_log_probs(actor, inputs, validate=False)
+            chosen = logs.gather(1, selected[:, None]).squeeze(1)
+            loss = -(chosen * advantages).mean()
+            grads = torch.autograd.grad(loss, params)
+            return torch.nn.utils.parameters_to_vector(grads)
+
+        stats = training.gradient_statistics(gradient(pos) for pos in groups)
+        stats["actor_gradient_rows_per_group"] = len(groups[0])
+        training.finite_state(stats, "actor gradient probe")
+        return stats
 
     @torch.no_grad()
     def _precompute_reference_logs(self, batches: OptimizeBatches) -> None:
@@ -531,28 +551,16 @@ class OptimizeRuntime:
                 config.actor_optimizer.lr, ppo_step
             )
             entropy_coef = config.entropy_schedule.value(config.entropy_coef, ppo_step)
-        with section("critic_values"):
-            values = self._rollout_values(rollout, version)
-        with section("prepare_targets"):
-            targets = training.prepare_targets(rollout, version, config, values)
-        out_of_sample_ev = training.explained_variance(
-            values.double(), targets.mc
+        batches, targets, values = self._prepare_batches(
+            rollout, version, ppo=ppo, section=section
         )
+        out_of_sample_ev = training.explained_variance(values, targets.mc)
         rows = len(targets.rows)
-        with section("collate"):
-            batches = OptimizeBatches(
-                targets,
-                config,
-                ppo=ppo,
-                adapter=self.adapter,
-                packed=self.packed,
-                privileged=self.privileged,
-            )
         if ppo and config.kl_coef > 0.0 and batches.table is not None:
             with actor_section("reference"):
                 self._precompute_reference_logs(batches)
         if profiler is not None:
-            if batches.table is not None:
+            if batches.table is not None and (ppo or not self.privileged):
                 profiler.valid_history_events = (
                     int(batches.table.history_counts.sum()) * config.epochs
                 )
@@ -562,6 +570,12 @@ class OptimizeRuntime:
                     else sum(step.candidate_count for step in targets.rows)
                 )
                 profiler.valid_candidates = candidates * config.epochs
+
+        probe = {}
+        interval = config.actor_gradient_probe_interval
+        if interval and ppo_step is not None and (ppo_step + 1) % interval == 0:
+            with section("actor_gradient_probe"):
+                probe = self._actor_gradient_probe(batches, targets, ppo_step)
 
         actor_updates, critic_updates = [], []
         models = self.models
@@ -636,6 +650,7 @@ class OptimizeRuntime:
                 critic_lr=critic_lr,
                 entropy_coef=entropy_coef,
                 out_of_sample_explained_variance=out_of_sample_ev,
+                **probe,
             )
             if config.amp:
                 diagnostics["actor_optimizer_steps"] = training.optimizer_steps(

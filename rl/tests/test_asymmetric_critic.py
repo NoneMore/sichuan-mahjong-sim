@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from copy import deepcopy
 from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from mahjong_rl.asymmetric import (
     capture_privileged_state,
 )
 from mahjong_rl.config import TrainConfig
-from mahjong_rl.encoding import StepV2
+from mahjong_rl.encoding import PrepackedV2Table, StepV2
 from mahjong_rl.model import FiniteChecks, critic_values
 from mahjong_rl.planning import Snapshot, build_plan
 from mahjong_rl.recovery import Models, read_commit, write_commit
@@ -86,6 +87,7 @@ def test_privileged_config_validation_round_trip_and_v1_rejection(
         {"critic_d_model": 0},
         {"critic_layers": 0},
         {"critic_heads": 0},
+        {"actor_gradient_probe_interval": -1},
         {"critic_ffn_hidden": 0},
         {"critic_d_model": 33, "critic_heads": 4},
         {"critic_architecture": 1},
@@ -187,6 +189,14 @@ def test_privileged_critic_is_lightweight_history_free_and_checks_inputs(
 
 
 def test_privileged_state_capture_validates_and_copies():
+    env = mahjong_eval.Env(encoding_version=2)
+    env.reset(7)
+    native = env.training_hidden_view()
+    owned = capture_privileged_state(native, trusted_native=True)
+    for name in ("hand_counts", "pass_locks", "exchanges"):
+        assert getattr(owned, name) is getattr(native, name)
+        assert not getattr(owned, name).flags.writeable
+
     hidden = SimpleNamespace(
         hand_counts=np.ones((4, 27), dtype=np.uint8),
         pass_locks=np.zeros(4, dtype=np.uint8),
@@ -269,7 +279,9 @@ def test_rollout_never_evaluates_critic_and_hidden_channel_is_opt_in(
         monkeypatch.undo()
         # Batched pre-optimize valuation succeeds after the Critic is restored.
         opt = _optimize_runtime.OptimizeRuntime(models, cfg)
-        values = opt._rollout_values(collected, 1)
+        warmup, _, values = opt._prepare_batches(collected, 1, ppo=False)
+        assert hasattr(warmup.table, "_history") is not expected_mode
+        assert hasattr(warmup.table, "_candidates") is not expected_mode
         assert values.shape == (len(steps),) and torch.isfinite(values).all()
         # Control and privileged actors sample with identical public inputs.
         if architecture == "full":
@@ -289,10 +301,23 @@ def test_rollout_never_evaluates_critic_and_hidden_channel_is_opt_in(
     )
 
 
+def test_gradient_variance_detects_opposite_equal_norm_vectors():
+    vectors = torch.tensor([[1.0, 0.0], [-1.0, 0.0]])
+    stats = training.gradient_statistics(iter(vectors))
+    assert stats["actor_gradient_variance"] == 2.0
+    assert stats["actor_gradient_mean_norm_sq"] == 0
+    assert stats["actor_gradient_noise_ratio"] is None
+    vectors = torch.tensor([[1.0, 2.0], [-1.0, 1.0], [2.0, 3.0]])
+    stats = training.gradient_statistics(iter(vectors))
+    assert stats["actor_gradient_variance"] == pytest.approx(vectors.var(dim=0).sum().item())
+    assert stats["actor_gradient_mean_norm_sq"] == pytest.approx(vectors.mean(0).square().sum().item())
+
+
 def test_values_are_batched_before_ppo_and_diagnostics_are_recorded(
-    small_v2_model,
+    small_v2_model, monkeypatch,
 ):
     cfg = TrainConfig(
+        length_bucketing=True,
         games_per_iteration=2,
         mode_weights=(100, 0, 0),
         concurrent_games=2,
@@ -315,7 +340,23 @@ def test_values_are_batched_before_ppo_and_diagnostics_are_recorded(
     collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
     rows = training.rollout_rows(collected, 1)
     opt = _optimize_runtime.OptimizeRuntime(models, cfg)
-    values = opt._rollout_values(collected, 1)
+    batches, targets, values = opt._prepare_batches(collected, 1, ppo=True)
+    groups = training.gradient_probe_positions(rows, seed=cfg.run_seed, max_rows=16)
+    assert len(groups) == 2 and all(len(g) == 16 for g in groups)
+    game_sets = [{rows[i].behavior.key[0] for i in g.tolist()} for g in groups]
+    assert game_sets[0].isdisjoint(game_sets[1])
+    assert not training.gradient_probe_positions(rows[:1], seed=0, max_rows=16)
+    rng = torch.get_rng_state()
+    expected = opt._actor_gradient_probe(batches, targets, 0)
+    assert torch.equal(rng, torch.get_rng_state())
+    assert all(p.grad is None for p in models.actor.parameters())
+    assert not models.actor_optimizer.state
+    probed = _optimize_runtime.OptimizeRuntime(
+        deepcopy(models), replace(cfg, actor_gradient_probe_interval=1)
+    )
+    assert not torch.equal(batches.eval_order, torch.arange(len(rows)))
+    batch = batches.batch(batches.eval_positions[0], training=True)
+    assert batch.critic_inputs.tiles is batch.policy.inputs.tiles
     assert values.shape == (len(rows),)
     for index, row in enumerate(rows[:4]):
         solo = opt.adapter.pad_decisions([row])
@@ -335,18 +376,28 @@ def test_values_are_batched_before_ppo_and_diagnostics_are_recorded(
             values[index].item(), abs=2e-5
         )
 
-    original = opt._rollout_values
+    original = PrepackedV2Table.__init__
     calls = []
 
-    def observe(rollout_arg, version):
-        calls.append(version)
-        return original(rollout_arg, version)
+    def observe(table, steps, *args, **kwargs):
+        calls.append(len(steps))
+        original(table, steps, *args, **kwargs)
 
-    opt._rollout_values = observe
+    monkeypatch.setattr(PrepackedV2Table, "__init__", observe)
     diagnostics = opt.optimize(
         collected, 1, torch.Generator().manual_seed(7), ppo_step=0
     )
-    assert calls == [1]
+    assert calls == [len(rows)]
+    assert "actor_gradient_variance" not in diagnostics
+    measured = probed.optimize(
+        collected, 1, torch.Generator().manual_seed(7), ppo_step=0
+    )
+    assert expected["actor_gradient_variance"] > 0
+    for key, value in expected.items():
+        assert measured.pop(key) == value
+    assert measured == diagnostics
+    for a, b in zip(models.actor.parameters(), probed.models.actor.parameters(), strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
     assert diagnostics["out_of_sample_explained_variance"] == pytest.approx(
         training.explained_variance(values.double(), training.prepare_targets(
             collected, 1, cfg, values
@@ -374,6 +425,7 @@ def test_aac_cpu_train_recovery_export_and_replay(tmp_path, small_v2_model, monk
         warmup_iterations=1,
         ppo_iterations=1,
         history_capacity=1,
+        actor_gradient_probe_interval=1,
         **PRIVILEGED,
     )
     control = tmp_path / "control"
@@ -498,6 +550,7 @@ def test_aac_cuda_amp_cuda_graph_smoke(tmp_path):
             amp=True,
             length_bucketing=True,
             cuda_graphs=True,
+            actor_gradient_probe_interval=1,
             **PRIVILEGED,
         )
         result = run.train(
@@ -506,6 +559,7 @@ def test_aac_cuda_amp_cuda_graph_smoke(tmp_path):
         assert result["progress"]["ppo"] == 1
         diagnostics = result["last_diagnostics"]
         assert "out_of_sample_explained_variance" in diagnostics
+        assert diagnostics["actor_gradient_variance"] > 0
         assert diagnostics["actor_grad_norm_variance"] is not None
         assert diagnostics["critic_grad_norm_variance"] is not None
     finally:

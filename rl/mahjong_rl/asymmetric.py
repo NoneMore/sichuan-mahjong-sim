@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import mahjong_eval
 import numpy as np
 import torch
 from mahjong_bc.encoding_v2 import (
@@ -62,10 +63,18 @@ def _frozen_array(values: object, name: str, shape: tuple[int, ...]) -> np.ndarr
     return owned
 
 
-def capture_privileged_state(hidden: object | None) -> PrivilegedState | None:
-    """Copy a native ``TrainingHidden`` snapshot into an owned privileged state."""
+def capture_privileged_state(
+    hidden: object | None, *, trusted_native: bool = False
+) -> PrivilegedState | None:
+    """Take ownership of a fresh native snapshot; validate and copy other inputs."""
     if hidden is None:
         return None
+    if trusted_native and type(hidden) is mahjong_eval.TrainingHidden:
+        # The training observer is the only recipient of these owned arrays.
+        hands, locks, exchanges = hidden.hand_counts, hidden.pass_locks, hidden.exchanges
+        for array in (hands, locks, exchanges):
+            array.setflags(write=False)
+        return PrivilegedState(hands, locks, exchanges, hidden.exchange_complete)
     try:
         hand_counts = _frozen_array(
             hidden.hand_counts, "hand_counts", (HIDDEN_SEAT_COUNT, HIDDEN_TILE_COUNT)

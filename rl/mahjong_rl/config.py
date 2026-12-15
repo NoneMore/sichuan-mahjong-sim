@@ -152,6 +152,7 @@ class TrainConfig:
     critic_ffn_hidden: int = 128
     actor_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     critic_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
+    actor_gradient_probe_interval: int = 0
     actor_max_grad_norm: float = 0.5
     critic_max_grad_norm: float = 0.5
     gae_lambda: float = 0.95
@@ -177,6 +178,7 @@ class TrainConfig:
             integer(getattr(self, name), name, 0, U64_MAX)
         integer(self.decision_limit, "decision_limit", 1, U64_MAX)
         integer(self.teacher_cache_bytes, "teacher_cache_bytes", 0)
+        integer(self.actor_gradient_probe_interval, "actor_gradient_probe_interval", 0)
         if self.teacher_cache_bytes:
             mahjong_eval.TeacherCache(self.teacher_cache_bytes)
         for name in (

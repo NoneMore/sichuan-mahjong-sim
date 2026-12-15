@@ -13,7 +13,7 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 from mahjong_bc.transformer import _INITIAL_TEMPORAL_CACHE, RMSNorm
-from mahjong_rl import rollout, training
+from mahjong_rl import rollout
 from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
 from mahjong_rl._optimize_batches import OptimizeBatches
 from mahjong_rl._optimize_runtime import OptimizeRuntime
@@ -56,11 +56,10 @@ def padded_attention(q, k, v, layout):
     return out.transpose(1, 2)[queries].unsqueeze(0)
 
 
-def check_rows(rt, runner, targets, positions, rollout_values):
-    cfg, models = rt.config, rt.models
+def check_rows(rt, runner, batches, targets, positions, rollout_values):
+    models = rt.models
     if rt.privileged:
         raise RuntimeError("check_ppo_amp targets the full-history control Critic")
-    batches = OptimizeBatches(targets, cfg, ppo=True, adapter=rt.adapter, packed=True)
     behavior = torch.stack((targets.old_logs, rollout_values.double()), 1)
     half_critic = deepcopy(models.critic).eval().requires_grad_(False).half()
 
@@ -118,7 +117,7 @@ def check_rows(rt, runner, targets, positions, rollout_values):
     ]
     return {
         "ratio": [ratio.min().item(), ratio.max().item()],
-        "clipped": int(((ratio - 1).abs() > cfg.clip_epsilon).sum()),
+        "clipped": int(((ratio - 1).abs() > rt.config.clip_epsilon).sum()),
         "abs_p99_max": {
             k: v.abs().quantile(torch.tensor([0.99, 1.0]), dim=0).tolist()
             for k, v in zip(names, errors, strict=True)
@@ -128,13 +127,14 @@ def check_rows(rt, runner, targets, positions, rollout_values):
 
 def gradients(rt, targets, pos, ppo_step):
     batches = OptimizeBatches(
-        targets,
+        targets.rows,
         rt.config,
         ppo=True,
         adapter=rt.adapter,
         packed=rt.packed,
         privileged=getattr(rt, "privileged", False),
     )
+    batches.bind_targets(targets)
     checks = FiniteChecks()
     if rt.config.kl_coef:
         # Match the production no-grad reference pass (including batch size).
@@ -202,8 +202,7 @@ def main():
         joint_runner=runner,
     )
     fixed, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
-    rollout_values = rt._rollout_values(fixed, 1)
-    targets = training.prepare_targets(fixed, 1, cfg, rollout_values)
+    batches, targets, rollout_values = rt._prepare_batches(fixed, 1, ppo=True)
     rows = targets.rows
     if args.torch_compile and any(
         len(row.history) > _INITIAL_TEMPORAL_CACHE for row in rows
@@ -221,7 +220,7 @@ def main():
         "rows": len(rows),
         "kl": cfg.kl_coef,
         "seed": seed,
-        "consistency": check_rows(rt, runner, targets, positions, rollout_values),
+        "consistency": check_rows(rt, runner, batches, targets, positions, rollout_values),
     }
     names = ["actor", "critic"]
     initial = [vector(models.actor), vector(models.critic)]

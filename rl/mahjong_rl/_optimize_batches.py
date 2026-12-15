@@ -15,6 +15,7 @@ from .encoding import (
     BatchInputs,
     EncodingAdapter,
     PrepackedV2Table,
+    RolloutStep,
     SnapshotV2,
     V2Adapter,
 )
@@ -45,7 +46,7 @@ class OptimizeBatches:
 
     def __init__(
         self,
-        targets: Targets,
+        rows: tuple[RolloutStep, ...],
         config: TrainConfig,
         *,
         ppo: bool,
@@ -53,7 +54,7 @@ class OptimizeBatches:
         packed: bool = False,
         privileged: bool = False,
     ) -> None:
-        self._rows = targets.rows
+        self._rows = rows
         self._device = torch.device(config.device)
         self._ppo = ppo
         self._adapter = adapter
@@ -67,41 +68,58 @@ class OptimizeBatches:
         size = config.minibatch_size
         if isinstance(adapter, V2Adapter):
             self.table = PrepackedV2Table(
-                cast(tuple[SnapshotV2, ...], targets.rows),
+                cast(tuple[SnapshotV2, ...], rows),
                 adapter,
                 self._device,
                 include_candidates=ppo,
+                static_only=privileged and not ppo,
             )
+            if privileged and not self.table.has_privileged:
+                raise ValueError("privileged Critic requires training hidden state")
             if self._device.type == "cuda":
                 size = max(size, 1024 if self._use_packed else 512)
             if config.length_bucketing:
                 self.history_lengths = self.table.history_counts
 
-        # Both no-grad passes use the same order; MC targets must follow it.
-        if self.history_lengths is not None:
-            order = torch.from_numpy(self.history_lengths.argsort(kind="stable"))
-            self.eval_mc = targets.mc.index_select(0, order)
-        else:
-            order = torch.arange(len(self._rows))
-            self.eval_mc = targets.mc
-        self.eval_positions = order.split(size)
+        self.eval_order = (
+            torch.from_numpy(self.history_lengths.argsort(kind="stable"))
+            if self.history_lengths is not None
+            else torch.arange(len(rows))
+        )
+        self.eval_positions = self.eval_order.split(size)
+
+    def valuation_inputs(
+        self, positions: Tensor
+    ) -> Tensor | DecisionInputsV2 | PackedDecisionInputsV2 | PrivilegedInputs:
+        if self.table is None:
+            rows = [self._rows[i] for i in positions.tolist()]
+            return self._adapter.collate_steps(
+                rows, self._device, include_candidates=False
+            )[0]
+        if self._privileged:
+            return self.table.gather_privileged(positions)
+        return self.gather_inputs(positions, state_only=True)[0]
+
+    def bind_targets(self, targets: Targets) -> None:
+        """Attach fixed training targets after the pre-update value pass."""
+        self.eval_mc = targets.mc.index_select(0, self.eval_order)
 
         def store(tensor: Tensor) -> Tensor:
             return tensor.to(self._device, non_blocking=True) if self.table else tensor
 
-        self._critic_targets = store(targets.returns if ppo else targets.mc)
-        if ppo:
+        self._critic_targets = store(targets.returns if self._ppo else targets.mc)
+        if self._ppo:
             self._selected = store(targets.indices)
             self._old_logs = store(targets.old_logs)
             self._advantages = store(targets.advantages)
 
     def gather_inputs(
-        self, positions: Tensor
+        self, positions: Tensor, *, state_only: bool = False
     ) -> tuple[DecisionInputsV2 | PackedDecisionInputsV2, Tensor, Tensor | None]:
         assert self.table is not None
         if self._use_packed:
-            return self.table.gather_packed(positions)
-        return self.table.gather(positions)
+            return self.table.gather_packed(positions, state_only=state_only)
+        return self.table.gather(positions, state_only=state_only)
 
     def batch(self, positions: Tensor, *, training: bool) -> OptimizeBatch:
         reference = None
@@ -113,7 +131,7 @@ class OptimizeBatches:
             else:
                 indices = positions.to(self._device, non_blocking=True)
             critic_inputs = (
-                self.table.gather_privileged(positions)
+                self.table.gather_privileged(indices, gathered_inputs)
                 if self._privileged
                 else gathered_inputs
             )

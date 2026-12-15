@@ -341,7 +341,9 @@ class V2Adapter:
         return StepV2(
             **self.snapshot_fields(decision, trusted_native=trusted_native),
             behavior=behavior,
-            privileged=capture_privileged_state(training_hidden),
+            privileged=capture_privileged_state(
+                training_hidden, trusted_native=trusted_native
+            ),
         )
 
     def snapshot_fields(self, decision: Any, *, trusted_native: bool) -> dict[str, Any]:
@@ -496,6 +498,7 @@ class PrepackedV2Table:
         device: torch.device,
         *,
         include_candidates: bool = True,
+        static_only: bool = False,
     ) -> None:
         if not steps:
             raise ValueError("cannot prepack an empty Encoding v2 dataset")
@@ -512,31 +515,6 @@ class PrepackedV2Table:
         self._players = upload(np.stack([s.players for s in steps]))
         self._player_scores = upload(np.stack([s.player_scores for s in steps]))
         self._global_features = upload(np.stack([s.global_features for s in steps]))
-        self._history_lengths = upload(
-            np.asarray([s.history_len for s in steps], np.int32)
-        )
-
-        # Offsets use stored window lengths, not the original lengths fed to the model.
-        self.history_counts = np.asarray([len(s.history) for s in steps], np.int64)
-        self.candidate_counts = np.asarray([s.candidate_count for s in steps], np.int64)
-        self.total_candidates = int(self.candidate_counts.sum())
-        counts = np.column_stack((self.history_counts, self.candidate_counts))
-        offsets = counts.cumsum(axis=0) - counts
-        self._h_starts, self._c_starts = offsets.T
-        self._spans = upload(np.column_stack((offsets, counts)))
-
-        # The final row pads every batch, including all-empty histories.
-        self._history = upload(
-            np.concatenate([*(s.history for s in steps), _HISTORY_PAD_NP[None]])
-        )
-        if include_candidates:
-            self._candidates = upload(
-                np.concatenate([*(s.candidates for s in steps), _CANDIDATE_PAD_NP[None]])
-            )
-        else:
-            # The state-only Critic needs no candidate padding during warmup.
-            self._candidates = upload(np.stack([s.candidates[:1] for s in steps]))
-
         privileged_states = [getattr(s, "privileged", None) for s in steps]
         if any(state is not None for state in privileged_states):
             if not all(state is not None for state in privileged_states):
@@ -565,6 +543,38 @@ class PrepackedV2Table:
                 self._exchange_complete
             ) = None
 
+        # Keep lengths on CPU for the same shuffle order, but never stage the
+        # history sequence or candidates during privileged-only warmup.
+        self.history_counts = np.asarray([len(s.history) for s in steps], np.int64)
+        if static_only:
+            if include_candidates or not self.has_privileged:
+                raise ValueError("static-only tables require privileged warmup rows")
+            return
+
+        self._history_lengths = upload(
+            np.asarray([s.history_len for s in steps], np.int32)
+        )
+
+        # Offsets use stored window lengths, not the original lengths fed to the model.
+        self.candidate_counts = np.asarray([s.candidate_count for s in steps], np.int64)
+        self.total_candidates = int(self.candidate_counts.sum())
+        counts = np.column_stack((self.history_counts, self.candidate_counts))
+        offsets = counts.cumsum(axis=0) - counts
+        self._h_starts, self._c_starts = offsets.T
+        self._spans = upload(np.column_stack((offsets, counts)))
+
+        # The final row pads every batch, including all-empty histories.
+        self._history = upload(
+            np.concatenate([*(s.history for s in steps), _HISTORY_PAD_NP[None]])
+        )
+        if include_candidates:
+            self._candidates = upload(
+                np.concatenate([*(s.candidates for s in steps), _CANDIDATE_PAD_NP[None]])
+            )
+        else:
+            # The state-only Critic needs no candidate padding during warmup.
+            self._candidates = upload(np.stack([s.candidates[:1] for s in steps]))
+
     def _padded_indices(
         self,
         start: Tensor,
@@ -579,7 +589,7 @@ class PrepackedV2Table:
         return torch.where(mask, start[:, None] + columns, padding_index), mask
 
     def gather(
-        self, positions: Tensor
+        self, positions: Tensor, *, state_only: bool = False
     ) -> tuple[DecisionInputsV2, Tensor, Tensor | None]:
         """Return inputs, device row indices and aligned flat candidate indices."""
         rows = positions.cpu().numpy()
@@ -592,7 +602,7 @@ class PrepackedV2Table:
             self.history_batch_capacity,
             len(self._history) - 1,
         )
-        if self.include_candidates:
+        if self.include_candidates and not state_only:
             candidate_idx, candidate_mask = self._padded_indices(
                 c_start,
                 c_count,
@@ -603,7 +613,11 @@ class PrepackedV2Table:
             candidates = self._candidates[candidate_idx]
         else:
             candidate_idx = None
-            candidates = self._candidates.index_select(0, idx)
+            candidates = (
+                self._candidates[:1].expand(len(idx), 1, -1)
+                if self.include_candidates
+                else self._candidates.index_select(0, idx)
+            )
             candidate_mask = torch.ones(
                 (len(idx), 1), dtype=torch.bool, device=self.device
             )
@@ -620,16 +634,24 @@ class PrepackedV2Table:
         )
         return inputs, idx, candidate_idx
 
-    def gather_privileged(self, positions: Tensor) -> PrivilegedInputs:
+    def gather_privileged(
+        self, idx: Tensor, public: DecisionInputsV2 | PackedDecisionInputsV2 | None = None
+    ) -> PrivilegedInputs:
         """Return fixed-size public state plus the separate privileged channel."""
         if not self.has_privileged:
             raise ValueError("prepacked dataset has no training hidden state")
-        idx = positions.to(self.device, non_blocking=True)
+        idx = idx.to(self.device, non_blocking=True)
         return PrivilegedInputs(
-            tiles=self._tiles.index_select(0, idx),
-            players=self._players.index_select(0, idx),
-            player_scores=self._player_scores.index_select(0, idx),
-            global_features=self._global_features.index_select(0, idx),
+            tiles=public.tiles if public is not None else self._tiles.index_select(0, idx),
+            players=public.players if public is not None else self._players.index_select(0, idx),
+            player_scores=(
+                public.player_scores if public is not None
+                else self._player_scores.index_select(0, idx)
+            ),
+            global_features=(
+                public.global_features if public is not None
+                else self._global_features.index_select(0, idx)
+            ),
             hand_counts=self._hand_counts.index_select(0, idx),
             pass_locks=self._pass_locks.index_select(0, idx),
             exchanges=self._exchanges.index_select(0, idx),
@@ -637,7 +659,7 @@ class PrepackedV2Table:
         )
 
     def gather_packed(
-        self, positions: Tensor
+        self, positions: Tensor, *, state_only: bool = False
     ) -> tuple[PackedDecisionInputsV2, Tensor, Tensor | None]:
         """Gather flat tokens, retaining rectangular indices for aligned PPO logs."""
         rows = positions.cpu().numpy()
@@ -652,9 +674,10 @@ class PrepackedV2Table:
             data = torch.from_numpy(merged).to(self.device, non_blocking=True)
             return data.split([len(a) for a in arrays])
 
+        include_candidates = self.include_candidates and not state_only
         c_counts = (
             self.candidate_counts[rows]
-            if self.include_candidates
+            if include_candidates
             else np.zeros_like(h_counts)
         )
         width = int(c_counts.max())
@@ -692,7 +715,7 @@ class PrepackedV2Table:
         return (
             inputs,
             idx,
-            aligned.view(len(rows), width) if self.include_candidates else None,
+            aligned.view(len(rows), width) if include_candidates else None,
         )
 
 

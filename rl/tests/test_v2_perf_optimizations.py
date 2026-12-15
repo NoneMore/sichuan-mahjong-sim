@@ -392,13 +392,8 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
         plan, learner, rt.history_selectors(plan), cfg, "ppo", None
     )
     opt_rt = OptimizeRuntime(models, cfg)
-    values = opt_rt._rollout_values(out, 1)
-    targets = training.prepare_targets(out, 1, cfg, values)
-    eval_metrics = opt_rt._evaluate(
-        OptimizeBatches(
-            targets, cfg, ppo=True, adapter=opt_rt.adapter, packed=opt_rt.packed
-        )
-    )
+    batches, _, _ = opt_rt._prepare_batches(out, 1, ppo=True)
+    eval_metrics = opt_rt._evaluate(batches)
     assert eval_metrics["clipping_fraction"] == 0.0
     assert abs(eval_metrics["approx_old_new_kl"]) < 1e-4
 
@@ -572,13 +567,12 @@ def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None
     )
     collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
     opt = OptimizeRuntime(models, cfg)
-    targets = training.prepare_targets(
-        collected, 1, cfg, opt._rollout_values(collected, 1)
-    )
+    _, targets, _ = opt._prepare_batches(collected, 1, ppo=True)
     positions = torch.tensor([len(targets.rows) - 1, 0, 3, 1])
     rows = [targets.rows[i] for i in positions.tolist()]
     for ppo in (True, False):
-        batches = OptimizeBatches(targets, cfg, ppo=ppo, adapter=opt.adapter)
+        batches = OptimizeBatches(targets.rows, cfg, ppo=ppo, adapter=opt.adapter)
+        batches.bind_targets(targets)
         batch = batches.batch(positions, training=True)
         expected, _ = opt.adapter.collate_steps(
             rows, torch.device("cpu"), include_candidates=ppo
@@ -610,7 +604,9 @@ def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None
 
     # Re-evaluate the updated policy without cached logs or length sorting.
     plain = replace(cfg, length_bucketing=False)
-    eager = opt._evaluate(OptimizeBatches(targets, plain, ppo=True, adapter=opt.adapter))
+    plain_batches = OptimizeBatches(targets.rows, plain, ppo=True, adapter=opt.adapter)
+    plain_batches.bind_targets(targets)
+    eager = opt._evaluate(plain_batches)
     for name, value in eager.items():
         assert diagnostics[name] == pytest.approx(value, abs=1e-5)
 

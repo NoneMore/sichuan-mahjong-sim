@@ -12,9 +12,8 @@ from statistics import median
 from time import perf_counter
 
 import torch
-from mahjong_rl import rollout, training
+from mahjong_rl import rollout
 from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
-from mahjong_rl._optimize_batches import OptimizeBatches
 from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl.config import TrainConfig
 from mahjong_rl.encoding import shuffled_minibatches
@@ -52,16 +51,7 @@ def fixture(path, *, compile_override=None):
         joint_runner=runner,
     )
     fixed, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
-    rollout_values = rt._rollout_values(fixed, 1)
-    targets = training.prepare_targets(fixed, 1, cfg, rollout_values)
-    batches = OptimizeBatches(
-        targets,
-        cfg,
-        ppo=True,
-        adapter=rt.adapter,
-        packed=True,
-        privileged=getattr(rt, "privileged", False),
-    )
+    batches, targets, _ = rt._prepare_batches(fixed, 1, ppo=True)
     rt._precompute_reference_logs(batches)
     positions = shuffled_minibatches(
         len(targets.rows),

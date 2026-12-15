@@ -284,6 +284,7 @@ class IterationProfile:
                             "prepare_targets",
                             "collate",
                             "validate_iteration",
+                            "actor_gradient_probe",
                             "actor_update",
                             "actor_forward",
                             "actor_reference",

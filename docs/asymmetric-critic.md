@@ -33,7 +33,11 @@ It is an experimental candidate, **not** a confirmed Baseline v4.
 - **Critic valuation outside rollout.** Rollout sampling stores only behavior
   log probabilities. `OptimizeRuntime` evaluates all rollout rows in batched
   no-gradient passes before building PPO/GAE targets, then trains the Critic on
-  the same rollout. CUDA rollout graphs contain only the Actor.
+  the same rollout. Pre-update valuation and PPO share one device table.
+  The full control uses the configured evaluation buckets, packed attention
+  and compilation when supported; values return to trajectory order before
+  GAE. Privileged warmup uploads only fixed-size state. CUDA rollout graphs
+  contain only the Actor.
 - **Recovery.** Critic architecture and size fields are part of the resolved
   `TrainConfig` stored in each commit, and Critic/optimizer state round-trips
   through `rl_last.pt` with the normal compatibility and integrity checks.
@@ -48,7 +52,27 @@ Per-iteration diagnostics include existing metrics plus:
   retained separately.
 - `actor_grad_norm_mean` / `actor_grad_norm_variance` and
   `critic_grad_norm_mean` / `critic_grad_norm_variance`: mean and population
-  variance of per-minibatch gradient norms in the iteration.
+  variance of per-minibatch gradient norms in the iteration. These measure
+  update magnitudes, not gradient vector variance.
+
+Set `actor_gradient_probe_interval` to a positive N (for example 16) in every
+arm to measure gradient noise before every Nth PPO update. Default 0 disables
+the extra work. The probe randomly partitions games into up to four disjoint
+groups using a local seed (run seed + zero-based PPO step). It samples equal
+numbers of eligible rows without replacement within each group, capped at
+128, the smallest pool size and the configured minibatch size. With fewer
+than two games it reports zero groups and no estimate.
+
+At the fixed pre-update Actor, each group gradient is the FP32 mean of
+`-advantage * grad(log pi(action | public observation))` using the same
+rollout-normalized GAE advantages, without KL, entropy, clipping or optimizer
+steps. `actor_gradient_variance` is the trace of the sample covariance of
+these group gradients (sum of squared deviations from their vector mean
+divided by K−1). `actor_gradient_noise_ratio` divides it by
+`actor_gradient_mean_norm_sq` (null ratio at zero signal). Compare like
+`actor_gradient_groups` and `actor_gradient_rows_per_group`; this is not
+a per-decision IID variance estimate. The profile reports
+`optimize.actor_gradient_probe_seconds`; include probe time in run budgets.
 
 These diagnostics guide interpretation; they are not substitutes for Arena
 strength.
@@ -89,7 +113,7 @@ learning-rate and Critic × `gae_lambda` interactions remain estimable.
    strength and reached checkpoint at matched wall/GPU time, not only equal
    games.
 4. **Diagnostic curves** for `out_of_sample_explained_variance` and gradient
-   norm variance alongside the strength curves. Report compute cost and
+   vector variance alongside the strength curves. Report compute cost and
    throughput with each configuration.
 
 Accept only configurations that improve the pre-registered strength criteria

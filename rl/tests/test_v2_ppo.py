@@ -90,6 +90,7 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
         concurrent_games=2,
         batch_size=8,
         minibatch_size=32,
+        length_bucketing=True,
         teacher_cache_bytes=0,
     )
     models = Models.create(small_v2_model, config)
@@ -200,8 +201,9 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
             )
 
         opt = OptimizeRuntime(models, config)
-        rollout_values = opt._rollout_values(fast_out, 1)
+        original, targets, rollout_values = opt._prepare_batches(fast_out, 1, ppo=True)
         assert len(rollout_values) == len(all_steps)
+        assert not torch.equal(original.eval_order, torch.arange(len(all_steps)))
         for step, value in zip(
             sample_steps, rollout_values[: len(sample_steps)], strict=True
         ):
@@ -210,7 +212,6 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
                 value.item(), abs=2e-5
             )
 
-        targets = training.prepare_targets(fast_out, 1, config, rollout_values)
         for adapter in (
             adapter_for_encoding(models.actor.encoding_version),
             adapter_for_encoding(
@@ -219,7 +220,8 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
                 candidate_batch_capacity=32,
             ),
         ):
-            batches = OptimizeBatches(targets, config, ppo=True, adapter=adapter)
+            batches = OptimizeBatches(targets.rows, config, ppo=True, adapter=adapter)
+            batches.bind_targets(targets)
             batch = batches.batch(torch.arange(len(sample_steps)), training=True)
             assert batch.policy is not None
             if adapter.history_batch_capacity is not None:
@@ -245,9 +247,7 @@ def test_v2_full_game_rollout_log_prob_parity_and_no_hidden_info_leakage(
             )
 
         # Before any update, OptimizeRuntime._evaluate must see zero clipping and ~0 old/new KL.
-        eval_metrics = opt._evaluate(
-            OptimizeBatches(targets, config, ppo=True, adapter=opt.adapter)
-        )
+        eval_metrics = opt._evaluate(original)
         assert eval_metrics["clipping_fraction"] == 0.0
         assert eval_metrics["approx_old_new_kl"] == pytest.approx(0.0, abs=1e-6)
 
