@@ -222,6 +222,11 @@ class PrivilegedCritic(nn.Module):
             norm_eps=norm_eps,
         )
         self.config = config
+        # Input schema v1. A head-count change preserves all parameter shapes.
+        self.register_buffer(
+            "privileged_spec",
+            torch.tensor([1, d_model, layers, heads, ffn_hidden], dtype=torch.int64),
+        )
         d_sem = max(8, d_model // 4)
         self.d_sem = d_sem
         self.embeddings = SharedDomainEmbeddings(d_sem)

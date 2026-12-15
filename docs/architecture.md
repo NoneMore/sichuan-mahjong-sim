@@ -60,7 +60,7 @@ supplies returns, including changes after early Hu. An independent Critic warms
 up before PPO; a frozen reference policy regularizes the Actor. The optional
 asymmetric Critic consumes a separate training-only snapshot of
 `TrainingHiddenView` (concealed hands, passed-Hu locks, completed exchanges,
-never ordered wall tiles), delivered only when a training selector opts in;
+never ordered wall tiles), delivered directly to a learner-only training observer;
 player-visible Encoding v2 and inference interfaces stay unchanged. Critic
 values are computed in batched pre-optimization passes rather than during
 rollout. Each committed iteration is a recovery boundary, and exported policies

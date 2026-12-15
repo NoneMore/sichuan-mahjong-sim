@@ -67,11 +67,9 @@ class LearnerSelector:
         amp: bool = False,
         joint_runner: CUDAGraphV2Runner | None = None,
         profiler: IterationProfile | None = None,
-        requires_training_hidden: bool = False,
     ) -> None:
         self.actor = actor
         self.device = device
-        self.requires_training_hidden = requires_training_hidden
         self.generator = generator
         self.version = version
         self.amp = amp
@@ -201,7 +199,9 @@ class Collector:
         self._forced_stages = dict.fromkeys(STAGE_NAMES, 0)
         self._forced_kinds = dict.fromkeys(ACTION_KIND_NAMES, 0)
 
-    def accept(self, event: AcceptedDecision) -> None:
+    def accept(
+        self, event: AcceptedDecision, hidden: mahjong_eval.TrainingHidden | None = None
+    ) -> None:
         request = event.request
         if request.policy_id != LEARNER:
             return
@@ -232,7 +232,7 @@ class Collector:
             decision,
             old,
             trusted_native=self._trusted_native,
-            training_hidden=request.training_hidden,
+            training_hidden=hidden,
         )
         self.steps.setdefault((request.game_id, request.seat), []).append(step)
 
@@ -403,13 +403,14 @@ def collect(
         }
 
     section = profiler.rollout_section if profiler is not None else nullcontext
-    on_selector_decision = collector.accept
+    accept = collector.accept
     if profiler is not None:
 
-        def on_selector_decision(event: AcceptedDecision) -> None:
+        def accept(event: AcceptedDecision, hidden=None) -> None:
             with section("collector_accept"):
-                collector.accept(event)
+                collector.accept(event, hidden)
 
+    privileged = config.critic_architecture == "privileged"
     result = execute_games(
         [item.spec for item in plan],
         policies={**selectors, TEACHER: NativeTeacher()},
@@ -417,7 +418,8 @@ def collect(
         batch_size=config.batch_size,
         concurrent_games=config.concurrent_games,
         decision_limit=config.decision_limit,
-        on_selector_decision=on_selector_decision,
+        on_selector_decision=None if privileged else accept,
+        training_observers={LEARNER: accept} if privileged else None,
         diagnostics=profiler is not None,
     )
     with section("collector_complete"):

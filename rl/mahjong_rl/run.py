@@ -211,8 +211,6 @@ def _run_iterations(
                         amp=config.amp,
                         joint_runner=learner_joint_runner,
                         profiler=measured,
-                        requires_training_hidden=config.critic_architecture
-                        == "privileged",
                     )
                     rollout, execution = collect(
                         plan,

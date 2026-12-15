@@ -200,7 +200,6 @@ def main():
         1,
         amp=True,
         joint_runner=runner,
-        requires_training_hidden=getattr(rt, "privileged", False),
     )
     fixed, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
     rollout_values = rt._rollout_values(fixed, 1)

@@ -86,10 +86,10 @@ choose the encoding automatically.
 For training-only asymmetric Critics, `Env.training_hidden_view()` returns a
 separate `TrainingHidden` snapshot (actor-relative concealed hands, passed-Hu
 locks, and completed exchanges; no wall order or future draws). It is never
-attached to player-visible decisions. `execute_games` attaches it to a
-`DecisionRequest` only when that request's selector declares
-`requires_training_hidden = True`; ordinary inference selectors cannot request
-or receive it.
+attached to decisions or selector requests. Training callers can register
+`execute_games(training_observers={policy_id: callback})` to receive
+`callback(accepted_decision, hidden)` for non-forced selector actions only.
+The snapshot is taken before the action and delivered only after acceptance.
 
 `inference.FrozenPolicy` loads a compatible `best` or `policy` checkpoint and
 runs greedy selection in eval mode without gradients.

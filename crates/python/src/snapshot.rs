@@ -229,7 +229,7 @@ fn build_v2_decision(
 /// Arrays are relative to the deciding actor and contain only concealed hands,
 /// passed-Hu locks, and completed exchange triples. They deliberately exclude
 /// the ordered wall, future draws, and RNG state. Inference policies never
-/// receive this object; only training selectors may request it.
+/// receive this object; it is delivered separately to training observers.
 #[pyclass(module = "mahjong_eval._native", frozen)]
 pub(super) struct TrainingHidden {
     /// Concealed hand counts, `uint8[4, 27]` in relative seat order.

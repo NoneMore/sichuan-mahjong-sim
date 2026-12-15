@@ -81,7 +81,9 @@ def _git_rev() -> str:
 
 
 def _system_info(
-    device: torch.device, model_config: AnyModelConfig | None = None
+    device: torch.device,
+    model_config: AnyModelConfig | None = None,
+    train_config: TrainConfig | None = None,
 ) -> dict[str, Any]:
     info: dict[str, Any] = {
         "git_rev": _git_rev(),
@@ -103,10 +105,12 @@ def _system_info(
         }
     model_config = model_config or TransformerConfig()
     actor = build_policy(model_config, seed=7)
-    critic = build_critic(actor)
+    train_config = train_config or TrainConfig()
+    critic = build_critic(actor, train_config)
     info["model"] = {
         "config": model_config.to_dict(),
         "actor_params": sum(p.numel() for p in actor.parameters()),
+        "critic_architecture": train_config.critic_architecture,
         "critic_params": sum(p.numel() for p in critic.parameters()),
     }
     return info
@@ -757,6 +761,7 @@ def bench_ppo(args: argparse.Namespace) -> dict[str, Any]:
         "system": _system_info(
             torch.device(cfg.device),
             rl_model_config(model_config_from_dict(initial["model_config"])),
+            cfg,
         ),
         "checkpoint": str(checkpoint) if checkpoint is not None else None,
         "checkpoint_sha256": initial["sha256"],

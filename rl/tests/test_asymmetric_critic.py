@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import random
-import shutil
 from dataclasses import fields, replace
 from pathlib import Path
 from types import SimpleNamespace
 
-import mahjong_bc.checkpoint as bc_io
 import mahjong_eval
 import numpy as np
 import pytest
@@ -16,12 +14,10 @@ import torch
 from mahjong_bc import TransformerConfig, build_policy, load_policy_checkpoint
 from mahjong_eval.execution import (
     AcceptedDecision,
-    DecisionRequest,
     GameSpec,
     execute_games,
 )
 from mahjong_rl import _optimize_runtime, rollout, run, training
-from mahjong_rl._optimize_batches import OptimizeBatches
 from mahjong_rl.asymmetric import (
     HIDDEN_EXCHANGE_SENTINEL,
     PrivilegedCritic,
@@ -30,11 +26,12 @@ from mahjong_rl.asymmetric import (
     capture_privileged_state,
 )
 from mahjong_rl.config import TrainConfig
-from mahjong_rl.encoding import StepV2, adapter_for_encoding
-from mahjong_rl.model import FiniteChecks, critic_values, legal_log_probs
+from mahjong_rl.encoding import StepV2
+from mahjong_rl.model import FiniteChecks, critic_values
 from mahjong_rl.planning import Snapshot, build_plan
-from mahjong_rl.recovery import COMMIT_NAME, Models, read_commit
-from mahjong_rl.rollout import Behavior, Collector, LearnerSelector, decision_key
+from mahjong_rl.recovery import Models, read_commit, write_commit
+from mahjong_rl.profiling import ProfileOptions
+from mahjong_rl.rollout import LearnerSelector
 
 SMALL_V2 = TransformerConfig(
     d_model=32, layers=2, heads=4, ffn_hidden=64, decoder_layers=1, dropout=0.0
@@ -260,7 +257,6 @@ def test_rollout_never_evaluates_critic_and_hidden_channel_is_opt_in(
             torch.device("cpu"),
             gen,
             1,
-            requires_training_hidden=expected_mode,
         )
         collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
         steps = [step for traj in collected.trajectories for step in traj.steps]
@@ -315,7 +311,6 @@ def test_values_are_batched_before_ppo_and_diagnostics_are_recorded(
         torch.device("cpu"),
         gen,
         1,
-        requires_training_hidden=True,
     )
     collected, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
     rows = training.rollout_rows(collected, 1)
@@ -421,45 +416,66 @@ def test_aac_cpu_train_recovery_export_and_replay(tmp_path, small_v2_model, monk
             torch.testing.assert_close(value, right["models"][group][key], rtol=0, atol=0)
     assert left["last_diagnostics"] == right["last_diagnostics"]
 
+    # Changing only heads leaves all parameter and optimizer shapes intact.
+    right["config"]["critic_heads"] = 8
+    write_commit(interrupted, right)
+    with pytest.raises(ValueError, match="Critic architecture"):
+        run.resume(interrupted, ppo_iterations=2)
 
-def test_execution_attaches_training_hidden_only_to_opted_in_selector():
-    seen = {"hidden": [], "public": []}
+
+def test_hidden_observer_is_separate_and_aligned_even_with_forced_decisions():
+    observed = []
+    public = []
 
     class Selector:
-        def __init__(self, opt_in: bool):
-            self.requires_training_hidden = opt_in
+        encoding_version = 2
+        requires_training_hidden = True  # A selector cannot opt itself in.
 
         def select(self, requests):
-            for request in requests:
-                value = request.training_hidden
-                if self.requires_training_hidden:
-                    seen["hidden"].append(value)
-                else:
-                    seen["public"].append(value)
+            assert all(not hasattr(r, "training_hidden") for r in requests)
             return [0] * len(requests)
 
+    def capture(event: AcceptedDecision, hidden):
+        assert not event.forced
+        assert event.request.policy_id == "A"
+        assert not hasattr(event.request, "training_hidden")
+        decision = event.request.decision
+        np.testing.assert_array_equal(hidden.hand_counts[0], decision.tiles[:, 3])
+        observed.append(decision.decision_id)
+
     spec = GameSpec("hidden-g", 7, ("A", "B", "A", "B"))
-    result = execute_games(
+    execute_games(
         [spec],
-        policies={"A": Selector(True), "B": Selector(False)},
-        batch_size=8,
-        concurrent_games=1,
+        policies={"A": Selector(), "B": Selector()},
+        training_observers={"A": capture},
+        on_decision=public.append,
     )
-    assert result.games[0].decisions > 0
-    assert seen["hidden"] and all(
-        value is not None and hasattr(value, "hand_counts") for value in seen["hidden"]
+    assert any(event.forced for event in public)
+    assert observed and observed == [
+        event.request.decision.decision_id for event in public
+        if not event.forced and event.request.policy_id == "A"
+    ]
+    assert all(not hasattr(event.request, "training_hidden") for event in public)
+
+
+def test_benchmark_reports_configured_critic():
+    from scripts.benchmark_transformer import _system_info
+
+    for cfg in (TrainConfig(), TrainConfig(**PRIVILEGED)):
+        info = _system_info(torch.device("cpu"), SMALL_V2, cfg)["model"]
+        models = Models.create(build_policy(SMALL_V2, seed=7), cfg)
+        assert info["critic_architecture"] == cfg.critic_architecture
+        assert info["critic_params"] == sum(p.numel() for p in models.critic.parameters())
+
+
+def test_aac_trace_preserves_training_channel(tmp_path):
+    cfg = TrainConfig(games_per_iteration=1, mode_weights=(1, 0, 0), **PRIVILEGED)
+    result = run.train(
+        None, tmp_path / "trace-run", config=cfg, model_config=SMALL_V2,
+        iteration_limit=1, profiling=ProfileOptions(tmp_path / "profile", trace=True),
     )
-    assert seen["public"] and all(value is None for value in seen["public"])
-    with pytest.raises(Exception, match="requires_training_hidden"):
-        execute_games(
-            [spec],
-            policies={
-                "A": SimpleNamespace(requires_training_hidden=1, select=lambda r: [0] * len(r)),
-                "B": Selector(False),
-            },
-            batch_size=8,
-            concurrent_games=1,
-        )
+    assert result["progress"]["warmup"] == 1
+    assert list((tmp_path / "profile").glob("*.trace.json.gz"))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")

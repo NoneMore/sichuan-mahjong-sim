@@ -16,10 +16,9 @@ It is an experimental candidate, **not** a confirmed Baseline v4.
   `27` before completion). It never exposes ordered wall tiles, future draws,
   RNG state, or staged hidden choices. `DecisionV2` and other player-visible
   snapshots do not gain hidden fields.
-- **Opt-in delivery.** `execute_games` attaches a hidden snapshot to a
-  `DecisionRequest` only when the requesting selector sets
-  `requires_training_hidden = True`. Inference and Arena selectors never
-  request it.
+- **Training observer.** RL registers a learner-only observer with
+  `execute_games`. It receives pre-action snapshots after non-forced actions
+  are accepted. Selectors, public requests and Arena never receive them.
 - **Lightweight Critic.** `critic_architecture = "privileged"` builds a fixed
   size, history-free `PrivilegedCritic`: public Encoding v2 static tokens
   (global, players, tiles) plus four actor-relative privileged seat tokens

@@ -387,7 +387,6 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
         1,
         amp=True,
         joint_runner=CUDAGraphV2Runner(models.actor, amp=True, device=device),
-        requires_training_hidden=False,
     )
     out, _ = rollout.collect(
         plan, learner, rt.history_selectors(plan), cfg, "ppo", None

@@ -366,6 +366,10 @@ def load_model_state(model: nn.Module, state: dict, label: str) -> None:
             or value.layout != template.layout
         ):
             raise ValueError(f"incompatible {label} tensor {name}")
+    if isinstance(model, PrivilegedCritic) and not torch.equal(
+        state["privileged_spec"].cpu(), model.privileged_spec.cpu()
+    ):
+        raise ValueError("incompatible privileged Critic architecture or input schema")
     finite_state(state, label)
     model.load_state_dict(state, strict=True)
 

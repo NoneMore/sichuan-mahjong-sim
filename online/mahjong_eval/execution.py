@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from ._terminal import SEAT_COUNT, U64_MAX, is_int, validate_settlement
 
 if TYPE_CHECKING:
-    from . import Decision, TeacherCache
+    from . import Decision, TeacherCache, TrainingHidden
 
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_CONCURRENT_GAMES = 6
@@ -82,18 +82,12 @@ class GameSpec:
 
 @dataclass(frozen=True, slots=True)
 class DecisionRequest:
-    """Policy identity and an owned player-visible native decision snapshot.
-
-    ``training_hidden`` is an optional, separate privileged snapshot attached
-    only when the requesting selector explicitly opts in. Inference selectors
-    never request or receive it.
-    """
+    """Policy identity and an owned, player-visible native decision snapshot."""
 
     game_id: str
     seed: int
     policy_id: str
     decision: Decision
-    training_hidden: object | None = None
 
     @property
     def seat(self) -> int:
@@ -265,7 +259,6 @@ class _RunningGame:
         "decisions",
         "env",
         "forced",
-        "hidden_policies",
         "index",
         "metadata",
         "pending",
@@ -283,7 +276,6 @@ class _RunningGame:
         pending: Decision | None,
         trace: bool,
         teacher_mask: int = 0,
-        hidden_policies: frozenset[str] = frozenset(),
     ) -> None:
         self.spec = spec
         self.env = env
@@ -291,7 +283,6 @@ class _RunningGame:
         self.accepted = [0] * SEAT_COUNT
         self.forced = [0] * SEAT_COUNT
         self.teacher_mask = teacher_mask
-        self.hidden_policies = hidden_policies
         self.trace: list[DecisionTrace] | None = [] if trace else None
         self.metadata: object = None
         self._request: DecisionRequest | None = None
@@ -327,24 +318,8 @@ class _RunningGame:
     def request(self) -> DecisionRequest:
         req = self._request
         if req is None:
-            hidden = None
-            if self.policy_id in self.hidden_policies:
-                view = getattr(self.env, "training_hidden_view", None)
-                if not callable(view):
-                    raise self.error(
-                        f"policy {self.policy_id!r} requested training hidden state "
-                        "but the environment does not provide training_hidden_view"
-                    )
-                try:
-                    hidden = view()
-                except Exception as exc:
-                    raise self.error("training hidden snapshot failed", exc) from exc
             req = DecisionRequest(
-                self.spec.game_id,
-                self.spec.seed,
-                self.policy_id,
-                self.pending,
-                hidden,
+                self.spec.game_id, self.spec.seed, self.policy_id, self.pending
             )
             self._request = req
         return req
@@ -367,9 +342,9 @@ class _RunningGame:
                 )
             )
 
-    def notify(self, name: str, callback: Callable, event: object) -> None:
+    def notify(self, name: str, callback: Callable, *args: object) -> None:
         try:
-            returned = callback(event)
+            returned = callback(*args)
             if returned is not None and isawaitable(returned):
                 if iscoroutine(returned):
                     returned.close()
@@ -439,6 +414,9 @@ def execute_games(
     trace: bool = False,
     diagnostics: bool = False,
     env_factory: Callable[..., Any] | None = None,
+    training_observers: Mapping[
+        str, Callable[[AcceptedDecision, TrainingHidden], None]
+    ] | None = None,
 ) -> ExecutionResult:
     """Execute one plan synchronously using fast-forward scheduling.
 
@@ -446,7 +424,9 @@ def execute_games(
     decisions. When ``on_decision`` and ``trace`` are omitted on the native
     ``Env``, forced and native Teacher progression runs inside Rust without
     feature encoding or NumPy allocation; pass ``on_selector_decision`` to
-    observe only accepted non-forced selector decisions.
+    observe only accepted non-forced selector decisions. Training callers can
+    register per-policy observers for those same decisions. They receive the
+    pre-action hidden state after acceptance, separately from public requests.
     """
 
     plan, registry = _validate_inputs(
@@ -487,11 +467,11 @@ def execute_games(
 
         decision_limit = DEFAULT_DECISION_LIMIT
 
-    hidden_policies = frozenset(
-        policy
-        for policy, selector in registry.items()
-        if getattr(selector, "requires_training_hidden", False)
-    )
+    observers = {} if training_observers is None else dict(training_observers)
+    for policy, callback in observers.items():
+        if policy not in registry or policy in teachers:
+            raise ExecutionError(f"training observer requires a selector: {policy!r}")
+        _require_synchronous(callback, "training observer")
     stats = _RunStats(registry) if diagnostics else None
     started = time.perf_counter() if stats is not None else 0.0
     running: list[_RunningGame] = []
@@ -525,6 +505,13 @@ def execute_games(
         return False
 
     def step(game: _RunningGame) -> bool:
+        forced = game.count == FORCED_CANDIDATE_COUNT
+        training = observers.get(game.policy_id) if observers and not forced else None
+        if training is not None:
+            try:
+                hidden = game.env.training_hidden_view()
+            except Exception as exc:
+                raise game.error("training hidden snapshot failed", exc) from exc
         begin = time.perf_counter() if stats is not None else 0.0
         try:
             if native_fast_forward:
@@ -537,18 +524,17 @@ def execute_games(
             ) from exc
         if stats is not None:
             stats.step_seconds += time.perf_counter() - begin
-        forced = game.count == FORCED_CANDIDATE_COUNT
         if not native_fast_forward:
             game.record_decision(forced)
         observer = on_decision
         if observer is None and not forced and game.policy_id not in teachers:
             observer = on_selector_decision
-        if observer is not None:
-            game.notify(
-                "accepted-decision",
-                observer,
-                AcceptedDecision(game.request(), game.index, forced, game.metadata),
-            )
+        if observer is not None or training is not None:
+            event = AcceptedDecision(game.request(), game.index, forced, game.metadata)
+            if training is not None:
+                game.notify("training", training, event, hidden)
+            if observer is not None:
+                game.notify("accepted-decision", observer, event)
         game.metadata = None
         if native_fast_forward:
             if outcome is not None:
@@ -612,7 +598,6 @@ def execute_games(
                 teacher_mask=teacher_mask,
                 seat_encodings=seat_encodings,
                 paired=paired,
-                hidden_policies=hidden_policies,
             )
             next_game += 1
             if advance(game):
@@ -667,11 +652,6 @@ def _validate_inputs(
                 f"policy {policy!r} select",
                 allow_generator=True,
             )
-            hidden_flag = getattr(selector, "requires_training_hidden", False)
-            if type(hidden_flag) is not bool:
-                raise ExecutionError(
-                    f"policy {policy!r} requires_training_hidden must be a boolean"
-                )
     seen = set()
     for spec in plan:
         if not isinstance(spec, GameSpec):
@@ -796,7 +776,6 @@ def _start_game(
     teacher_mask: int | None,
     seat_encodings: tuple[int, int, int, int] | None = None,
     paired: bool = False,
-    hidden_policies: frozenset[str] = frozenset(),
 ) -> _RunningGame:
     try:
         if paired:
@@ -821,9 +800,7 @@ def _start_game(
         raise _game_error(spec, "environment reset failed", cause=exc) from exc
     if stats is not None:
         stats.reset_seconds += time.perf_counter() - begin
-    return _RunningGame(
-        spec, env, pending, trace, teacher_mask or 0, hidden_policies
-    )
+    return _RunningGame(spec, env, pending, trace, teacher_mask or 0)
 
 
 @dataclass(slots=True)
