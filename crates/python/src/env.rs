@@ -10,7 +10,10 @@ use sichuan_mahjong_sim::policy::{HeuristicCache, HeuristicPolicy, Policy};
 use sichuan_mahjong_sim::runner::DEFAULT_DECISION_LIMIT;
 use sichuan_mahjong_sim::{Action, Game, GameResult, PlayerObservation, Seat};
 
-use crate::snapshot::{terminal_object, EncodedSnapshot, GameCounters, PendingDecision};
+use crate::snapshot::{
+    capture_training_hidden, terminal_object, EncodedSnapshot, GameCounters, PendingDecision,
+    TrainingHidden,
+};
 use crate::{
     CandidateIndexError, DecisionLimitError, EnvironmentStateError, GameRuleError,
     StaleDecisionError, TeacherCache, DECISION_ID_FIRST_SEQUENCE,
@@ -559,6 +562,24 @@ impl Env {
                 })
         })
         .map_err(NativeError::into_py_err)
+    }
+
+    /// Returns a training-only privileged snapshot of the current game state for
+    /// the pending actor: concealed hands, passed-Hu locks, and completed
+    /// exchange triples, seat-relativized. It never exposes ordered wall tiles,
+    /// future draws, or player-visible encoding fields. Policies must not call
+    /// this method; RL training uses it for the asymmetric Critic only.
+    fn training_hidden_view(&self, py: Python<'_>) -> PyResult<Py<TrainingHidden>> {
+        self.check_active()?;
+        let Some(pending) = self.pending.as_ref() else {
+            return Err(EnvironmentStateError::new_err(
+                "game has no pending decision",
+            ));
+        };
+        let game = self.game.as_ref().expect("checked active game");
+        let seat =
+            Seat::new(usize::from(pending.actor_seat)).expect("snapshotted actor seat is in range");
+        capture_training_hidden(py, game, seat)
     }
 
     fn __repr__(&self) -> String {

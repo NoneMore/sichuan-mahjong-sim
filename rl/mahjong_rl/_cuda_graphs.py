@@ -22,7 +22,6 @@ from mahjong_bc.policy import _masked_log_softmax
 from mahjong_bc.transformer import (
     STATIC_TOKEN_COUNT,
     MahjongTransformerPolicy,
-    MahjongValueNetwork,
     PackedDecisionInputsV2,
     can_use_packed_attention,
 )
@@ -115,9 +114,9 @@ class _Staging:
             # Even unused rows need one legal slot for masked log-softmax.
             self.inputs.candidate_mask[:, 0] = True
         self.indices = zeros(b, dtype=torch.int64)
-        # Keep (b, 2) layout so slicing [:rows] stays contiguous for async D2H.
-        self.behavior = zeros(b, 2, dtype=torch.float32)
-        self.flags = zeros(2, dtype=torch.bool)
+        # Sampling metadata is only the selected legal log probability.
+        self.log_probs = zeros(b, dtype=torch.float32)
+        self.flags = zeros(1, dtype=torch.bool)
         self.done = torch.cuda.Event()
 
     def pack(
@@ -207,8 +206,6 @@ class _Staging:
 def _validate(flags: list[bool]) -> None:
     if not flags[0]:
         raise ValueError("legal log probabilities must be finite")
-    if len(flags) > 1 and not flags[1]:
-        raise ValueError("Critic values must be finite")
 
 
 @dataclass
@@ -216,17 +213,18 @@ class PendingSample:
     staging: _Staging
     available: list[_Staging]
     rows: int
-    learner: bool
     pipelined: bool
 
-    def finish(self) -> tuple[list[int], list[list[float]] | None]:
+    def finish(self) -> tuple[list[int], list[float]]:
         slot = self.staging
         slot.done.synchronize()
         try:
             if self.pipelined:
-                _validate(slot.flags[: 2 if self.learner else 1].tolist())
-            pair = slot.behavior[: self.rows].T.tolist() if self.learner else None
-            return slot.indices[: self.rows].tolist(), pair
+                _validate(slot.flags[:1].tolist())
+            return (
+                slot.indices[: self.rows].tolist(),
+                slot.log_probs[: self.rows].tolist(),
+            )
         finally:
             # Completion order need not be the reverse of submission order.
             self.available.append(slot)
@@ -238,19 +236,17 @@ class _Bucket:
     inputs: DecisionInputsV2 | PackedDecisionInputsV2
     logs: Tensor
     safe_probs: Tensor
-    values: Tensor | None
     finite: Tensor
     available: list[_Staging]
 
 
 class CUDAGraphV2Runner:
-    """Capture a policy and, for the learner, its independent Critic together."""
+    """Capture a policy-only CUDA Graph for rollout sampling."""
 
     def __init__(
         self,
         actor: nn.Module,
         *,
-        critic: nn.Module | None = None,
         amp: bool,
         device: torch.device,
         packed_attention: bool = True,
@@ -267,18 +263,11 @@ class CUDAGraphV2Runner:
             # stable FP16 storage instead of recasting FP32 on every replay.
             self._source = list(actor.parameters())
             actor = deepcopy(actor).eval().requires_grad_(False).half()
-            if critic is not None:
-                self._source.extend(critic.parameters())
-                critic = deepcopy(critic).eval().requires_grad_(False).half()
         self.actor = actor
-        self.critic = critic
         self._params = list(actor.parameters())
-        if critic is not None:
-            self._params.extend(critic.parameters())
         self._supports_packed = (
             packed_attention
             and isinstance(actor, MahjongTransformerPolicy)
-            and (critic is None or isinstance(critic, MahjongValueNetwork))
             and can_use_packed_attention(device, actor.config, self._params[0].dtype)
         )
 
@@ -289,24 +278,15 @@ class CUDAGraphV2Runner:
 
     def _forward(
         self, inputs: DecisionInputsV2 | PackedDecisionInputsV2
-    ) -> tuple[Tensor, Tensor, Tensor | None, Tensor]:
+    ) -> tuple[Tensor, Tensor, Tensor]:
         logits = self.actor(inputs, validate=False)
-        values = (
-            self.critic(inputs, validate=False).float()
-            if self.critic is not None
-            else None
-        )
         logs = _masked_log_softmax(logits.float(), inputs.mask)
         valid = (torch.isfinite(logs) | ~inputs.mask).all(dim=1)
         # Pipelined sampling runs before the host sees the flags. Never pass
         # invalid probabilities to multinomial (a CUDA device-side assertion).
         safe_probs = torch.where(valid[:, None], logs.exp(), inputs.mask.float())
-        finite = (
-            valid[None, :]
-            if values is None
-            else torch.stack((valid, torch.isfinite(values)))
-        )
-        return logs, safe_probs, values, finite
+        finite = valid[None, :]
+        return logs, safe_probs, finite
 
     def _capture(self, inputs: DecisionInputsV2 | PackedDecisionInputsV2) -> _Bucket:
         static = inputs.to(self.device, non_blocking=True)
@@ -415,12 +395,7 @@ class CUDAGraphV2Runner:
             )
         with section("learner_readback"):
             slot.indices[:b].copy_(indices.squeeze(1), non_blocking=True)
-            if bucket.values is not None:
-                selected = bucket.logs[:b].gather(1, indices).squeeze(1)
-                slot.behavior[:b].copy_(
-                    torch.stack((selected, bucket.values[:b]), dim=1), non_blocking=True
-                )
+            selected = bucket.logs[:b].gather(1, indices).squeeze(1)
+            slot.log_probs[:b].copy_(selected, non_blocking=True)
             slot.done.record(torch.cuda.current_stream(self.device))
-        return PendingSample(
-            slot, bucket.available, b, bucket.values is not None, pipelined
-        )
+        return PendingSample(slot, bucket.available, b, pipelined)

@@ -10,6 +10,7 @@ from mahjong_bc.encoding_v2 import DecisionInputsV2
 from mahjong_bc.transformer import PackedDecisionInputsV2
 from torch import Tensor
 
+from .asymmetric import PrivilegedInputs
 from .encoding import (
     BatchInputs,
     EncodingAdapter,
@@ -34,7 +35,7 @@ class PolicyBatch:
 
 @dataclass(frozen=True)
 class OptimizeBatch:
-    critic_inputs: Tensor | DecisionInputsV2 | PackedDecisionInputsV2
+    critic_inputs: Tensor | DecisionInputsV2 | PackedDecisionInputsV2 | PrivilegedInputs
     critic_targets: Tensor | None
     policy: PolicyBatch | None
 
@@ -50,11 +51,15 @@ class OptimizeBatches:
         ppo: bool,
         adapter: EncodingAdapter,
         packed: bool = False,
+        privileged: bool = False,
     ) -> None:
         self._rows = targets.rows
         self._device = torch.device(config.device)
         self._ppo = ppo
         self._adapter = adapter
+        self._privileged = privileged
+        if privileged and not isinstance(adapter, V2Adapter):
+            raise ValueError("privileged Critic requires an Encoding v2 adapter")
         self.table: PrepackedV2Table | None = None
         self._use_packed = packed
         self.reference_logs: Tensor | None = None
@@ -101,8 +106,18 @@ class OptimizeBatches:
     def batch(self, positions: Tensor, *, training: bool) -> OptimizeBatch:
         reference = None
         if self.table is not None:
-            critic_inputs, indices, candidate_idx = self.gather_inputs(positions)
-            policy_inputs = critic_inputs if self._ppo else None
+            gathered_inputs = None
+            candidate_idx = None
+            if self._ppo or not self._privileged:
+                gathered_inputs, indices, candidate_idx = self.gather_inputs(positions)
+            else:
+                indices = positions.to(self._device, non_blocking=True)
+            critic_inputs = (
+                self.table.gather_privileged(positions)
+                if self._privileged
+                else gathered_inputs
+            )
+            policy_inputs = gathered_inputs if self._ppo else None
             if self.reference_logs is not None:
                 assert candidate_idx is not None
                 reference = self.reference_logs[candidate_idx]

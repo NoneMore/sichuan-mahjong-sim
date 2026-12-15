@@ -46,6 +46,7 @@ from torch import nn
 
 from .config import U64_MAX, TrainConfig, allocate_games, integer
 from .history import read_committed_entries, read_iteration_games
+from .asymmetric import PrivilegedCritic
 from .model import (
     Critic,
     build_critic,
@@ -203,7 +204,7 @@ def _normalize_actor_for_rl(actor: PolicyModel) -> PolicyModel:
 @dataclass
 class Models:
     actor: PolicyModel
-    critic: Critic | MahjongValueNetwork
+    critic: Critic | MahjongValueNetwork | PrivilegedCritic
     reference: PolicyModel
     actor_optimizer: torch.optim.AdamW
     critic_optimizer: torch.optim.AdamW
@@ -215,7 +216,7 @@ class Models:
         actor = _normalize_actor_for_rl(actor)
         with torch.random.fork_rng(devices=[]), torch.device("cpu"):
             torch.random.default_generator.manual_seed(config.run_seed)
-            critic = build_critic(actor).to(config.device)
+            critic = build_critic(actor, config).to(config.device)
         actor.to(config.device).eval().requires_grad_(True)
         critic.eval().requires_grad_(True)
         reference = frozen(actor)
@@ -390,6 +391,8 @@ def validate_encoding_config(
                 "max_history_len, history_batch_capacity, length_bucketing, "
                 "cuda_graphs, and torch_compile require Encoding v2"
             )
+        if config.critic_architecture == "privileged":
+            raise ValueError("privileged Critic requires Encoding v2")
         return
     if checkpoint_window is not None and config.max_history_len != checkpoint_window:
         raise ValueError(

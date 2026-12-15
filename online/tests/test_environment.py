@@ -344,6 +344,7 @@ def test_observation_surface_is_isolated_and_hidden_information_free() -> None:
         "seat_encoding_versions",
         "step",
         "teacher_index",
+        "training_hidden_view",
     }
 
     # The encoded state has exactly one per-tile own-hand vector; every other

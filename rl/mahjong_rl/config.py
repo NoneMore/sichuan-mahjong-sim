@@ -145,6 +145,11 @@ class TrainConfig:
     minibatch_size: int = 128
     actor_optimizer: AdamWConfig = field(default_factory=lambda: AdamWConfig(lr=1e-4))
     critic_optimizer: AdamWConfig = field(default_factory=lambda: AdamWConfig(lr=3e-4))
+    critic_architecture: str = "full"
+    critic_d_model: int = 64
+    critic_layers: int = 1
+    critic_heads: int = 4
+    critic_ffn_hidden: int = 128
     actor_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     critic_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     actor_max_grad_norm: float = 0.5
@@ -184,8 +189,18 @@ class TrainConfig:
             "minibatch_size",
             "history_capacity",
             "publication_interval",
+            "critic_d_model",
+            "critic_layers",
+            "critic_heads",
+            "critic_ffn_hidden",
         ):
             integer(getattr(self, name), name)
+        if self.critic_architecture not in ("full", "privileged"):
+            raise ValueError(
+                "critic_architecture must be 'full' or 'privileged'"
+            )
+        if self.critic_d_model % self.critic_heads:
+            raise ValueError("critic_d_model must be divisible by critic_heads")
 
         if self.max_history_len is not None:
             integer(self.max_history_len, "max_history_len", 0)

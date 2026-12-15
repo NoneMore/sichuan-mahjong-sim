@@ -42,8 +42,9 @@ def request(game, seat, decision_id, kinds, marker=0.0, stage=2):
 
 
 def eligible(req, index, value, version=1):
+    del value
     return AcceptedDecision(
-        req, index, False, Behavior(decision_key(req), version, index, -0.7, value)
+        req, index, False, Behavior(decision_key(req), version, index, -0.7)
     )
 
 
@@ -119,7 +120,9 @@ def test_complete_settlement_supplies_each_learner_seats_return():
     inputs = pad_decision_inputs([first, second, rollout.trajectories[1].steps[0]])
     assert torch.equal(inputs.mask[0], inputs.mask[1])
     assert not torch.equal(inputs.candidates[0], inputs.candidates[1])
-    targets = training.prepare_targets(rollout, 1, TrainConfig(gae_lambda=0.5))
+    targets = training.prepare_targets(
+        rollout, 1, TrainConfig(gae_lambda=0.5), [0.25, 0.5, -0.5]
+    )
     torch.testing.assert_close(targets.returns, torch.tensor([1.25, 2.0, -1.0]))
     torch.testing.assert_close(targets.mc, torch.tensor([2.0, 2.0, -1.0]))
 
@@ -189,7 +192,6 @@ def test_learner_sampling_log_prob_matches_recollated_ppo(small_model):
     ]
     selector = LearnerSelector(
         models.actor,
-        models.critic,
         torch.device("cpu"),
         torch.Generator().manual_seed(17),
         1,
@@ -202,9 +204,6 @@ def test_learner_sampling_log_prob_matches_recollated_ppo(small_model):
         # float32 CPU GEMM may round differently after padding and batching.
         assert logs[0, choice.index].item() == pytest.approx(
             choice.metadata.log_prob, abs=2e-6
-        )
-        assert models.critic(inputs.states).item() == pytest.approx(
-            choice.metadata.value, abs=2e-6
         )
 
 
@@ -318,8 +317,9 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
     collector, plan, games = complete_example()
     rollout = collector.complete(plan, games)
     config = TrainConfig(epochs=2, minibatch_size=2)
+    values = [0.25, 0.5, -0.5]
     with pytest.raises(ValueError, match="stale rollout"):
-        training.prepare_targets(rollout, 2, config)
+        training.prepare_targets(rollout, 2, config, values)
     trajectory = rollout.trajectories[0]
     step = replace(
         trajectory.steps[0], behavior=replace(trajectory.steps[0].behavior, version=2)
@@ -329,8 +329,8 @@ def test_training_keeps_fixed_targets_and_disjoint_parameter_storage(
         trajectories=(replace(trajectory, steps=(step,)), *rollout.trajectories[1:]),
     )
     with pytest.raises(ValueError, match="mixed learner"):
-        training.prepare_targets(mixed, 1, config)
-    targets = training.prepare_targets(rollout, 1, config)
+        training.prepare_targets(mixed, 1, config, values)
+    targets = training.prepare_targets(rollout, 1, config, values)
     saved = [
         tensor.clone()
         for tensor in (
@@ -457,7 +457,6 @@ def test_rl_collect_selector_only_matches_observing_all_decisions(small_model):
         history = runtime.history_selectors(plan)
         learner = LearnerSelector(
             models.actor,
-            models.critic,
             torch.device("cpu"),
             gen,
             1,
@@ -525,7 +524,7 @@ def test_trusted_native_collector_zero_copy_behavior_checks_and_fallback():
     decision = env.reset(0)
     spec = GameSpec("native-g", 0, ("N", "N", "N", "N"))
     req = DecisionRequest(spec.game_id, spec.seed, "N", decision)
-    good = Behavior(decision_key(req), 1, 0, -0.5, 0.25)
+    good = Behavior(decision_key(req), 1, 0, -0.5)
 
     # A genuine native snapshot doesn't make stale behavior metadata valid.
     with pytest.raises(ValueError, match="metadata"):

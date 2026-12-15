@@ -82,12 +82,18 @@ class GameSpec:
 
 @dataclass(frozen=True, slots=True)
 class DecisionRequest:
-    """Policy identity and an owned, player-visible native decision snapshot."""
+    """Policy identity and an owned player-visible native decision snapshot.
+
+    ``training_hidden`` is an optional, separate privileged snapshot attached
+    only when the requesting selector explicitly opts in. Inference selectors
+    never request or receive it.
+    """
 
     game_id: str
     seed: int
     policy_id: str
     decision: Decision
+    training_hidden: object | None = None
 
     @property
     def seat(self) -> int:
@@ -259,6 +265,7 @@ class _RunningGame:
         "decisions",
         "env",
         "forced",
+        "hidden_policies",
         "index",
         "metadata",
         "pending",
@@ -276,6 +283,7 @@ class _RunningGame:
         pending: Decision | None,
         trace: bool,
         teacher_mask: int = 0,
+        hidden_policies: frozenset[str] = frozenset(),
     ) -> None:
         self.spec = spec
         self.env = env
@@ -283,6 +291,7 @@ class _RunningGame:
         self.accepted = [0] * SEAT_COUNT
         self.forced = [0] * SEAT_COUNT
         self.teacher_mask = teacher_mask
+        self.hidden_policies = hidden_policies
         self.trace: list[DecisionTrace] | None = [] if trace else None
         self.metadata: object = None
         self._request: DecisionRequest | None = None
@@ -318,8 +327,24 @@ class _RunningGame:
     def request(self) -> DecisionRequest:
         req = self._request
         if req is None:
+            hidden = None
+            if self.policy_id in self.hidden_policies:
+                view = getattr(self.env, "training_hidden_view", None)
+                if not callable(view):
+                    raise self.error(
+                        f"policy {self.policy_id!r} requested training hidden state "
+                        "but the environment does not provide training_hidden_view"
+                    )
+                try:
+                    hidden = view()
+                except Exception as exc:
+                    raise self.error("training hidden snapshot failed", exc) from exc
             req = DecisionRequest(
-                self.spec.game_id, self.spec.seed, self.policy_id, self.pending
+                self.spec.game_id,
+                self.spec.seed,
+                self.policy_id,
+                self.pending,
+                hidden,
             )
             self._request = req
         return req
@@ -462,6 +487,11 @@ def execute_games(
 
         decision_limit = DEFAULT_DECISION_LIMIT
 
+    hidden_policies = frozenset(
+        policy
+        for policy, selector in registry.items()
+        if getattr(selector, "requires_training_hidden", False)
+    )
     stats = _RunStats(registry) if diagnostics else None
     started = time.perf_counter() if stats is not None else 0.0
     running: list[_RunningGame] = []
@@ -582,6 +612,7 @@ def execute_games(
                 teacher_mask=teacher_mask,
                 seat_encodings=seat_encodings,
                 paired=paired,
+                hidden_policies=hidden_policies,
             )
             next_game += 1
             if advance(game):
@@ -636,6 +667,11 @@ def _validate_inputs(
                 f"policy {policy!r} select",
                 allow_generator=True,
             )
+            hidden_flag = getattr(selector, "requires_training_hidden", False)
+            if type(hidden_flag) is not bool:
+                raise ExecutionError(
+                    f"policy {policy!r} requires_training_hidden must be a boolean"
+                )
     seen = set()
     for spec in plan:
         if not isinstance(spec, GameSpec):
@@ -760,6 +796,7 @@ def _start_game(
     teacher_mask: int | None,
     seat_encodings: tuple[int, int, int, int] | None = None,
     paired: bool = False,
+    hidden_policies: frozenset[str] = frozenset(),
 ) -> _RunningGame:
     try:
         if paired:
@@ -784,7 +821,9 @@ def _start_game(
         raise _game_error(spec, "environment reset failed", cause=exc) from exc
     if stats is not None:
         stats.reset_seconds += time.perf_counter() - begin
-    return _RunningGame(spec, env, pending, trace, teacher_mask or 0)
+    return _RunningGame(
+        spec, env, pending, trace, teacher_mask or 0, hidden_policies
+    )
 
 
 @dataclass(slots=True)

@@ -56,29 +56,52 @@ class Targets:
     mc: Tensor
 
 
-def prepare_targets(
-    rollout: Rollout, expected_version: int, config: TrainConfig
-) -> Targets:
+def rollout_rows(
+    rollout: Rollout, expected_version: int
+) -> tuple[RolloutStep, ...]:
+    """Validate and flatten eligible learner rows in deterministic order."""
     if rollout.version != expected_version:
         raise ValueError("stale rollout collection version")
     rows = []
-    advantages, returns, mc = [], [], []
     for trajectory in rollout.trajectories:
         if any(step.behavior.version != expected_version for step in trajectory.steps):
             raise ValueError("stale or mixed learner collection versions")
+        rows.extend(trajectory.steps)
+    if not rows:
+        raise ValueError("rollout has no eligible training rows")
+    return tuple(rows)
+
+
+def prepare_targets(
+    rollout: Rollout,
+    expected_version: int,
+    config: TrainConfig,
+    values: Tensor | list[float] | tuple[float, ...],
+) -> Targets:
+    """Build fixed PPO targets from precomputed, out-of-rollout Critic values."""
+    rows = rollout_rows(rollout, expected_version)
+    value_tensor = torch.as_tensor(values, dtype=torch.float64)
+    require_finite(value_tensor, "critic values")
+    if value_tensor.ndim != 1 or len(value_tensor) != len(rows):
+        raise ValueError(
+            f"critic values must contain {len(rows)} entries, got {tuple(value_tensor.shape)}"
+        )
+    values_by_row = value_tensor.tolist()
+    advantages, returns, mc = [], [], []
+    offset = 0
+    for trajectory in rollout.trajectories:
+        count = len(trajectory.steps)
         a, r, m = trajectory_targets(
-            [step.behavior.value for step in trajectory.steps],
+            values_by_row[offset : offset + count],
             trajectory.terminal_reward,
             config.gae_lambda,
         )
-        rows.extend(trajectory.steps)
+        offset += count
         advantages.extend(a)
         returns.extend(r)
         mc.extend(m)
-    if not rows:
-        raise ValueError("rollout has no eligible training rows")
     targets = Targets(
-        tuple(rows),
+        rows,
         torch.tensor([step.behavior.index for step in rows], dtype=torch.int64),
         torch.tensor([step.behavior.log_prob for step in rows], dtype=torch.float32),
         normalize(torch.tensor(advantages, dtype=torch.float64)).float(),
@@ -256,12 +279,19 @@ def evaluation_rows(
     )
 
 
+def explained_variance(values: Tensor, mc: Tensor) -> float | None:
+    values = values.double()
+    mc = mc.double()
+    variance = mc.var(correction=0).item()
+    return (
+        1 - (mc - values).var(correction=0).item() / variance if variance else None
+    )
+
+
 def evaluation_summary(metrics: Tensor, mc: Tensor) -> dict:
     ppo = metrics.ndim == 2
     values = metrics[0] if ppo else metrics
-    mc = mc.double()
-    variance = mc.var(correction=0).item()
-    ev = 1 - (mc - values).var(correction=0).item() / variance if variance else None
+    ev = explained_variance(values, mc)
     policy_metrics = metrics[1:].mean(dim=1).tolist() if ppo else [None] * 4
     diagnostics = dict(
         zip(
@@ -289,6 +319,15 @@ def _update_metrics(
     return stats[: len(norms)], total
 
 
+def _norm_statistics(norms: list[float]) -> tuple[float | None, float | None]:
+    if not norms:
+        return None, None
+    values = torch.tensor(norms, dtype=torch.float64)
+    mean = values.mean().item()
+    variance = values.var(correction=0).item() if len(norms) > 1 else 0.0
+    return mean, variance
+
+
 def update_summary(
     diagnostics: dict,
     actor_updates: list[tuple[Tensor, Tensor, int]],
@@ -297,11 +336,17 @@ def update_summary(
 ) -> dict:
     actor_norms, actor_total = _update_metrics(actor_updates)
     critic_norms, critic_total = _update_metrics(critic_updates)
+    actor_mean, actor_variance = _norm_statistics(actor_norms)
+    critic_mean, critic_variance = _norm_statistics(critic_norms)
     diagnostics.update(
         actor_loss=actor_total / occurrences if actor_norms else None,
         critic_loss=critic_total / occurrences,
         actor_grad_norms=actor_norms,
         critic_grad_norms=critic_norms,
+        actor_grad_norm_mean=actor_mean,
+        actor_grad_norm_variance=actor_variance,
+        critic_grad_norm_mean=critic_mean,
+        critic_grad_norm_variance=critic_variance,
     )
     finite_state(diagnostics, "training diagnostics")
     return diagnostics

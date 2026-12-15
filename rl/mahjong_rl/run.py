@@ -160,7 +160,6 @@ def _run_iterations(
         learner_joint_runner = (
             CUDAGraphV2Runner(
                 models.actor,
-                critic=models.critic,
                 amp=config.amp,
                 device=device,
                 packed_attention=config.packed_attention,
@@ -203,7 +202,6 @@ def _run_iterations(
                         learner_joint_runner.refresh_learner()
                     learner = LearnerSelector(
                         models.actor,
-                        models.critic,
                         device,
                         streams.sample,
                         ordinal,
@@ -213,6 +211,8 @@ def _run_iterations(
                         amp=config.amp,
                         joint_runner=learner_joint_runner,
                         profiler=measured,
+                        requires_training_hidden=config.critic_architecture
+                        == "privileged",
                     )
                     rollout, execution = collect(
                         plan,

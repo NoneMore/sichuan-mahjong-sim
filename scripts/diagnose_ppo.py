@@ -39,24 +39,30 @@ def fixture(path, *, compile_override=None):
     if rt.compiled != cfg.torch_compile:
         raise RuntimeError("requested Inductor, but Optimize is eager")
     device = torch.device(cfg.device)
-    runner = CUDAGraphV2Runner(
-        models.actor, critic=models.critic, device=device, amp=True
-    )
+    runner = CUDAGraphV2Runner(models.actor, device=device, amp=True)
     assert runner._supports_packed
     seed = cfg.run_seed
     plan, _, _ = build_plan(cfg, "fixed", 1, 0, {}, (), random.Random(seed))
     learner = rollout.LearnerSelector(
         models.actor,
-        models.critic,
         device,
         torch.Generator(device=device).manual_seed(seed),
         1,
         amp=True,
         joint_runner=runner,
+        requires_training_hidden=getattr(rt, "privileged", False),
     )
     fixed, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
-    targets = training.prepare_targets(fixed, 1, cfg)
-    batches = OptimizeBatches(targets, cfg, ppo=True, adapter=rt.adapter, packed=True)
+    rollout_values = rt._rollout_values(fixed, 1)
+    targets = training.prepare_targets(fixed, 1, cfg, rollout_values)
+    batches = OptimizeBatches(
+        targets,
+        cfg,
+        ppo=True,
+        adapter=rt.adapter,
+        packed=True,
+        privileged=getattr(rt, "privileged", False),
+    )
     rt._precompute_reference_logs(batches)
     positions = shuffled_minibatches(
         len(targets.rows),

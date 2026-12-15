@@ -32,6 +32,12 @@ from mahjong_bc.encoding_v2 import (
 from mahjong_bc.transformer import STATIC_TOKEN_COUNT, PackedDecisionInputsV2
 from torch import Tensor
 
+from .asymmetric import (
+    PrivilegedInputs,
+    PrivilegedState,
+    capture_privileged_state,
+)
+
 BatchInputs = DecisionInputs | DecisionInputsV2 | PackedDecisionInputsV2
 
 _V2_ACTION_KIND_COL = CANDIDATE_FIELDS["kind"]
@@ -103,7 +109,6 @@ class Behavior:
     version: int
     index: int
     log_prob: float
-    value: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +154,7 @@ class SnapshotV2:
 @dataclass(frozen=True, slots=True)
 class StepV2(SnapshotV2):
     behavior: Behavior
+    privileged: PrivilegedState | None = None
 
 
 RolloutStep = Step | StepV2
@@ -201,8 +207,15 @@ class V1Adapter:
         return derive_target_kind(decision.candidate_features, index)
 
     def extract_step(
-        self, decision: Any, behavior: Behavior, *, trusted_native: bool
+        self,
+        decision: Any,
+        behavior: Behavior,
+        *,
+        trusted_native: bool,
+        training_hidden: object | None = None,
     ) -> Step:
+        if training_hidden is not None:
+            raise ValueError("Encoding v1 does not support training hidden state")
         stage = decision.stage
         state = decision.state
         features = decision.candidate_features
@@ -318,10 +331,17 @@ class V2Adapter:
         return int(_V2_ACTION_KIND_TO_UNIFIED[raw])
 
     def extract_step(
-        self, decision: Any, behavior: Behavior, *, trusted_native: bool
+        self,
+        decision: Any,
+        behavior: Behavior,
+        *,
+        trusted_native: bool,
+        training_hidden: object | None = None,
     ) -> StepV2:
         return StepV2(
-            **self.snapshot_fields(decision, trusted_native=trusted_native), behavior=behavior
+            **self.snapshot_fields(decision, trusted_native=trusted_native),
+            behavior=behavior,
+            privileged=capture_privileged_state(training_hidden),
         )
 
     def snapshot_fields(self, decision: Any, *, trusted_native: bool) -> dict[str, Any]:
@@ -517,6 +537,34 @@ class PrepackedV2Table:
             # The state-only Critic needs no candidate padding during warmup.
             self._candidates = upload(np.stack([s.candidates[:1] for s in steps]))
 
+        privileged_states = [getattr(s, "privileged", None) for s in steps]
+        if any(state is not None for state in privileged_states):
+            if not all(state is not None for state in privileged_states):
+                raise ValueError(
+                    "prepacked dataset mixes decisions with and without training hidden state"
+                )
+            self.has_privileged = True
+            self._hand_counts = upload(
+                np.stack([state.hand_counts for state in privileged_states])
+            )
+            self._pass_locks = upload(
+                np.stack([state.pass_locks for state in privileged_states])
+            )
+            self._exchanges = upload(
+                np.stack([state.exchanges for state in privileged_states])
+            )
+            self._exchange_complete = upload(
+                np.asarray(
+                    [int(state.exchange_complete) for state in privileged_states],
+                    dtype=np.uint8,
+                )
+            )
+        else:
+            self.has_privileged = False
+            self._hand_counts = self._pass_locks = self._exchanges = (
+                self._exchange_complete
+            ) = None
+
     def _padded_indices(
         self,
         start: Tensor,
@@ -571,6 +619,22 @@ class PrepackedV2Table:
             candidate_mask=candidate_mask,
         )
         return inputs, idx, candidate_idx
+
+    def gather_privileged(self, positions: Tensor) -> PrivilegedInputs:
+        """Return fixed-size public state plus the separate privileged channel."""
+        if not self.has_privileged:
+            raise ValueError("prepacked dataset has no training hidden state")
+        idx = positions.to(self.device, non_blocking=True)
+        return PrivilegedInputs(
+            tiles=self._tiles.index_select(0, idx),
+            players=self._players.index_select(0, idx),
+            player_scores=self._player_scores.index_select(0, idx),
+            global_features=self._global_features.index_select(0, idx),
+            hand_counts=self._hand_counts.index_select(0, idx),
+            pass_locks=self._pass_locks.index_select(0, idx),
+            exchanges=self._exchanges.index_select(0, idx),
+            exchange_complete=self._exchange_complete.index_select(0, idx),
+        )
 
     def gather_packed(
         self, positions: Tensor

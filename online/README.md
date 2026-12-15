@@ -83,6 +83,14 @@ v1. Selectors declaring `encoding_version = 2` receive [structured snapshots](..
 with player-visible history, even when other seats use v1. Checkpoint selectors
 choose the encoding automatically.
 
+For training-only asymmetric Critics, `Env.training_hidden_view()` returns a
+separate `TrainingHidden` snapshot (actor-relative concealed hands, passed-Hu
+locks, and completed exchanges; no wall order or future draws). It is never
+attached to player-visible decisions. `execute_games` attaches it to a
+`DecisionRequest` only when that request's selector declares
+`requires_training_hidden = True`; ordinary inference selectors cannot request
+or receive it.
+
 `inference.FrozenPolicy` loads a compatible `best` or `policy` checkpoint and
 runs greedy selection in eval mode without gradients.
 `inference.SamplingSelector(policy, generator=generator)` samples the legal

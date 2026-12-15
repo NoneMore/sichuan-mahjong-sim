@@ -261,7 +261,6 @@ class IterationProfile:
                             "learner_transfer",
                             "learner_actor",
                             "learner_sample",
-                            "learner_critic",
                             "learner_readback",
                             "collector_accept",
                             "collector_complete",
@@ -281,6 +280,7 @@ class IterationProfile:
                             f"optimize.{name}", 0.0
                         )
                         for name in (
+                            "critic_values",
                             "prepare_targets",
                             "collate",
                             "validate_iteration",

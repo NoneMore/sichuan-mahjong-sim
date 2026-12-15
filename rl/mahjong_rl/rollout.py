@@ -19,7 +19,6 @@ from mahjong_bc.constants import (
 )
 from mahjong_bc.encoding_v2 import DecisionInputsV2
 from mahjong_bc.policy import PolicyModel
-from mahjong_bc.transformer import MahjongValueNetwork
 from mahjong_eval.execution import (
     AcceptedDecision,
     Choice,
@@ -40,7 +39,7 @@ from .encoding import (
     RolloutStep,
     adapter_for_encoding,
 )
-from .model import Critic, FiniteChecks, critic_values, legal_log_probs
+from .model import FiniteChecks, legal_log_probs
 from .planning import LEARNER, SEATS, TEACHER, PlannedGame
 
 if TYPE_CHECKING:
@@ -58,7 +57,6 @@ class LearnerSelector:
     def __init__(
         self,
         actor: PolicyModel,
-        critic: Critic | MahjongValueNetwork,
         device: torch.device,
         generator: torch.Generator,
         version: int,
@@ -69,10 +67,11 @@ class LearnerSelector:
         amp: bool = False,
         joint_runner: CUDAGraphV2Runner | None = None,
         profiler: IterationProfile | None = None,
+        requires_training_hidden: bool = False,
     ) -> None:
         self.actor = actor
-        self.critic = critic
         self.device = device
+        self.requires_training_hidden = requires_training_hidden
         self.generator = generator
         self.version = version
         self.amp = amp
@@ -94,14 +93,11 @@ class LearnerSelector:
         requests: Sequence[DecisionRequest],
         chosen: list[int],
         log_probs: list[float],
-        estimates: list[float],
     ) -> list[Choice]:
         return [
-            Choice(
-                index, Behavior(decision_key(request), self.version, index, log_prob, value)
-            )
-            for request, index, log_prob, value in zip(
-                requests, chosen, log_probs, estimates, strict=True
+            Choice(index, Behavior(decision_key(request), self.version, index, log_prob))
+            for request, index, log_prob in zip(
+                requests, chosen, log_probs, strict=True
             )
         ]
 
@@ -149,22 +145,14 @@ class LearnerSelector:
                 validate=False,
                 amp=self.amp,
             )
-        with section("learner_critic"):
-            values = critic_values(
-                self.critic,
-                inputs,
-                checks=checks,
-                validate=False,
-                amp=self.amp,
-            )
         with section("learner_sample"):
             indices = checks.sample(logs, self.generator)
             selected = logs.gather(1, indices[:, None]).squeeze(1)
         with section("learner_readback"):
             chosen_cpu = indices.to("cpu", non_blocking=True)
-            log_probs, estimates = torch.stack((selected, values)).tolist()
+            log_probs = selected.tolist()
             chosen = chosen_cpu.tolist()
-        return self._build_choices(requests, chosen, log_probs, estimates)
+        return self._build_choices(requests, chosen, log_probs)
 
     def finish_select(
         self, handle: list[Choice] | tuple[Sequence[DecisionRequest], PendingSample]
@@ -176,9 +164,8 @@ class LearnerSelector:
             self.profiler.rollout_section if self.profiler is not None else nullcontext
         )
         with section("learner_readback"):
-            chosen, pair = pending.finish()
-        assert pair is not None
-        return self._build_choices(requests, chosen, *pair)
+            chosen, log_probs = pending.finish()
+        return self._build_choices(requests, chosen, log_probs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,13 +224,15 @@ class Collector:
             or old.index != index
             or not 0 <= index < decision.candidate_count
             or not math.isfinite(old.log_prob)
-            or not math.isfinite(old.value)
             or old.log_prob > 0.0
         ):
             raise ValueError("learner metadata is invalid, misaligned or stale")
 
         step = self.adapter.extract_step(
-            decision, old, trusted_native=self._trusted_native
+            decision,
+            old,
+            trusted_native=self._trusted_native,
+            training_hidden=request.training_hidden,
         )
         self.steps.setdefault((request.game_id, request.seat), []).append(step)
 
