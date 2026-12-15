@@ -4,6 +4,54 @@ Train or fine-tune Encoding v1 (`mlp`, `suit-rank-resnet`) and Encoding v2
 (`mahjong-transformer`) policy checkpoints through mixed Sichuan mahjong
 self-play, Critic warmup, and PPO, including mixed v1/v2 opponent pools.
 
+## RL Baseline v3 (Encoding v2 Transformer)
+
+The first Encoding v2 `mahjong-transformer` reference panel contains the frozen
+P512 policy from each of training seeds 7, 17, and 29 (`train_seed_start`
+6,000,000, 6,200,000, and 6,400,000). All three start from the same 100k-game
+distilled Small Transformer (`p0`, full player-visible history
+`max_history_len = null`) and train on Colab T4 (`prebuilt-b688ee8a36c9`,
+`amp`, `length_bucketing`, `cuda_graphs`, `packed_attention`, `torch_compile`)
+for 8 Critic warmup and 512 PPO iterations at 256 games per iteration
+(`mode_weights = [55, 35, 10]`, `minibatch_size = 768`, `actor_lr` cosine
+`1.2e-5 → 2.4e-6`, `critic_lr = 5e-4`, `kl_coef = 0.0`, `entropy_coef` linear
+`0.0005 → 0.0` over 192 iterations, `history_capacity = 12`,
+`publication_interval = 4`, and frozen external opponent `v1-p704`).
+
+On the same 4,096 held-out Test deals as RL Baseline v1 and v2 (evaluated on
+the same Colab T4 runtime alongside `p0`, `v1-p704`, and the frozen Baseline v2
+panel), the Baseline v3 panel achieves `+0.2323 ± 0.0112` vs the native
+Heuristic Teacher, outperforming the RL Baseline v2 panel by `+0.1075 ± 0.0100`
+(95% deal-paired CI `[+0.0879, +0.1271]`) and `v1-p704` by `+0.0358 ± 0.0123`
+(`95% CI [+0.0118, +0.0599]`). In direct 2v2 head-to-head play on the same
+4,096 deals, the panel beats `v1-p704` by `+0.1168 ± 0.0183`
+(`95% CI [+0.0808, +0.1527]`, `+0.0584` per seat) and beats `p0` by
+`+0.0501 ± 0.0173` (`95% CI [+0.0162, +0.0840]`, `+0.0250` per seat). Indirect
+vs-Teacher gain over `p0` (`+0.0121 ± 0.0109`, `95% CI [-0.0093, +0.0335]`) is
+positive on all three seeds but does not reach per-seed 95% CI significance.
+
+Follow-up validation-only tuning on Colab T4 showed that
+`games_per_iteration = 512`, `minibatch_size = 1024`, `critic_lr = 1e-4`, and
+`weight_decay = 0.05` eliminates full-history Critic in-batch overfitting
+(raising out-of-sample explained variance from `~0.20` to `0.40` and T4
+throughput to `45 games/s`), while matching Baseline v3 strength at the same
+131k-game budget; use that Critic configuration as the default starting point
+for future larger-model or higher-budget experiments.
+
+The [manifest](reference/baseline-v3/manifest.json) records checkpoint hashes,
+training settings, evaluator provenance, and all confirmation checks. The
+[Test block data](reference/baseline-v3/test-blocks.csv) follow the same
+12-score-per-seed convention as Baseline v1 and v2. The local bundle in
+`artifacts/rl-baseline-v3/` contains `p0.pt`, `v1-p704.pt`, the three seed
+checkpoints, and `SHA256SUMS`:
+
+```sh
+(cd artifacts/rl-baseline-v3 && sha256sum -c SHA256SUMS)
+mahjong-eval arena --policy rl=checkpoint:artifacts/rl-baseline-v3/models/seed-7.pt \
+  --policy teacher=native_teacher --matchup 2v2 --split validation --seeds 2,10 \
+  --out runs/rl-baseline-v3-validation
+```
+
 ## RL Baseline v2
 
 The current reference panel contains the frozen P320 policy from each of
