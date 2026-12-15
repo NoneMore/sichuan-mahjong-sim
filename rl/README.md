@@ -163,7 +163,7 @@ below:
 | `length_bucketing` | `false` | Group Encoding v2 minibatches by history length without changing the configured window |
 | `cuda_graphs` | `false` | Bucketed static-shape CUDA Graph inference during Encoding v2 rollout (CUDA only) |
 | `packed_attention` | `true` | Allow v2 CUDA varlen attention in PPO and rollout graphs. Set `false` for padded execution without changing batch capacities. |
-| `torch_compile` | `false` | Compile Encoding v2 CUDA PPO Optimize forward/loss/backward and eval/reference passes with `torch.compile(backend="inductor", dynamic=True)` (requires CUDA and Triton; safely falls back to eager if unavailable) |
+| `torch_compile` | `false` | Compile Encoding v2 CUDA PPO Optimize forward/loss/backward and eval/reference passes with `torch.compile(backend="inductor", dynamic=True)` (requires CUDA and Triton; falls back to eager if unavailable; the privileged Critic always runs eagerly) |
 
 ## Recovery and diagnostics
 
@@ -172,14 +172,9 @@ optimizers, RNG and collection cursors, the active snapshot manifest, budget
 audit, `last_diagnostics`, and a fixed-size `history` anchor referencing
 `diagnostics.jsonl` and `games/iter-NNNNNN.jsonl.gz`. `snapshots/` holds
 immutable v3 opponents beginning at P0 and copies of any fixed opponents.
-Resume uses these copies, not the original checkpoint paths. The resolved
-`critic_architecture` and privileged Critic size fields are part of the
-committed configuration, so recovery rejects a mismatched Critic architecture
-or state. Rollout does not evaluate the Critic; `OptimizeRuntime` computes
-batched values before PPO targets and records `out_of_sample_explained_variance`
-plus actor/critic gradient-norm mean and variance diagnostics. The optional
-Actor gradient probe measures vector variance separately and does not change
-the optimizer, AMP scaler, or training RNG streams.
+Resume uses these copies, not the original checkpoint paths. Privileged
+runs also check the Critic input schema and architecture, including changes
+to the attention head count that preserve parameter shapes.
 
 `resume` checks the resolved configuration, device, source identity, active
 snapshots, history boundary, and cursors before discarding any uncommitted tail.

@@ -40,15 +40,15 @@ from mahjong_bc.constants import (
 )
 from mahjong_bc.encoding_v2 import encoding_v2_contract
 from mahjong_bc.policy import PolicyModel, build_policy
-from mahjong_bc.transformer import MahjongTransformerPolicy, MahjongValueNetwork
+from mahjong_bc.transformer import MahjongTransformerPolicy
 from mahjong_eval.records import hash_source_directory, load_checkpoint_with_identity
 from torch import nn
 
+from .asymmetric import PrivilegedCritic
 from .config import U64_MAX, TrainConfig, allocate_games, integer
 from .history import read_committed_entries, read_iteration_games
-from .asymmetric import PrivilegedCritic
 from .model import (
-    Critic,
+    CriticModel,
     build_critic,
     frozen,
     make_optimizer,
@@ -204,7 +204,7 @@ def _normalize_actor_for_rl(actor: PolicyModel) -> PolicyModel:
 @dataclass
 class Models:
     actor: PolicyModel
-    critic: Critic | MahjongValueNetwork | PrivilegedCritic
+    critic: CriticModel
     reference: PolicyModel
     actor_optimizer: torch.optim.AdamW
     critic_optimizer: torch.optim.AdamW

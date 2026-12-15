@@ -7,6 +7,7 @@ from weakref import WeakSet
 import numpy as np
 import pytest
 import torch
+from mahjong_eval import encoding_v2_contract
 from mahjong_eval.execution import (
     Choice,
     ExecutionError,
@@ -24,6 +25,56 @@ class Selector:
 
 def game(game_id, seed=0, policy="actor"):
     return GameSpec(game_id, seed, (policy,) * 4)
+
+
+def test_training_observer_only_receives_pre_action_state_for_its_selector():
+    observed = []
+    public = []
+    tensors = encoding_v2_contract()["tensors"]
+    concealed = tensors["players"]["fields"].index("concealed_count")
+    own_hand = tensors["tiles"]["fields"].index("own_hand_count")
+    given = tensors["global_features"]["fields"].index("own_exchange_given_0")
+
+    class PublicSelector:
+        encoding_version = 2
+        requires_training_hidden = True  # A selector cannot opt itself in.
+
+        def select(self, requests):
+            for request in requests:
+                assert not hasattr(request, "training_hidden")
+                assert not hasattr(request.decision, "training_hidden")
+            return [0] * len(requests)
+
+    def capture(event, hidden):
+        decision = event.request.decision
+        assert not event.forced and event.request.policy_id == "A"
+        observed.append((decision.decision_id, hidden.exchange_complete))
+        np.testing.assert_array_equal(hidden.hand_counts[0], decision.tiles[:, own_hand])
+        np.testing.assert_array_equal(
+            hidden.hand_counts.sum(axis=1), decision.players[:, concealed]
+        )
+        if hidden.exchange_complete:
+            np.testing.assert_array_equal(
+                hidden.exchanges[0], decision.global_features[given : given + 3]
+            )
+        else:
+            assert (hidden.exchanges == 27).all()
+        # Even a mutated snapshot must not affect subsequent decisions.
+        hidden.hand_counts[:] = 255
+
+    execute_games(
+        [GameSpec("hidden", 7, ("A", "B", "A", "B"))],
+        policies={"A": PublicSelector(), "B": PublicSelector()},
+        training_observers={"A": capture},
+        on_decision=public.append,
+    )
+    assert any(event.forced for event in public)
+    assert {complete for _, complete in observed} == {False, True}
+    assert [decision_id for decision_id, _ in observed] == [
+        event.request.decision.decision_id
+        for event in public
+        if not event.forced and event.request.policy_id == "A"
+    ]
 
 
 async def asynchronous_observer(event):

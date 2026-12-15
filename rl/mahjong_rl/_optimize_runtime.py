@@ -21,8 +21,8 @@ from torch.nn import functional as F
 
 from . import training
 from ._optimize_batches import OptimizeBatches, PolicyBatch
-from .asymmetric import PrivilegedCritic, PrivilegedInputs
 from .encoding import (
+    CriticInputs,
     V2Adapter,
     adapter_for_encoding,
     shuffled_minibatches,
@@ -62,7 +62,6 @@ class OptimizeRuntime:
     def __init__(self, models: Models, config: TrainConfig) -> None:
         self.models = models
         self.config = config
-        self.privileged = isinstance(models.critic, PrivilegedCritic)
         self.adapter = adapter_for_encoding(
             models.actor.encoding_version,
             max_history_len=config.max_history_len,
@@ -143,12 +142,10 @@ class OptimizeRuntime:
         try:
             self._actor_train_fn = torch.compile(actor_train, **compile_kwargs)
             self._policy_fn = torch.compile(policy_logs, **compile_kwargs)
-            self._critic_fn = (
-                None
-                if self.privileged
-                else torch.compile(critic_forward, **compile_kwargs)
-            )
             self._entropy_buf = torch.zeros((), dtype=torch.float32, device=device)
+            if config.critic_architecture == "privileged":
+                return
+            self._critic_fn = torch.compile(critic_forward, **compile_kwargs)
             # Constant dummy candidate tensors keep Critic input shapes identical
             # between Critic warmup (no candidates) and PPO (populated candidates).
             self._dummy_c_packed = (
@@ -335,10 +332,7 @@ class OptimizeRuntime:
 
     def _critic_loss(
         self,
-        critic_inputs: Tensor
-        | DecisionInputsV2
-        | PackedDecisionInputsV2
-        | PrivilegedInputs,
+        critic_inputs: CriticInputs,
         targets: Tensor,
         checks: FiniteChecks,
     ) -> Tensor:
@@ -374,10 +368,7 @@ class OptimizeRuntime:
 
     def _eval_critic_values(
         self,
-        inputs: Tensor
-        | DecisionInputsV2
-        | PackedDecisionInputsV2
-        | PrivilegedInputs,
+        inputs: CriticInputs,
         checks: FiniteChecks,
     ) -> Tensor:
         values = self._try_compiled(self._critic_fn, inputs, checks, None, critic=True)
@@ -414,12 +405,11 @@ class OptimizeRuntime:
                 ppo=ppo,
                 adapter=self.adapter,
                 packed=self.packed,
-                privileged=self.privileged,
             )
         with section("critic_values"):
             values = self._rollout_values(batches)
         with section("prepare_targets"):
-            targets = training.prepare_targets(rollout, version, self.config, values)
+            targets = training.prepare_targets(rollout, rows, self.config, values)
             batches.bind_targets(targets)
         return batches, targets, values
 
@@ -560,7 +550,7 @@ class OptimizeRuntime:
             with actor_section("reference"):
                 self._precompute_reference_logs(batches)
         if profiler is not None:
-            if batches.table is not None and (ppo or not self.privileged):
+            if batches.table is not None and (ppo or config.critic_architecture == "full"):
                 profiler.valid_history_events = (
                     int(batches.table.history_counts.sum()) * config.epochs
                 )

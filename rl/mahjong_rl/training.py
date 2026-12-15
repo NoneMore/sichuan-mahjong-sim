@@ -75,19 +75,14 @@ def rollout_rows(
 
 def prepare_targets(
     rollout: Rollout,
-    expected_version: int,
+    rows: tuple[RolloutStep, ...],
     config: TrainConfig,
-    values: Tensor | list[float] | tuple[float, ...],
+    values: Tensor,
 ) -> Targets:
-    """Build fixed PPO targets from precomputed, out-of-rollout Critic values."""
-    rows = rollout_rows(rollout, expected_version)
-    value_tensor = torch.as_tensor(values, dtype=torch.float64)
-    require_finite(value_tensor, "critic values")
-    if value_tensor.ndim != 1 or len(value_tensor) != len(rows):
-        raise ValueError(
-            f"critic values must contain {len(rows)} entries, got {tuple(value_tensor.shape)}"
-        )
-    values_by_row = value_tensor.tolist()
+    """Use the same validated row order as the pre-update valuation pass."""
+    if values.shape != (len(rows),):
+        raise ValueError("critic values must contain one entry per rollout row")
+    values_by_row = values.tolist()
     advantages, returns, mc = [], [], []
     offset = 0
     for trajectory in rollout.trajectories:
@@ -367,7 +362,7 @@ def _norm_statistics(norms: list[float]) -> tuple[float | None, float | None]:
         return None, None
     values = torch.tensor(norms, dtype=torch.float64)
     mean = values.mean().item()
-    variance = values.var(correction=0).item() if len(norms) > 1 else 0.0
+    variance = values.var(correction=0).item()
     return mean, variance
 
 

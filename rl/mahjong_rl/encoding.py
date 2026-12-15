@@ -32,13 +32,10 @@ from mahjong_bc.encoding_v2 import (
 from mahjong_bc.transformer import STATIC_TOKEN_COUNT, PackedDecisionInputsV2
 from torch import Tensor
 
-from .asymmetric import (
-    PrivilegedInputs,
-    PrivilegedState,
-    capture_privileged_state,
-)
+from .asymmetric import PrivilegedInputs
 
 BatchInputs = DecisionInputs | DecisionInputsV2 | PackedDecisionInputsV2
+CriticInputs = Tensor | DecisionInputsV2 | PackedDecisionInputsV2 | PrivilegedInputs
 
 _V2_ACTION_KIND_COL = CANDIDATE_FIELDS["kind"]
 
@@ -154,7 +151,7 @@ class SnapshotV2:
 @dataclass(frozen=True, slots=True)
 class StepV2(SnapshotV2):
     behavior: Behavior
-    privileged: PrivilegedState | None = None
+    privileged: mahjong_eval.TrainingHidden | None = None
 
 
 RolloutStep = Step | StepV2
@@ -212,7 +209,7 @@ class V1Adapter:
         behavior: Behavior,
         *,
         trusted_native: bool,
-        training_hidden: object | None = None,
+        training_hidden: mahjong_eval.TrainingHidden | None = None,
     ) -> Step:
         if training_hidden is not None:
             raise ValueError("Encoding v1 does not support training hidden state")
@@ -336,14 +333,22 @@ class V2Adapter:
         behavior: Behavior,
         *,
         trusted_native: bool,
-        training_hidden: object | None = None,
+        training_hidden: mahjong_eval.TrainingHidden | None = None,
     ) -> StepV2:
+        if training_hidden is not None:
+            # Only the training observer receives this fresh, owned native snapshot.
+            if not isinstance(training_hidden, mahjong_eval.TrainingHidden):
+                raise ValueError("expected a native training snapshot")
+            for array in (
+                training_hidden.hand_counts,
+                training_hidden.pass_locks,
+                training_hidden.exchanges,
+            ):
+                array.setflags(write=False)
         return StepV2(
             **self.snapshot_fields(decision, trusted_native=trusted_native),
             behavior=behavior,
-            privileged=capture_privileged_state(
-                training_hidden, trusted_native=trusted_native
-            ),
+            privileged=training_hidden,
         )
 
     def snapshot_fields(self, decision: Any, *, trusted_native: bool) -> dict[str, Any]:
@@ -498,7 +503,7 @@ class PrepackedV2Table:
         device: torch.device,
         *,
         include_candidates: bool = True,
-        static_only: bool = False,
+        privileged: bool = False,
     ) -> None:
         if not steps:
             raise ValueError("cannot prepack an empty Encoding v2 dataset")
@@ -515,41 +520,22 @@ class PrepackedV2Table:
         self._players = upload(np.stack([s.players for s in steps]))
         self._player_scores = upload(np.stack([s.player_scores for s in steps]))
         self._global_features = upload(np.stack([s.global_features for s in steps]))
-        privileged_states = [getattr(s, "privileged", None) for s in steps]
-        if any(state is not None for state in privileged_states):
-            if not all(state is not None for state in privileged_states):
-                raise ValueError(
-                    "prepacked dataset mixes decisions with and without training hidden state"
-                )
-            self.has_privileged = True
-            self._hand_counts = upload(
-                np.stack([state.hand_counts for state in privileged_states])
-            )
-            self._pass_locks = upload(
-                np.stack([state.pass_locks for state in privileged_states])
-            )
-            self._exchanges = upload(
-                np.stack([state.exchanges for state in privileged_states])
-            )
-            self._exchange_complete = upload(
-                np.asarray(
-                    [int(state.exchange_complete) for state in privileged_states],
-                    dtype=np.uint8,
-                )
-            )
-        else:
-            self.has_privileged = False
-            self._hand_counts = self._pass_locks = self._exchanges = (
-                self._exchange_complete
-            ) = None
-
-        # Keep lengths on CPU for the same shuffle order, but never stage the
-        # history sequence or candidates during privileged-only warmup.
+        # Even fixed-size warmup keeps lengths on CPU for the same shuffle order.
         self.history_counts = np.asarray([len(s.history) for s in steps], np.int64)
-        if static_only:
-            if include_candidates or not self.has_privileged:
-                raise ValueError("static-only tables require privileged warmup rows")
-            return
+        if privileged:
+            hidden = []
+            for step in steps:
+                if not isinstance(step, StepV2) or step.privileged is None:
+                    raise ValueError("privileged Critic requires training hidden state")
+                hidden.append(step.privileged)
+            self._hand_counts = upload(np.stack([s.hand_counts for s in hidden]))
+            self._pass_locks = upload(np.stack([s.pass_locks for s in hidden]))
+            self._exchanges = upload(np.stack([s.exchanges for s in hidden]))
+            self._exchange_complete = upload(
+                np.asarray([s.exchange_complete for s in hidden], dtype=np.uint8)
+            )
+            if not include_candidates:
+                return
 
         self._history_lengths = upload(
             np.asarray([s.history_len for s in steps], np.int32)
@@ -638,8 +624,6 @@ class PrepackedV2Table:
         self, idx: Tensor, public: DecisionInputsV2 | PackedDecisionInputsV2 | None = None
     ) -> PrivilegedInputs:
         """Return fixed-size public state plus the separate privileged channel."""
-        if not self.has_privileged:
-            raise ValueError("prepacked dataset has no training hidden state")
         idx = idx.to(self.device, non_blocking=True)
         return PrivilegedInputs(
             tiles=public.tiles if public is not None else self._tiles.index_select(0, idx),

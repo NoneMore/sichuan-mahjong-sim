@@ -6,41 +6,23 @@ It is an experimental candidate, **not** a confirmed Baseline v4.
 
 ## Scope and design
 
-- **Actor unchanged.** Encoding v2, `MahjongTransformerPolicy`, checkpoints, and
-  frozen inference interfaces are untouched. Exported policies contain only the
-  Actor state dictionary.
-- **Separate privileged channel.** Native `Env.training_hidden_view()` snapshots
-  [`TrainingHiddenView`](../src/game/hidden.rs) for the pending actor:
-  actor-relative concealed hand counts (`uint8[4, 27]`), pass-Hu locks
-  (`uint8[4]`), and completed exchange triples (`uint8[4, 3]`, with sentinel
-  `27` before completion). It never exposes ordered wall tiles, future draws,
-  RNG state, or staged hidden choices. `DecisionV2` and other player-visible
-  snapshots do not gain hidden fields.
-- **Training observer.** RL registers a learner-only observer with
-  `execute_games`. It receives pre-action snapshots after non-forced actions
-  are accepted. Selectors, public requests and Arena never receive them.
-- **Lightweight Critic.** `critic_architecture = "privileged"` builds a fixed
-  size, history-free `PrivilegedCritic`: public Encoding v2 static tokens
-  (global, players, tiles) plus four actor-relative privileged seat tokens
-  (hands, pass locks, exchanges) through small Transformer encoder layers and a
-  scalar value head. It has no history sequence or candidate scorer and is much
-  smaller than the full-history control. Width, depth, heads, and FFN width are
-  configurable through `critic_d_model`, `critic_layers`, `critic_heads`, and
-  `critic_ffn_hidden`.
-- **Original Critic retained.** `critic_architecture = "full"` remains the
-  default and keeps the existing v1/v2 value-network control, including full
-  history for Encoding v2.
-- **Critic valuation outside rollout.** Rollout sampling stores only behavior
-  log probabilities. `OptimizeRuntime` evaluates all rollout rows in batched
-  no-gradient passes before building PPO/GAE targets, then trains the Critic on
-  the same rollout. Pre-update valuation and PPO share one device table.
-  The full control uses the configured evaluation buckets, packed attention
-  and compilation when supported; values return to trajectory order before
-  GAE. Privileged warmup uploads only fixed-size state. CUDA rollout graphs
-  contain only the Actor.
-- **Recovery.** Critic architecture and size fields are part of the resolved
-  `TrainConfig` stored in each commit, and Critic/optimizer state round-trips
-  through `rl_last.pt` with the normal compatibility and integrity checks.
+The default `full` Critic keeps the original value network. With Encoding v2,
+set `critic_architecture` to `privileged` to train a 36-token Critic: the
+public global, player and tile tokens plus one hidden token per seat. It
+has no history sequence or candidate scorer. The Actor, player-visible
+encoding, and Actor-only policy export are unchanged.
+
+The [training observer](../online/README.md) supplies a separate pre-action
+snapshot only for accepted, non-forced learner decisions. During joint
+responses, a declined Hu affects that player's follow-up offer immediately,
+but its new lock stays hidden from later responders until arbitration.
+Unfinished exchanges, wall order and future draws are never inputs.
+
+Both Critics evaluate the fresh rollout in batches before GAE, outside the
+sampling graphs. Evaluation and PPO share one device table; values return
+to trajectory order after length bucketing. Privileged warmup skips history
+and candidate uploads. See [training options](../rl/README.md#configuration) for model
+dimensions, compilation and recovery.
 
 ## Diagnostics
 
@@ -77,9 +59,11 @@ a per-decision IID variance estimate. The profile reports
 These diagnostics guide interpretation; they are not substitutes for Arena
 strength.
 
-## Joint experiment protocol (pre-registered before collecting results)
+## Joint experiment protocol
 
-Do not select or prune factors one at a time. Use a full-factorial design over
+Before collection, register the deal cohorts, game and GPU-time budgets,
+strength criteria and diagnostic tolerances. Do not select or prune factors
+one at a time. Use a full-factorial design over
 Critic architecture × `actor_lr` × `gae_lambda` so interaction effects are
 estimable:
 

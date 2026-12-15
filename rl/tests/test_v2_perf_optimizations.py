@@ -314,7 +314,7 @@ def test_cuda_amp_and_cuda_graph_parity_and_padding_mask_invariance(cuda) -> Non
     learner = LearnerSelector(
         actor, device, torch.Generator(device=device).manual_seed(7), 1,
         amp=True,
-        joint_runner=CUDAGraphV2Runner(actor, amp=True, device=device),
+        graph_runner=CUDAGraphV2Runner(actor, amp=True, device=device),
     )
     requests = [
         mahjong_eval.execution.DecisionRequest(str(i), 7, "N", d)
@@ -328,11 +328,11 @@ def test_cuda_amp_and_cuda_graph_parity_and_padding_mask_invariance(cuda) -> Non
         torch.testing.assert_close(logs_fp16, logs_fp32, atol=1e-2, rtol=1e-2)
         torch.testing.assert_close(val_fp16, val_fp32, atol=1e-2, rtol=1e-2)
 
-        # Reuse one graph with outstanding readbacks; each result belongs to its
-        # own replay and the Critic no longer participates in rollout.
+        # Reversing the same batch forces different results from the same graph
+        # while the first asynchronous readback is still outstanding.
         first = learner.submit_select(requests)
-        second = learner.submit_select(requests)
-        results = [learner.finish_select(first), learner.finish_select(second)]
+        second = learner.submit_select(requests[::-1])
+        results = [learner.finish_select(first), learner.finish_select(second)[::-1]]
 
     for choices in results:
         indices = torch.tensor([choice.index for choice in choices], device=device)
@@ -386,7 +386,7 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
         gen,
         1,
         amp=True,
-        joint_runner=CUDAGraphV2Runner(models.actor, amp=True, device=device),
+        graph_runner=CUDAGraphV2Runner(models.actor, amp=True, device=device),
     )
     out, _ = rollout.collect(
         plan, learner, rt.history_selectors(plan), cfg, "ppo", None
@@ -614,7 +614,6 @@ def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None
 def test_cuda_rotating_snapshots_and_invalid_graph_outputs(cuda) -> None:
     device = torch.device("cuda:0")
     actor = build_policy(SMALL_V2, seed=7).to(device).eval()
-    critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
     generator = torch.Generator(device=device).manual_seed(7)
     runtime = RolloutRuntime(actor, device, generator, 2, amp=True, cuda_graphs=True)
     first, other, replacement = [Snapshot("pipe", i, str(i) * 64) for i in range(3)]
@@ -639,7 +638,7 @@ def test_cuda_rotating_snapshots_and_invalid_graph_outputs(cuda) -> None:
 
     learner = LearnerSelector(
         actor, device, generator, 1, amp=True,
-        joint_runner=CUDAGraphV2Runner(actor, amp=True, device=device),
+        graph_runner=CUDAGraphV2Runner(actor, amp=True, device=device),
     )
     before = generator.get_state()
     with pytest.raises(ValueError, match="legal log probabilities must be finite"):
@@ -778,13 +777,11 @@ def test_cuda_packed_forward_gradients_and_partial_graph_replay(cuda) -> None:
         inp = adapter.pad_decisions(subset).to(device)
         with torch.no_grad():
             ref_logs = legal_log_probs(actor, inp, validate=False, amp=True)
-            ref_vals = critic_values(critic, inp, validate=False, amp=True)
         chosen_t = torch.tensor(indices, device=device)
         expected_lp = ref_logs.gather(1, chosen_t[:, None]).squeeze(1)
         torch.testing.assert_close(
             torch.tensor(log_probs, device=device), expected_lp, atol=3e-3, rtol=3e-3
         )
-        assert ref_vals.shape == (len(subset),)
 
 
 @pytest.mark.parametrize(

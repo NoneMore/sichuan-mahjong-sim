@@ -10,9 +10,9 @@ from mahjong_bc.encoding_v2 import DecisionInputsV2
 from mahjong_bc.transformer import PackedDecisionInputsV2
 from torch import Tensor
 
-from .asymmetric import PrivilegedInputs
 from .encoding import (
     BatchInputs,
+    CriticInputs,
     EncodingAdapter,
     PrepackedV2Table,
     RolloutStep,
@@ -36,7 +36,7 @@ class PolicyBatch:
 
 @dataclass(frozen=True)
 class OptimizeBatch:
-    critic_inputs: Tensor | DecisionInputsV2 | PackedDecisionInputsV2 | PrivilegedInputs
+    critic_inputs: CriticInputs
     critic_targets: Tensor | None
     policy: PolicyBatch | None
 
@@ -52,15 +52,12 @@ class OptimizeBatches:
         ppo: bool,
         adapter: EncodingAdapter,
         packed: bool = False,
-        privileged: bool = False,
     ) -> None:
         self._rows = rows
         self._device = torch.device(config.device)
         self._ppo = ppo
         self._adapter = adapter
-        self._privileged = privileged
-        if privileged and not isinstance(adapter, V2Adapter):
-            raise ValueError("privileged Critic requires an Encoding v2 adapter")
+        self._privileged = config.critic_architecture == "privileged"
         self.table: PrepackedV2Table | None = None
         self._use_packed = packed
         self.reference_logs: Tensor | None = None
@@ -72,10 +69,8 @@ class OptimizeBatches:
                 adapter,
                 self._device,
                 include_candidates=ppo,
-                static_only=privileged and not ppo,
+                privileged=self._privileged,
             )
-            if privileged and not self.table.has_privileged:
-                raise ValueError("privileged Critic requires training hidden state")
             if self._device.type == "cuda":
                 size = max(size, 1024 if self._use_packed else 512)
             if config.length_bucketing:
@@ -88,9 +83,7 @@ class OptimizeBatches:
         )
         self.eval_positions = self.eval_order.split(size)
 
-    def valuation_inputs(
-        self, positions: Tensor
-    ) -> Tensor | DecisionInputsV2 | PackedDecisionInputsV2 | PrivilegedInputs:
+    def valuation_inputs(self, positions: Tensor) -> CriticInputs:
         if self.table is None:
             rows = [self._rows[i] for i in positions.tolist()]
             return self._adapter.collate_steps(
@@ -123,28 +116,27 @@ class OptimizeBatches:
 
     def batch(self, positions: Tensor, *, training: bool) -> OptimizeBatch:
         reference = None
-        if self.table is not None:
-            gathered_inputs = None
-            candidate_idx = None
-            if self._ppo or not self._privileged:
-                gathered_inputs, indices, candidate_idx = self.gather_inputs(positions)
-            else:
-                indices = positions.to(self._device, non_blocking=True)
-            critic_inputs = (
-                self.table.gather_privileged(indices, gathered_inputs)
-                if self._privileged
-                else gathered_inputs
-            )
-            policy_inputs = gathered_inputs if self._ppo else None
-            if self.reference_logs is not None:
-                assert candidate_idx is not None
-                reference = self.reference_logs[candidate_idx]
-        else:
+        if self.table is None:
             indices = positions
             rows = [self._rows[i] for i in positions.tolist()]
             critic_inputs, policy_inputs = self._adapter.collate_steps(
                 rows, self._device, include_candidates=self._ppo
             )
+        elif self._privileged and not self._ppo:
+            indices = positions.to(self._device, non_blocking=True)
+            critic_inputs = self.table.gather_privileged(indices)
+            policy_inputs = None
+        else:
+            public, indices, candidate_idx = self.gather_inputs(positions)
+            policy_inputs = public if self._ppo else None
+            critic_inputs = (
+                self.table.gather_privileged(indices, public)
+                if self._privileged
+                else public
+            )
+            if self.reference_logs is not None:
+                assert candidate_idx is not None
+                reference = self.reference_logs[candidate_idx]
 
         def select(target: Tensor) -> Tensor:
             return target.index_select(0, indices).to(self._device)

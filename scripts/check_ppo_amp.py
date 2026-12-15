@@ -58,9 +58,7 @@ def padded_attention(q, k, v, layout):
 
 def check_rows(rt, runner, batches, targets, positions, rollout_values):
     models = rt.models
-    if rt.privileged:
-        raise RuntimeError("check_ppo_amp targets the full-history control Critic")
-    behavior = torch.stack((targets.old_logs, rollout_values.double()), 1)
+    behavior = torch.stack((targets.old_logs, rollout_values), 1)
     half_critic = deepcopy(models.critic).eval().requires_grad_(False).half()
 
     def predict(inputs, selected, *, half=False, grad=False):
@@ -99,7 +97,8 @@ def check_rows(rt, runner, batches, targets, positions, rollout_values):
                     train - padded,
                     train - sdpa,
                     train - fp32_norm,
-                    template - behavior[pos],
+                    # Only the Actor uses the half template during rollout.
+                    torch.stack((template[:, 0], inference[:, 1]), 1) - behavior[pos],
                 )
             )
         )
@@ -132,7 +131,6 @@ def gradients(rt, targets, pos, ppo_step):
         ppo=True,
         adapter=rt.adapter,
         packed=rt.packed,
-        privileged=getattr(rt, "privileged", False),
     )
     batches.bind_targets(targets)
     checks = FiniteChecks()
@@ -183,6 +181,8 @@ def main():
         packed_attention=True,
         torch_compile=False,
     )
+    if cfg.critic_architecture != "full":
+        parser.error("check_ppo_amp targets the full-history control Critic")
     if not cfg.amp or cfg.max_history_len is not None or args.repeats < 1:
         parser.error("requires CUDA AMP, full history and positive repeats")
     device = torch.device(cfg.device)
@@ -199,7 +199,7 @@ def main():
         torch.Generator(device=device).manual_seed(seed),
         1,
         amp=True,
-        joint_runner=runner,
+        graph_runner=runner,
     )
     fixed, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
     batches, targets, rollout_values = rt._prepare_batches(fixed, 1, ppo=True)
@@ -222,6 +222,7 @@ def main():
         "seed": seed,
         "consistency": check_rows(rt, runner, batches, targets, positions, rollout_values),
     }
+    del batches
     names = ["actor", "critic"]
     initial = [vector(models.actor), vector(models.critic)]
     layouts = ["packed"] if args.packed_only else ["packed", "padded"]

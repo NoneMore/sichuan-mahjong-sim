@@ -40,7 +40,7 @@ impl<'a> TrainingHiddenView<'a> {
             .map(|&raw| Tile::from_index(raw).expect("wall tile index is in range"))
     }
 
-    /// Passed-Hu lock state for all four seats, indexed by [`Seat::index`].
+    /// Passed-Hu locks by [`Seat::index`], excluding other seats' staged responses.
     pub const fn pass_locks(&self) -> [bool; PLAYER_COUNT] {
         self.pass_locks
     }
@@ -60,10 +60,21 @@ impl Game {
     /// picks, and pending response choices) and PRNG state remain private to
     /// [`Game`] and are not exposed.
     pub fn training_hidden_view(&self) -> TrainingHiddenView<'_> {
+        let mut pass_locks = self.pass_lock;
+        if let Stage::Response(response) = &self.stage {
+            // A declined Hu takes effect immediately for the same seat's follow-up
+            // offer. Once that seat is done, revealing its new lock would tell
+            // later responders whether it claimed Hu before joint resolution.
+            for (i, locked) in pass_locks.iter_mut().enumerate() {
+                if response.hu_offered[i] && !response.pending[i] {
+                    *locked = false;
+                }
+            }
+        }
         TrainingHiddenView {
             hands: &self.hands,
             wall_remaining: &self.wall[self.wall_head..self.wall_tail],
-            pass_locks: self.pass_lock,
+            pass_locks,
             completed_exchanges: self.completed_exchanges,
         }
     }

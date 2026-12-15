@@ -48,7 +48,7 @@ def fixture(path, *, compile_override=None):
         torch.Generator(device=device).manual_seed(seed),
         1,
         amp=True,
-        joint_runner=runner,
+        graph_runner=runner,
     )
     fixed, _ = rollout.collect(plan, learner, {}, cfg, "ppo", None)
     batches, targets, _ = rt._prepare_batches(fixed, 1, ppo=True)
@@ -103,7 +103,8 @@ def probe(rt, batch, step, name, mode):
 
     for _ in range(4):
         expected = direct()
-    if cfg.torch_compile and (
+    compiled = cfg.torch_compile and (name == "actor" or cfg.critic_architecture == "full")
+    if compiled and (
         not rt.compiled
         or rt._prepare_compiled_inputs(
             batch.policy.inputs if name == "actor" else batch.critic_inputs,
@@ -158,7 +159,7 @@ def probe(rt, batch, step, name, mode):
         torch.cuda.cudart().cudaProfilerStop()
         return
     times = []
-    variants = [("inductor" if rt.compiled else "eager", direct), ("graph", replay)]
+    variants = [("inductor" if compiled else "eager", direct), ("graph", replay)]
     for i in range(7):
         row = {}
         for label, fn in variants[:: 1 if i % 2 else -1]:

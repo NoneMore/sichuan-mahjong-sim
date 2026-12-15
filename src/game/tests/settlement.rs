@@ -66,9 +66,13 @@ fn response_collection_is_isolated_and_clone_preserves_the_future() {
     let mut game = three_waiter_setup();
     discard_5w_to_three_waiters(&mut game);
 
+    let mut passed = game.clone();
+    submit_specific(&mut passed, seat(1), Action::Pass);
     submit_specific(&mut game, seat(1), Action::Hu);
     assert_eq!(game.scores, [0, 0, 0, 0]);
     assert_eq!(game.next_decision().expect("seat 2 response").seat, seat(2));
+    assert_eq!(passed.next_player_decision(), game.next_player_decision());
+    assert_eq!(passed.training_hidden_view(), game.training_hidden_view());
     let next_before = pending_actions(&mut game);
     let mut fork = game.clone();
 
@@ -80,13 +84,14 @@ fn response_collection_is_isolated_and_clone_preserves_the_future() {
     assert_eq!(format!("{game:?}"), format!("{fork:?}"));
     assert_eq!(game.result(), fork.result());
     assert_eq!(game.result().unwrap().scores, [-3, 1, 1, 1]);
-    let after_first_hu = {
-        let mut probe = three_waiter_setup();
-        discard_5w_to_three_waiters(&mut probe);
-        submit_specific(&mut probe, seat(1), Action::Hu);
-        pending_actions(&mut probe)
-    };
-    assert_eq!(next_before, after_first_hu);
+    assert_eq!(next_before, pending_actions(&mut passed));
+    submit_specific(&mut passed, seat(2), Action::Pass);
+    submit_specific(&mut passed, seat(3), Action::Hu);
+    // Seat 1 drew and cleared its lock; seat 2's decline is now committed.
+    assert_eq!(
+        passed.training_hidden_view().pass_locks(),
+        [false, false, true, false]
+    );
     assert_valid(&game);
 }
 

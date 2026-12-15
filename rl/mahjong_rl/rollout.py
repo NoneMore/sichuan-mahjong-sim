@@ -65,7 +65,7 @@ class LearnerSelector:
         history_batch_capacity: int | None = None,
         candidate_batch_capacity: int | None = None,
         amp: bool = False,
-        joint_runner: CUDAGraphV2Runner | None = None,
+        graph_runner: CUDAGraphV2Runner | None = None,
         profiler: IterationProfile | None = None,
     ) -> None:
         self.actor = actor
@@ -73,7 +73,7 @@ class LearnerSelector:
         self.generator = generator
         self.version = version
         self.amp = amp
-        self.joint_runner = joint_runner
+        self.graph_runner = graph_runner
         self.profiler = profiler
         self.adapter = adapter_for_encoding(
             actor.encoding_version,
@@ -109,8 +109,8 @@ class LearnerSelector:
         profiler = self.profiler
         section = profiler.rollout_section if profiler is not None else nullcontext
         decisions = [request.decision for request in requests]
-        if self.joint_runner is not None:
-            pending = self.joint_runner.submit(
+        if self.graph_runner is not None:
+            pending = self.graph_runner.submit(
                 decisions,
                 self.adapter,
                 self.generator,
@@ -163,6 +163,7 @@ class LearnerSelector:
         )
         with section("learner_readback"):
             chosen, log_probs = pending.finish()
+        assert log_probs is not None
         return self._build_choices(requests, chosen, log_probs)
 
 

@@ -24,9 +24,9 @@ from mahjong_bc.transformer import (
 )
 from torch import Tensor, nn
 
-from .asymmetric import PrivilegedCritic, PrivilegedInputs, validate_privileged_inputs
+from .asymmetric import PrivilegedCritic, PrivilegedInputs
 from .config import AdamWConfig, TrainConfig
-from .encoding import BatchInputs
+from .encoding import BatchInputs, CriticInputs
 
 
 def require_finite(values: Tensor, name: str) -> None:
@@ -94,7 +94,7 @@ CriticModel = Critic | MahjongValueNetwork | PrivilegedCritic
 def build_critic(actor: PolicyModel, config: TrainConfig) -> CriticModel:
     """Build the configured independent value network for this actor."""
     if config.critic_architecture == "privileged":
-        if not isinstance(actor, MahjongTransformerPolicy) or actor.encoding_version != 2:
+        if not isinstance(actor, MahjongTransformerPolicy):
             raise ValueError(
                 "privileged Critic requires an Encoding v2 Transformer actor"
             )
@@ -149,30 +149,17 @@ def legal_log_probs(
 
 def critic_values(
     critic: nn.Module,
-    inputs: Tensor
-    | DecisionInputs
-    | DecisionInputsV2
-    | PackedDecisionInputsV2
-    | PrivilegedInputs,
+    inputs: CriticInputs | DecisionInputs,
     *,
     checks: FiniteChecks | None = None,
     validate: bool = True,
     amp: bool = False,
 ) -> Tensor:
     """Evaluate any supported critic values and register/enforce finiteness."""
-    if isinstance(critic, PrivilegedCritic):
-        assert isinstance(inputs, PrivilegedInputs)
-        validate_privileged_inputs(inputs, check_values=validate)
-        device = inputs.tiles.device
-        with amp_context(device, amp):
-            values = critic(inputs, validate=False).float()
-        if checks is None:
-            require_finite(values, "Critic values")
-        else:
-            checks.add(values, "Critic values must be finite")
-        return values
-    if isinstance(critic, MahjongValueNetwork):
-        assert isinstance(inputs, (DecisionInputsV2, PackedDecisionInputsV2))
+    if isinstance(critic, (MahjongValueNetwork, PrivilegedCritic)):
+        assert isinstance(
+            inputs, (DecisionInputsV2, PackedDecisionInputsV2, PrivilegedInputs)
+        )
         with amp_context(inputs.tiles.device, amp):
             values = critic(inputs, validate=validate).float()
         if checks is None:

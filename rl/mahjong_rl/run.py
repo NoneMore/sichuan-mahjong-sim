@@ -157,7 +157,7 @@ def _run_iterations(
             cuda_graphs=config.cuda_graphs,
             packed_attention=config.packed_attention,
         )
-        learner_joint_runner = (
+        learner_graph = (
             CUDAGraphV2Runner(
                 models.actor,
                 amp=config.amp,
@@ -198,8 +198,8 @@ def _run_iterations(
                     history = runtime.history_selectors(plan)
                 rollout_start = perf_counter()
                 with stage("rollout"):
-                    if learner_joint_runner is not None:
-                        learner_joint_runner.refresh_learner()
+                    if learner_graph is not None:
+                        learner_graph.refresh_learner()
                     learner = LearnerSelector(
                         models.actor,
                         device,
@@ -209,7 +209,7 @@ def _run_iterations(
                         history_batch_capacity=config.history_batch_capacity,
                         candidate_batch_capacity=config.candidate_batch_capacity,
                         amp=config.amp,
-                        joint_runner=learner_joint_runner,
+                        graph_runner=learner_graph,
                         profiler=measured,
                     )
                     rollout, execution = collect(
