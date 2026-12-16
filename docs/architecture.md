@@ -37,45 +37,16 @@ any advanced policy RNG state, not heuristic cache contents.
 [Runner](../src/runner.rs) drives Game → Decision → Policy → Action → Game
 without interpreting rules.
 
-## Neural, evaluation and RL stack
+## Cross-language boundaries
 
-The [neural crate](../crates/neural/README.md) consumes the core to encode
-player-visible decisions (frozen v1 flat `f32` and structured v2 integer-ID;
-see the [Encoding v2 contract](encoding-v2.md)) and provide seed-split and
-wire-action helpers.
-The [shared policy package](../python/README.md) defines candidate-scoring
-policies, masked selection primitives, and v3 checkpoint I/O.
+The [neural crate](../crates/neural/README.md) encodes decisions and defines
+seed splits and wire actions. The [PyO3 workspace](../crates/python/) exposes
+owned snapshots, not Game internals. Decision IDs reject stale submissions
+within a handle. [Online execution](../online/README.md) schedules selectors;
+Arena owns balanced seating, durable results and paired analysis.
 
-The [separate PyO3 workspace](../crates/python/) exposes owned encoded
-snapshots and semantic action submission, not Game internals.
-[Online execution](../online/README.md) coordinates fast-forward policy
-requests by assigned seat; forced and native Teacher turns execute in Rust
-when full per-decision observation is not requested. Arena evaluation owns
-balanced seating plans, crash-safe terminal records, summaries, and cross-run
-deal-paired analysis.
-
-[RL](../rl/README.md) uses policy checkpoints and online execution to collect
-player-scoped learner trajectories from complete games. Final settlement
-supplies returns, including changes after early Hu. An independent Critic warms
-up before PPO; a frozen reference policy regularizes the Actor. The optional
-asymmetric Critic consumes a separate training-only snapshot of
-`TrainingHiddenView` (concealed hands, passed-Hu locks, completed exchanges,
-never ordered wall tiles), delivered directly to a learner-only training observer;
-player-visible Encoding v2 and inference interfaces stay unchanged. Critic
-values are computed in batched pre-optimization passes rather than during
-rollout. Each committed iteration is a recovery boundary, and exported policies
-use the same v3 checkpoint contract consumed by Arena.
-
-## Cross-language handoffs
-
-| Boundary | Owner / consumer | Compatibility constraint |
-| --- | --- | --- |
-| Decision encoding (v1) | [Rust schema](../crates/neural/src/encoding/schema.rs) → Python model, native binding | Feature meanings, scales and canonical candidate order, not just dimensions |
-| Decision encoding (v2) | [Rust schema v2](../crates/neural/src/encoding_v2/schema.rs) → future Transformer consumers | Frozen integer ID vocabularies, sentinel semantics, seat relativization, and untruncated history |
-| Policy checkpoint | [Checkpoint I/O](../python/mahjong_bc/checkpoint.py) → online and RL | Model/encoding compatibility; v3 frozen policy payload |
-| Native snapshot | [PyO3](../crates/python/src/lib.rs) → online execution | Owned player-visible snapshot; decision IDs reject stale actions within a handle |
-| Arena records | [Arena](../online/mahjong_eval/arena.py) → finalize/analyze | Loaded policy identities, seating plan, terminal records and completion state |
-| Iteration recovery | [RL recovery](../rl/mahjong_rl/recovery.py) → resume/export | Resolved config, device, immutable opponent snapshot identities |
-
-Contract tests live with producers and consumers. See
-[development checks](development.md) for verification.
+[RL](../rl/README.md) uses final settlement even for early winners. Only the
+learner's training observer receives privileged pre-action state. During joint
+responses a declined Hu locks the responder's follow-up immediately, but the
+new lock stays hidden from later responders until arbitration. [Policy checkpoints](../python/README.md) carry
+the Actor, never the Critic or training-only inputs.
