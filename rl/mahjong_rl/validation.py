@@ -32,6 +32,7 @@ from ._cuda_graphs import CUDAGraphV2Runner
 from ._optimize_batches import OptimizeBatches
 from ._optimize_runtime import OptimizeRuntime
 from .config import U64_MAX, TrainConfig
+from .distill_collect import scan_split_seeds as _scan_split_seeds
 from .planning import LEARNER, PlannedGame
 from .recovery import Models
 from .rollout import LearnerSelector, Rollout, collect
@@ -47,21 +48,8 @@ def sha256_json(value: Any) -> str:
 
 def scan_split_seeds(split: str, *, start: int, count: int) -> list[int]:
     """Return the first ``count`` native split seeds at or after ``start``."""
-    if split not in ("train", "validation", "test"):
-        raise ValueError("split must be 'train', 'validation', or 'test'")
-    if type(start) is not int or not 0 <= start <= U64_MAX:
-        raise ValueError("seed start must be an unsigned u64")
-    if type(count) is not int or count < 1:
-        raise ValueError("seed count must be a positive integer")
-    seeds: list[int] = []
-    cursor = start
-    while len(seeds) < count:
-        if cursor > U64_MAX:
-            raise ValueError(f"not enough {split} seeds from {start}")
-        if mahjong_eval.seed_split(cursor) == split:
-            seeds.append(cursor)
-        cursor += 1
-    return seeds
+    seeds, _ = _scan_split_seeds(split, start, count)
+    return list(seeds)
 
 
 def training_seed_interval(

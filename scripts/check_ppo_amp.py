@@ -506,6 +506,9 @@ def main():
 
     if len(requested) == 1:
         report = run_architecture_suite(args, commit, cfg, fixed, requested[0])
+        # Preserve the original single-run JSON keys.
+        for mode, skips in report["skips"].items():
+            report[f"{mode}_skips"] = skips
     else:
         suites = {}
         for architecture in requested:

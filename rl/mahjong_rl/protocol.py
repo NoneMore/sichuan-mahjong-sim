@@ -229,7 +229,7 @@ def build_aac_protocol_manifest() -> dict[str, Any]:
     )
     return {
         "schema": "aac-validation-protocol",
-        "schema_version": 1,
+        "schema_version": 2,
         "sources": {
             "baseline_v3_manifest": "rl/reference/baseline-v3/manifest.json",
             "baseline_v3_evaluated_revision": baseline_manifest.get(
@@ -368,13 +368,13 @@ def build_aac_protocol_manifest() -> dict[str, Any]:
         "evaluation": {
             "primary_endpoint": {
                 "name": "direct_2v2_panel_vs_full_tuned_lambda095_control",
-                "unit": "signed per-seat score per Test deal (12 seat-scores/block in test-blocks.csv)",
+                "unit": "candidate signed seat-score sum / 12 per direct Test deal (not twice the zero-sum score)",
                 "cohort": test_cohort,
                 "protocol": (
                     "For each training replicate, evaluate candidate checkpoint "
                     "directly 2v2 against the same-replicate full_tuned_lambda095 "
                     "checkpoint on all 4096 fresh Test deals with balanced seating; "
-                    "average matched-replicate block differences for the panel "
+                    "average matched-replicate candidate scores within deal for the panel "
                     "estimate. Also report training-seed dispersion with "
                     "Student-t 95% CI (df=2)."
                 ),
@@ -394,17 +394,30 @@ def build_aac_protocol_manifest() -> dict[str, Any]:
                     "learner games: 4,096 warmup + 131,072 PPO) and are evaluated "
                     "once at the end."
                 ),
-                "equal_gpu_time": (
-                    "Measure Full-tuned lambda=0.95 wall time for the equal-games "
-                    "run on the same runtime; run each arm until its accumulated "
-                    "committed-training wall time reaches that target, record "
-                    "actual games/iterations, and evaluate the last committed "
-                    "checkpoint. Report equal-games and equal-time decisions "
-                    "separately and never mix their estimates."
-                ),
+                "equal_gpu_time": {
+                    "clock": (
+                        "Sum committed iteration_seconds (plan through checkpoint write, "
+                        "including warmup, compilation, graph capture and probes; exclude "
+                        "startup, downtime and evaluation). Match GPU, software and cold caches."
+                    ),
+                    "budget": (
+                        "Per replicate, use full_tuned_lambda095 equal-games seconds. "
+                        "Keep the last commit at or below budget, not the crossing update. "
+                        "Record seconds, slack, games and PPO steps; audit all consumed seeds."
+                    ),
+                    "schedule": (
+                        "Use the same training prefix; extend ppo_iterations as needed. "
+                        "Keep 8 warmups, zero-based PPO-step Actor LR cosine horizon 256 "
+                        "and entropy linear horizon 96, clamp at endpoints; constant Critic "
+                        "LR. No time rescaling or restart."
+                    ),
+                },
             },
             "acceptance_criteria": {
-                "decision_order": "Invalidate first; regression/fallback takes precedence over non-inferiority. Otherwise test superiority, then non-inferiority; report unresolved cases as inconclusive.",
+                "decision_order": (
+                    "Exclude invalid runs; report regression, superiority, non-inferiority "
+                    "or inconclusive, in that order. Decide fallback separately."
+                ),
                 "margin_definition": {
                     "non_inferiority_margin_delta": NON_INFERIORITY_MARGIN,
                     "units": "same signed per-seat score per deal scale as the primary endpoint",
@@ -416,23 +429,54 @@ def build_aac_protocol_manifest() -> dict[str, Any]:
                         "point estimates > 0 AND training-seed Student-t 95% CI "
                         "lower > 0"
                     ),
-                    "otherwise": "if deal CI excludes 0 but seed t CI crosses 0, label deal-supported but training-seed-limited, not confirmed superiority",
+                    "otherwise": "if deal lower > 0 but seed t CI includes 0, label deal-supported but training-seed-limited, not confirmed superiority",
                 },
                 "non_inferiority": {
                     "criterion": (
                         "deal-paired 95% CI lower > -delta AND training-seed "
                         "Student-t 95% CI lower > -delta"
                     ),
-                    "meaning": "candidate is not demonstrably worse than the Full-tuned control by more than delta",
+                    "meaning": "both intervals exclude losses of delta or more",
                 },
-                "regression_or_fallback": {
+                "regression": {
+                    "criterion": "deal-paired 95% CI upper < 0 OR training-seed Student-t 95% CI upper < 0",
+                    "scope": "name the supporting interval; both required for cross-source confirmation",
+                },
+                "inconclusive": (
+                    "Without regression, either lower bound <= -delta means non-inferiority "
+                    "not established, not evidence of regression."
+                ),
+                "fixed_references": {
+                    "opponents": ["native_teacher", "baseline_v3_p0"],
                     "criterion": (
-                        "deal-paired 95% CI upper < 0 OR deal-paired 95% CI "
-                        "lower <= -delta OR training-seed Student-t 95% CI "
-                        "upper < 0"
+                        "For each opponent and required budget, candidate minus matched "
+                        "control per-seat score vs that opponent on paired deals must "
+                        "pass non-inferiority without regression."
                     ),
-                    "action": "reject the variant and fall back to the Full-tuned lambda=0.95 control",
                 },
+                "sample_efficiency": "Equal-games direct superiority and equal-games fixed-reference gates.",
+                "compute_efficiency": {
+                    "min_throughput_gain": 0.10,
+                    "throughput": (
+                        "Median across three paired equal-games runs of candidate/control "
+                        "committed learner games/s minus one, including warmup, >= threshold."
+                    ),
+                    "criterion": (
+                        "Require throughput gate, equal-games direct non-inferiority without "
+                        "regression, equal-time direct superiority and fixed-reference gates "
+                        "at both budgets."
+                    ),
+                },
+                "validation_selection": (
+                    "On the pinned Validation cohort apply the same gates to both Privileged "
+                    "arms. Prefer qualifying sample over compute paths, then largest direct "
+                    "panel mean at the path's superiority budget, then lambda 0.95. Lock one "
+                    "arm, path and checkpoints before Test; no qualifier means no Test."
+                ),
+                "fallback": (
+                    "Retain full_tuned_lambda095 unless the locked path passes every gate "
+                    "in one fresh Test confirmation. No reselection or alternative path."
+                ),
                 "safety_invalid_runs": [
                     "any nonfinite loss/gradient/diagnostic or checkpoint/history verification failure",
                     "validation split contamination in tuning or Test cohort reuse",

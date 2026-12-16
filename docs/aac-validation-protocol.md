@@ -183,12 +183,18 @@ deferred small-public matched control.
 
 - **Equal games:** each arm commits 135,168 learner games (4,096 warmup
   + 131,072 PPO) **per replicate** and is evaluated once per replicate.
-- **Equal GPU time:** measure Full-tuned lambda 0.95 committed-training wall
-  time on the same runtime; run each arm until its own committed-training wall
-  time reaches that target, record actual games/iterations, and evaluate the
-  last committed checkpoint. Re-audit actual seed intervals before evaluation:
-  the manifest intervals cover only equal games. Equal-games and equal-time conclusions are
-  reported separately and never mixed.
+- **Equal GPU time:** for each replicate sum the control's equal-games
+  `performance[].iteration_seconds` (plan through checkpoint write, including
+  warmup, graph capture, compilation and scheduled probes, excluding startup,
+  downtime and evaluation). Match hardware, software and cold cache conditions.
+  Keep the last commit **at or below** this budget, retaining the preceding
+  checkpoint before crossing it. Report target, elapsed, slack, games and PPO
+  steps. Re-audit all consumed seeds, including any overshoot. The manifest's
+  audited ranges cover equal games only.
+- Use the same training prefix for both endpoints. Extend `ppo_iterations`
+  if necessary, never restart or rescale by time: 8 warmups, then zero-based
+  PPO steps, Actor cosine LR to 0.2x at step 256, linear entropy to zero at
+  step 96, both clamped thereafter, constant Critic LR. Never pool endpoints.
 - **Tuning split:** only native Validation split seeds may be used for tuning,
   selection or threshold decisions. The manifest pins a 4,096-deal Validation
   cohort.
@@ -214,19 +220,46 @@ per-seat score per deal (the same 12-seat-score/block convention as
 `rl/reference/baseline-v3/test-blocks.csv`). Pre-registered practical
 non-inferiority margin: `delta = 0.02`.
 
-Exclude invalid runs first. Regression/fallback takes precedence even when a
-small but significant loss falls inside the non-inferiority margin. Otherwise
-check superiority, then non-inferiority; report remaining cases as inconclusive.
+Use the candidate's 12 seat scores divided by 12 per direct block (not
+twice that value by subtracting its zero-sum opponent). Average across the
+three matched replicates within deal for the deal CI; use the three replicate
+means for the seed CI. Exclude invalid runs first, then classify in order:
 
-- **Superiority:** deal-paired 95% CI lower > 0, all three replicate point
-  estimates > 0, and training-seed Student-t 95% CI lower > 0. If the deal CI
-  excludes zero but the training-seed interval crosses zero, label the result
-  deal-supported but training-seed-limited, not confirmed superiority.
-- **Non-inferiority:** deal-paired 95% CI lower > -delta and training-seed
-  Student-t 95% CI lower > -delta.
-- **Regression / fallback:** deal-paired 95% CI upper < 0, or deal-paired 95%
-  CI lower <= -delta, or training-seed Student-t 95% CI upper < 0; reject the
-  variant and fall back to the Full-tuned lambda 0.95 control.
+1. **Regression:** either 95% upper bound < 0, even for a small loss inside
+   the margin. Name the supporting source; only two negative upper bounds
+   confirm regression across both uncertainty sources.
+2. **Superiority:** both lower bounds > 0 and all three replicate estimates
+   positive. A positive deal interval with a seed interval spanning zero
+   is deal-supported but seed-limited, not confirmed superiority.
+3. **Non-inferiority:** both lower bounds > -delta.
+4. **Inconclusive:** otherwise. In particular, a lower bound <= -delta
+   fails to establish non-inferiority; it does not establish regression.
+
+### AAC success and selection
+
+For each required budget, also pair candidate and matched control scores
+against **each** fixed opponent (native Teacher and pinned P0) by deal and
+replicate. Both candidate-minus-control differences must pass non-inferiority
+without regression. Absolute wins against a reference do not meet this gate.
+
+- **Sample efficiency:** equal-games direct superiority and both equal-games
+  reference gates.
+- **Compute efficiency:** equal-games direct non-inferiority without regression,
+  **at least 10%** median paired throughput gain over the three replicates,
+  equal-time direct superiority and both reference gates at both budgets.
+  Compute each gain as candidate/control minus one using total equal-games
+  learner games divided by committed seconds above, not Optimize rows/s.
+  The 10% threshold is a practical deployment requirement, not a smoke estimate.
+
+Apply these same gates on the pinned Validation cohort to the two Privileged
+arms only. Prefer a qualifying sample path, then compute. Within a path choose
+the highest direct panel mean at its superiority budget, breaking exact ties
+in favor of lambda 0.95. Lock one arm, path and checkpoint identities before
+opening Test. With no qualifier, skip Test. Confirm only that path once on
+fresh Test; never switch arms or paths after seeing Test. **Fallback** means
+retain Full-tuned lambda 0.95 if any required gate is unmet, including missing
+or inconclusive evidence. Report the reason separately from strength.
+
 - **Invalid runs:** nonfinite state, checkpoint/history failure, validation
   contamination, Test cohort reuse, seed interval overlap, or missing pairing
   fingerprints invalidate the run before any strength decision.
