@@ -106,6 +106,56 @@ Actor studies and the pre-registered PPO ablations.
   `c9051c7`. The rerun below covers those checks and the final protocol,
   shared seed scanner and single-run report compatibility changes.
 
+### Seed-7 four-arm PPO ablation (Privileged schema v2, Validation only)
+
+Executed the pre-registered `Full-tuned` / `Privileged` (schema v2, `[2, 64, 2, 4, 128]`,
+127,825 params) × `gae_lambda` `0.95` / `1.0` matrix on replicate `seed-7`
+(`train_seed_start = 20,000,000`, `critic_lr = 1e-4`, `weight_decay = 0.05`,
+`games_per_iteration = 512`, `minibatch_size = 1024`, `8 warmup + 256 PPO` =
+135,168 equal-games learner games) at commit `1e4d6a4f8a81` (`prebuilt-1e4d6a4f8a81`)
+on Colab Tesla T4 (driver `580.82.07`, Python `3.13.18`, PyTorch `2.14.1+cu130`,
+Triton `3.8.0`, cold Inductor/Triton cache per arm, `OMP_NUM_THREADS=1`,
+`MKL_NUM_THREADS=1`). `scripts/validate_aac.py stack` first passed on the same
+runtime (570/570 warmup and 571/571 PPO graph rows, zero Actor eager calls).
+All four arms passed `verify-history`, had zero nonfinite diagnostics, zero
+Actor/Critic skips, zero Actor eager calls, 99.92–99.93% CUDA Graph replay, and
+zero training-seed overlaps (including equal-GPU-time overshoot).
+
+All 25 paired 2v2 Arena matchups (4,096 pinned Validation deals, `seeds_sha256`
+`c306e3b9357e51e4...`, 614,400 games total) ran on one clean local runtime
+(`1e4d6a4f8a81`, RTX 2070, `mahjong-eval analyze` comparability passed). Fresh
+Test (`[200000000, 200100000)`) was not accessed. Scores below are signed
+per-seat score per deal (`delta = 0.02`); 95% CIs are deal-paired Validation
+intervals only (`n = 1` replicate cannot estimate training-seed `df = 2` CIs):
+
+| Arm | Eq-Games T4 Time (Throughput) | Eq-Time PPO Steps (Elapsed / Slack) | Tail-16 OOS EV (Gap) | Probe Mean NR | Direct vs `F095` Eq-Games [95% CI] | Direct vs `F095` Eq-Time [95% CI] | vs Teacher Eq-Games / Eq-Time | vs `p0` Eq-Games / Eq-Time |
+| --- | --- | --- | --- | ---: | --- | --- | --- | --- |
+| `full_tuned_lambda095` | 3380.8s (39.98 g/s) | 256 (3380.8s / 0.0s) | 0.3330 (+0.0442) | 4.243 | — (control) | — (control) | `+0.2206` / `+0.2206` | `+0.0317` / `+0.0317` |
+| `full_tuned_lambda100` | 3398.5s (39.77 g/s) | 254 (3376.9s / 3.9s) | 0.3277 (+0.0501) | 4.268 | `-0.0003 [-0.0231, +0.0225]` | `+0.0003 [-0.0226, +0.0233]` | `+0.1908` / `+0.1937` | `+0.0420` / `+0.0456` |
+| `privileged_lambda095` | 2705.8s (49.96 g/s, +25.0%) | 332 (3378.3s / 2.5s) | 0.3557 (+0.0216) | 4.035 | `-0.0020 [-0.0244, +0.0204]` | `-0.0084 [-0.0310, +0.0142]` | `+0.2018` / `+0.2048` | `+0.0190` / `+0.0231` |
+| `privileged_lambda100` | 2451.3s (55.14 g/s, +37.9%) | 350 (3247.8s / 133.0s¹) | 0.3544 (+0.0180) | 4.292 | `-0.0054 [-0.0285, +0.0177]` | `-0.0067 [-0.0296, +0.0161]` | `+0.2065` / `+0.2099` | `+0.0274` / `+0.0281` |
+
+¹ `privileged_lambda100` crossed the `3380.8s` budget at PPO 351 due to a
+171.2s mid-run Inductor shape recompile (`3247.8s -> 3419.0s`), so PPO 350 was
+retained per protocol. Arms ran across three identical-spec T4 VMs due to
+Colab proxy session limits (VM_A: `F095`; VM_B: `F100` & `P095`; VM_C: `P100`).
+
+- **Contrasts (`(P100 - F100) - (P095 - F095)`)**: vs Teacher `+0.0345 ± 0.0180`
+  (`[-0.0008, +0.0697]` eq-games, driven by `F100 - F095 = -0.0298 [-0.0546, -0.0049]`
+  rather than `P100` beating `F095`), vs `p0` `-0.0019 ± 0.0193`, direct 2v2
+  `-0.0132 ± 0.0161` eq-games / `-0.0017 ± 0.0161` eq-time.
+- **Decision (Fallback)**: Privileged v2 improved OOS EV (`+0.022–0.027`),
+  halved the Critic overfitting gap, and increased end-to-end T4 throughput by
+  25–38% (+76/+94 PPO steps in equal GPU time), but neither Privileged arm had
+  a positive point estimate on any of the six direct or fixed-reference
+  comparisons against `full_tuned_lambda095`. Because both pre-registered
+  Validation selection paths require all three replicate direct point estimates
+  to be positive, this configuration was **not** expanded to three seeds;
+  `full_tuned_lambda095` remains the primary control and Fresh Test remains
+  untouched. Single-seed Validation does not constitute formal superiority,
+  non-inferiority or regression confirmation; the small-public matched control
+  and History-privileged Critic remain deferred.
+
 ### PR #74 T4 verification (Privileged schema v1)
 
 Source identity (Git trees, independent of subsequent documentation):
