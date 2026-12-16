@@ -1,8 +1,9 @@
-"""Controlled AAC validation and protocol checks."""
+"""Controlled AAC validation and frozen manifest checks."""
 
 import copy
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch
@@ -10,13 +11,14 @@ from mahjong_bc import TransformerConfig, build_policy, load_policy_checkpoint
 from mahjong_rl import _optimize_runtime, run, training
 from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl.config import TrainConfig
-from mahjong_rl.protocol import PROTOCOL_MANIFEST, protocol_manifest_text
 from mahjong_rl.recovery import Models
 from mahjong_rl.validation import (
     _paired_summary,
     collect_fixed_rollout,
     gradient_quality_diagnostics,
     run_frozen_critic_validation,
+    sha256_json,
+    training_seed_interval,
     validate_compile_execution,
 )
 
@@ -26,18 +28,31 @@ SMALL_V2 = TransformerConfig(
 CRITIC = dict(critic_d_model=32, critic_layers=1, critic_heads=4, critic_ffn_hidden=64)
 
 
-def test_protocol_audit_does_not_require_a_training_gpu(monkeypatch):
+def test_frozen_aac_control_and_seed_audit(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts"))
+    import validate_aac
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    generated = protocol_manifest_text()
-    assert PROTOCOL_MANIFEST.read_text(encoding="utf-8") == generated
-    manifest = json.loads(generated)
+    monkeypatch.delenv("MAHJONG_REPO_ROOT", raising=False)
+    path = validate_aac.REPO_ROOT / validate_aac.AAC_MANIFEST
+    manifest = json.loads(path.read_text(encoding="utf-8"))
     control = manifest["controls"]["full_tuned_primary_control"]
+    settings = validate_aac._full_tuned_settings()
+    assert sha256_json(settings.to_dict()) == control["resolved_config_sha256"]
     legacy = manifest["controls"]["baseline_v3_legacy"]
     assert control["budget"]["ppo_games"] == legacy["budget"]["ppo_games"]
     for arm in manifest["ablation"]["arms"].values():
         assert arm["resolved_config"] == (
             control["resolved_config"] | arm["overrides_from_full_tuned"]
         )
+
+    audit = manifest["evaluation"]["training_seed_design"]["seed_audit"]
+    iterations = settings.warmup_iterations + settings.ppo_iterations
+    for replicate in audit["new_replicate_intervals"]:
+        assert training_seed_interval(
+            start=replicate["train_seed_start"],
+            games=settings.games_per_iteration * iterations,
+        ) == replicate["interval"]
 
 
 def test_paired_uncertainty_clusters_seats_by_game():

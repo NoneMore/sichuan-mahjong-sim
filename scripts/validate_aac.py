@@ -17,19 +17,34 @@ from mahjong_bc.config import model_config_from_dict
 
 from mahjong_rl import run
 from mahjong_rl._optimize_runtime import can_use_inductor
-from mahjong_rl.config import TrainConfig, training_device
+from mahjong_rl.config import TrainConfig, TrainSettings, training_device
+from mahjong_rl.distill_collect import scan_split_seeds
 from mahjong_rl.profiling import ProfileOptions
-from mahjong_rl.protocol import full_tuned_settings
 from mahjong_rl.recovery import read_checkpoint, read_commit, validate_encoding_config
 from mahjong_rl.validation import (
     collect_fixed_rollout,
     run_frozen_critic_validation,
-    scan_split_seeds,
     validate_compile_execution,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_P0 = REPO_ROOT / "artifacts" / "rl-baseline-v3" / "models" / "p0.pt"
+AAC_MANIFEST = Path("rl/reference/aac-validation-protocol/manifest.json")
+BUNDLE = REPO_ROOT / "artifacts" / "rl-baseline-v3"
+DEFAULT_P0 = BUNDLE / "models" / "p0.pt"
+
+
+def _full_tuned_settings() -> TrainSettings:
+    cwd = Path.cwd()
+    roots = [cwd, *cwd.parents, REPO_ROOT]
+    if configured := os.environ.get("MAHJONG_REPO_ROOT"):
+        roots.insert(0, Path(configured))
+    for root in roots:
+        path = root / AAC_MANIFEST
+        if path.is_file():
+            break
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    control = manifest["controls"]["full_tuned_primary_control"]
+    return TrainSettings.from_dict(control["resolved_config"])
 
 
 def _report(result: dict, out: Path | None) -> int:
@@ -61,10 +76,9 @@ def command_stack(args: argparse.Namespace) -> int:
         "actor_gradient_probe_interval": 1,
     }
     overrides.update(_load_overrides(args.config))
-    settings = full_tuned_settings()
-    bundle = REPO_ROOT / "artifacts" / "rl-baseline-v3"
+    settings = _full_tuned_settings()
     overrides.setdefault(
-        "frozen_opponents", [str(bundle / name) for name in settings.frozen_opponents]
+        "frozen_opponents", [str(BUNDLE / name) for name in settings.frozen_opponents]
     )
     config = TrainConfig.from_dict(settings.with_overrides(overrides).to_dict())
     for name in ("amp", "cuda_graphs", "packed_attention", "torch_compile"):
@@ -131,7 +145,7 @@ def command_stack(args: argparse.Namespace) -> int:
         if any(mahjong_eval.seed_split(seed) != "validation" for seed in seeds):
             raise ValueError("Arena validation seeds must belong to the validation split")
     else:
-        seeds = scan_split_seeds("validation", start=0, count=args.arena_deals)
+        seeds, _ = scan_split_seeds("validation", 0, args.arena_deals)
     env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     arena_cmd = [
         sys.executable,
@@ -206,7 +220,7 @@ def command_frozen(args: argparse.Namespace) -> int:
             patch.setdefault(name, {}).setdefault("fused", False)
     if args.disable_compile:
         patch["torch_compile"] = False
-    settings = full_tuned_settings().with_overrides(patch)
+    settings = _full_tuned_settings().with_overrides(patch)
     base = TrainConfig.from_dict(settings.to_dict())
     specs = {
         "full_tuned": {"critic_architecture": "full"},
@@ -265,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
     init.add_argument("--checkpoint", type=Path)
     init.add_argument("--model-config", type=Path)
     stack.add_argument("--work-dir", type=Path, required=True)
-    stack.add_argument("--config", type=Path, help="JSON overrides on the protocol control")
+    stack.add_argument("--config", type=Path, help="JSON overrides on Full-tuned")
     stack.add_argument("--arena-deals", type=int, default=1)
     stack.add_argument("--arena-seeds", help="comma-separated validation seeds")
     stack.add_argument("--out", type=Path)
@@ -274,7 +288,7 @@ def main(argv: list[str] | None = None) -> int:
         "frozen", help="train only Critics on a frozen Actor and run paired diagnostics"
     )
     frozen.add_argument("--checkpoint", type=Path, default=DEFAULT_P0)
-    frozen.add_argument("--config", type=Path, help="JSON overrides on the protocol control")
+    frozen.add_argument("--config", type=Path, help="JSON overrides on Full-tuned")
     frozen.add_argument("--variants", type=Path, help="JSON variant overrides")
     frozen.add_argument("--device", help="override training device")
     frozen.add_argument("--disable-compile", action="store_true")

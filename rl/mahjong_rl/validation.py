@@ -32,7 +32,7 @@ from ._cuda_graphs import CUDAGraphV2Runner
 from ._optimize_batches import OptimizeBatches
 from ._optimize_runtime import OptimizeRuntime
 from .config import U64_MAX, TrainConfig
-from .distill_collect import scan_split_seeds as _scan_split_seeds
+from .distill_collect import scan_split_seeds
 from .planning import LEARNER, PlannedGame
 from .recovery import Models
 from .rollout import LearnerSelector, Rollout, collect
@@ -46,17 +46,11 @@ def sha256_json(value: Any) -> str:
     ).hexdigest()
 
 
-def scan_split_seeds(split: str, *, start: int, count: int) -> list[int]:
-    """Return the first ``count`` native split seeds at or after ``start``."""
-    seeds, _ = _scan_split_seeds(split, start, count)
-    return list(seeds)
-
-
 def training_seed_interval(
     *, start: int, games: int, split: str = "train"
 ) -> dict[str, Any]:
     """Audit the native seeds consumed by ``games`` games from ``start``."""
-    seeds = scan_split_seeds(split, start=start, count=games)
+    seeds, _ = scan_split_seeds(split, start, games)
     return {
         "split": split,
         "start": start,
@@ -66,13 +60,6 @@ def training_seed_interval(
         "end_exclusive": seeds[-1] + 1,
         "seeds_sha256": seeds_sha256(seeds),
     }
-
-
-def intervals_overlap(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
-    return not (
-        first["last_seed"] < second["first_seed"]
-        or second["last_seed"] < first["first_seed"]
-    )
 
 
 def validate_compile_execution(
@@ -130,7 +117,7 @@ def collect_fixed_rollout(
     """Collect 4N games; disjoint deal cohorts also need distinct action streams."""
     if split not in ("train", "validation"):
         raise ValueError("frozen studies must not use Test deals")
-    seeds = scan_split_seeds(split, start=seed_start, count=games)
+    seeds, _ = scan_split_seeds(split, seed_start, games)
     if sampling_seed is None:
         sampling_seed = (config.run_seed + seeds[0] + version) & U64_MAX
     plan = [
