@@ -13,7 +13,8 @@ along the 9 ranks of each suit (conditioned on each seat's public missing suit)
 and fused residually onto the aligned 27 tile tokens and 4 player tokens
 together with passed-Hu locks and completed exchange triples. It has no history
 sequence or candidate scorer. The Actor, player-visible encoding and Actor-only
-policy export are unchanged.
+policy export are unchanged. The default two layers allow token-to-token
+attention before the final layer updates only the global token.
 
 The [training observer](../online/README.md) supplies a separate pre-action
 snapshot only for accepted, non-forced learner decisions. It contains
@@ -105,7 +106,7 @@ Actor studies and the pre-registered PPO ablations.
   `c9051c7`. The rerun below covers those checks and the final protocol,
   shared seed scanner and single-run report compatibility changes.
 
-### PR #74 T4 verification
+### PR #74 T4 verification (Privileged schema v1)
 
 Source identity (Git trees, independent of subsequent documentation):
 `rl` `e44338e1f1e9f7d9eae5c2023feace38b89a466c`,

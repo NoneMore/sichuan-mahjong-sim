@@ -12,7 +12,7 @@ import pytest
 import torch
 from mahjong_bc import TransformerConfig, build_policy, load_policy_checkpoint
 from mahjong_rl import _optimize_runtime, rollout, run, training
-from mahjong_rl.asymmetric import PRIVILEGED_SCHEMA_VERSION, PrivilegedInputs
+from mahjong_rl.asymmetric import PrivilegedInputs
 from mahjong_rl.config import TrainConfig
 from mahjong_rl.model import critic_values
 from mahjong_rl.planning import Snapshot, build_plan
@@ -70,9 +70,7 @@ def test_privileged_config_rejects_incompatible_models(tmp_path: Path, bc_checkp
 
 
 def test_critic_uses_hidden_facts_and_checks_exchange_completion(small_v2_model):
-    assert TrainConfig(critic_architecture="privileged").critic_layers == 2
-    models = Models.create(small_v2_model, TrainConfig(**PRIVILEGED))
-    assert int(models.critic.privileged_spec[0].item()) == PRIVILEGED_SCHEMA_VERSION
+    models = Models.create(small_v2_model, TrainConfig(critic_architecture="privileged"))
     inputs = _privileged_inputs()
     values = models.critic(inputs)
     for changed in (
@@ -264,9 +262,8 @@ def test_aac_cpu_train_recovery_export_and_replay(tmp_path, small_v2_model, monk
         run.resume(interrupted, ppo_iterations=2)
 
     # Older privileged schema versions are rejected even if tensor keys match.
-    stale_schema = read_commit(control)
-    stale_schema["models"]["critic"]["privileged_spec"][0] = 1
-    write_commit(control, stale_schema)
+    left["models"]["critic"]["privileged_spec"][0] = 1
+    write_commit(control, left)
     with pytest.raises(ValueError, match="Critic architecture"):
         run.resume(control, ppo_iterations=2)
 

@@ -10,10 +10,12 @@ import torch.nn.functional as F
 from mahjong_bc.config import TransformerConfig
 from mahjong_bc.encoding_v2 import (
     GLOBAL_FEATURE_WIDTH,
+    MAX_CONCEALED_TILES,
     MAX_TILE_COPIES,
     PLAYER_FEATURE_WIDTH,
     PLAYER_FIELDS,
     PLAYER_TOKEN_COUNT,
+    RANK_COUNT,
     TILE_FEATURE_WIDTH,
     TILE_TOKEN_COUNT,
 )
@@ -29,10 +31,7 @@ from mahjong_bc.transformer import (
 )
 from torch import Tensor, nn
 
-_MISSING_SUIT_COL = PLAYER_FIELDS["missing_suit"]
-_SUIT_COUNT = 3
-_RANK_COUNT = 9
-_MAX_HAND_TILES = 14.0
+_SUIT_COUNT = TILE_TOKEN_COUNT // RANK_COUNT
 _PRIVILEGED_RESIDUAL_INIT_SCALE = 0.05
 PRIVILEGED_SCHEMA_VERSION = 2
 
@@ -80,16 +79,7 @@ class PrivilegedInputs:
 
 
 class PrivilegedCritic(nn.Module):
-    """Lightweight 32-token value network with per-tile aligned privileged fusion.
-
-    Public Encoding v2 static tokens (1 global, 4 players, 27 tiles) are reused
-    without changing the Actor. Concealed hands are processed by a lightweight
-    suit-and-seat-shared 1D ConvNet along the 9 ranks of each suit (conditioned
-    on each seat's public missing suit) and fused directly onto the matching 27
-    tile tokens and 4 player tokens alongside passed-Hu locks and completed
-    exchanges. No history sequence, candidate scoring, or packed execution is
-    involved.
-    """
+    """Fuse hidden facts into the public player and tile tokens, without history."""
 
     _suit_ids: Tensor
     _tile_ids: Tensor
@@ -124,7 +114,7 @@ class PrivilegedCritic(nn.Module):
         )
         self.register_buffer(
             "_suit_ids",
-            torch.arange(_SUIT_COUNT, dtype=torch.long),
+            torch.arange(_SUIT_COUNT, dtype=torch.uint8),
             persistent=False,
         )
         self.register_buffer(
@@ -133,7 +123,6 @@ class PrivilegedCritic(nn.Module):
             persistent=False,
         )
         d_sem = max(8, d_model // 4)
-        self.d_sem = d_sem
         c_mid = max(16, d_sem)
         self.embeddings = SharedDomainEmbeddings(d_sem)
         self.token_type_emb = nn.Embedding(3, d_model)
@@ -142,21 +131,14 @@ class PrivilegedCritic(nn.Module):
         self.global_encoder = _GlobalTokenEncoder(d_sem, d_model)
 
         self.count_emb = nn.Embedding(MAX_TILE_COPIES + 1, d_sem)
-        # Weight-shared across all 4 seats x 3 suits along the 9 ranks.
-        # Input channels: discrete count embedding + scaled count + seat missing-suit flag.
         self.suit_conv1 = nn.Conv1d(d_sem + 2, c_mid, kernel_size=3, padding=1)
         self.suit_conv2 = nn.Conv1d(c_mid, c_mid, kernel_size=3, padding=1)
         self.tile_seat_proj = nn.Linear(c_mid + d_sem, d_sem)
 
-        # Per-tile residual: seat-aggregated local hand shape + 4 scaled seat
-        # counts + total concealed copies + 4 per-tile exchange counts.
-        tile_priv_dim = d_sem + PLAYER_TOKEN_COUNT + 1 + PLAYER_TOKEN_COUNT
+        tile_priv_dim = d_sem + 2 * PLAYER_TOKEN_COUNT + 1
         self.tile_priv_proj = nn.Linear(tile_priv_dim, d_model)
 
-        # Per-player residual: 3 suit totals + missing-suit tile total +
-        # 4 count multiplicities (1/2/3/4) + pass lock + exchange flag +
-        # exchange tile embedding + mean/max pooled hand-shape conv features.
-        player_priv_dim = _SUIT_COUNT + 1 + 4 + 2 + d_sem + 2 * c_mid
+        player_priv_dim = _SUIT_COUNT + 1 + MAX_TILE_COPIES + 2 + d_sem + 2 * c_mid
         self.player_priv_proj = nn.Linear(player_priv_dim, d_model)
 
         self.layers = nn.ModuleList(
@@ -165,14 +147,56 @@ class PrivilegedCritic(nn.Module):
         self.final_norm = RMSNorm(d_model, eps=norm_eps)
         self.value_head = MahjongValueHead(config)
         _init_transformer_module(self, residual_scale=1.0 / math.sqrt(2 * layers))
-        # Start privileged residuals at small scale so early warmup fits clean
-        # public tokens without random hidden-hand noise while keeping step-1
-        # gradients active into the conv/embedding branch.
+        # Keep public features dominant initially without cutting off hidden gradients.
         with torch.no_grad():
-            self.tile_priv_proj.weight.mul_(_PRIVILEGED_RESIDUAL_INIT_SCALE)
-            nn.init.zeros_(self.tile_priv_proj.bias)
-            self.player_priv_proj.weight.mul_(_PRIVILEGED_RESIDUAL_INIT_SCALE)
-            nn.init.zeros_(self.player_priv_proj.bias)
+            for projection in (self.tile_priv_proj, self.player_priv_proj):
+                projection.weight.mul_(_PRIVILEGED_RESIDUAL_INIT_SCALE)
+
+    def _hand_shape(self, counts: Tensor, scaled: Tensor, missing: Tensor) -> Tensor:
+        # Tile IDs are suit-major. Fold seats and suits into the batch so
+        # convolution never crosses a suit boundary, then restore tile order.
+        embedded = self.count_emb(counts.long()).to(scaled.dtype)
+        copies = scaled.reshape(-1, RANK_COUNT, 1)
+        flags = missing.reshape(-1, 1, 1).expand_as(copies)
+        suits = embedded.reshape(-1, RANK_COUNT, embedded.size(-1))
+        conv_input = torch.cat((suits, copies, flags), dim=-1).transpose(1, 2)
+        hidden = F.silu(self.suit_conv1(conv_input))
+        shape = F.silu(self.suit_conv2(hidden))
+        return shape.transpose(1, 2).reshape(*counts.shape, shape.size(1))
+
+    def _tile_residual(self, shape: Tensor, scaled: Tensor, exchanges: Tensor) -> Tensor:
+        seats = self.embeddings.seat.weight[:PLAYER_TOKEN_COUNT].to(scaled.dtype)
+        by_tile = shape.transpose(1, 2)
+        seats = seats.expand(*by_tile.shape[:3], -1)
+        local = F.silu(self.tile_seat_proj(torch.cat((by_tile, seats), dim=-1))).sum(2)
+
+        # The unfinished sentinel is outside _tile_ids; repeated tiles count separately.
+        exchanged = (exchanges.unsqueeze(-1) == self._tile_ids).sum(dim=2)
+        exchanged = exchanged.transpose(1, 2).to(scaled.dtype) * (1.0 / exchanges.size(-1))
+        copies = scaled.transpose(1, 2)
+        total = copies.sum(dim=-1, keepdim=True)
+        return self.tile_priv_proj(torch.cat((local, copies, total, exchanged), dim=-1))
+
+    def _player_residual(
+        self, inputs: PrivilegedInputs, shape: Tensor, missing: Tensor
+    ) -> Tensor:
+        dtype = missing.dtype
+        counts = inputs.hand_counts
+        suits = counts.unflatten(-1, (_SUIT_COUNT, RANK_COUNT))
+        totals = suits.sum(dim=-1).to(dtype) * (1.0 / MAX_CONCEALED_TILES)
+        missing_total = (totals * missing).sum(dim=-1, keepdim=True)
+        multiplicities = torch.stack(
+            [(counts == k).sum(dim=-1) for k in range(1, MAX_TILE_COPIES + 1)], dim=-1
+        ).to(dtype) * (1.0 / MAX_CONCEALED_TILES)
+
+        locks = inputs.pass_locks.to(dtype).unsqueeze(-1)
+        complete = inputs.exchange_complete.to(dtype)[:, None, None].expand_as(locks)
+        exchanged = self.embeddings.tile(inputs.exchanges.long()).to(dtype).sum(-2)
+        features = (
+            totals, missing_total, multiplicities, locks, complete, exchanged * complete,
+            shape.mean(dim=2), shape.amax(dim=2),
+        )
+        return self.player_priv_proj(torch.cat(features, dim=-1))
 
     def forward(self, inputs: PrivilegedInputs, *, validate: bool = True) -> Tensor:
         if validate:
@@ -188,82 +212,13 @@ class PrivilegedCritic(nn.Module):
         tile_tok = self.tile_encoder(inputs.tiles, self.embeddings)
         dtype = global_tok.dtype
 
-        hc_long = inputs.hand_counts.long()
-        hc_f = inputs.hand_counts.to(dtype) * (1.0 / float(MAX_TILE_COPIES))
-        count_e = self.count_emb(hc_long).to(dtype)
-
-        missing_suit = inputs.players[:, :, _MISSING_SUIT_COL].long()
-        is_missing_suit = (missing_suit.unsqueeze(-1) == self._suit_ids).to(dtype)
-
-        # Shared suit-rank 1D convolutions over (B * 4 * 3, C, 9).
-        ce_sr = count_e.view(batch * PLAYER_TOKEN_COUNT * _SUIT_COUNT, _RANK_COUNT, self.d_sem)
-        cf_sr = hc_f.view(batch * PLAYER_TOKEN_COUNT * _SUIT_COUNT, _RANK_COUNT, 1)
-        ms_sr = is_missing_suit.view(
-            batch * PLAYER_TOKEN_COUNT * _SUIT_COUNT, 1, 1
-        ).expand(-1, _RANK_COUNT, 1)
-        conv_in = torch.cat((ce_sr, cf_sr, ms_sr), dim=-1).transpose(1, 2)
-        conv_out = F.silu(self.suit_conv2(F.silu(self.suit_conv1(conv_in))))
-        hand_shape = conv_out.transpose(1, 2).reshape(
-            batch, PLAYER_TOKEN_COUNT, TILE_TOKEN_COUNT, -1
-        )
-
-        # Fuse per-seat hand shape, raw counts and exchanges onto the 27 tile tokens.
-        seat_e = self.embeddings.seat.weight[:PLAYER_TOKEN_COUNT].to(dtype)
-        seat_e_tile = seat_e.view(1, 1, PLAYER_TOKEN_COUNT, -1).expand(
-            batch, TILE_TOKEN_COUNT, -1, -1
-        )
-        tile_seat_agg = F.silu(
-            self.tile_seat_proj(
-                torch.cat((hand_shape.transpose(1, 2), seat_e_tile), dim=-1)
-            )
-        ).sum(dim=2)
-
-        ex_complete = inputs.exchange_complete.to(dtype)
-        # Unfinished exchanges use sentinel TILE_TOKEN_COUNT (27), which never
-        # matches _tile_ids (0..26). Also mask explicitly by ex_complete.
-        ex_tile_flags = (
-            (inputs.exchanges.unsqueeze(-1) == self._tile_ids)
-            .sum(dim=2)
-            .to(dtype)
-            .transpose(1, 2)
-            * ex_complete[:, None, None]
-            * (1.0 / 3.0)
-        )
-        hc_t = hc_f.transpose(1, 2)
-        total_concealed = hc_t.sum(dim=-1, keepdim=True)
-        tile_priv = torch.cat(
-            (tile_seat_agg, hc_t, total_concealed, ex_tile_flags), dim=-1
-        )
-        tile_tok = tile_tok + self.tile_priv_proj(tile_priv)
-
-        # Fuse suit counts, missing-suit load, multiplicities, locks, exchanges
-        # and pooled hand shape onto the 4 player tokens.
-        suit_counts = (
-            inputs.hand_counts.view(batch, PLAYER_TOKEN_COUNT, _SUIT_COUNT, _RANK_COUNT)
-            .sum(dim=-1)
-            .to(dtype)
-            * (1.0 / _MAX_HAND_TILES)
-        )
-        missing_count = (suit_counts * is_missing_suit).sum(dim=-1, keepdim=True)
-        mults = (
-            torch.stack(
-                [(inputs.hand_counts == k).sum(dim=-1) for k in (1, 2, 3, 4)], dim=-1
-            ).to(dtype)
-            * (1.0 / _MAX_HAND_TILES)
-        )
-        pass_locks = inputs.pass_locks.to(dtype).unsqueeze(-1)
-        ex_flag = ex_complete[:, None, None].expand_as(pass_locks)
-        ex_emb = (
-            self.embeddings.tile(inputs.exchanges.long()).to(dtype).sum(-2) * ex_flag
-        )
-        player_conv = torch.cat(
-            (hand_shape.mean(dim=2), hand_shape.amax(dim=2)), dim=-1
-        )
-        player_priv = torch.cat(
-            (suit_counts, missing_count, mults, pass_locks, ex_flag, ex_emb, player_conv),
-            dim=-1,
-        )
-        player_tok = player_tok + self.player_priv_proj(player_priv)
+        counts = inputs.hand_counts
+        scaled = counts.to(dtype) / MAX_TILE_COPIES
+        missing_suit = inputs.players[:, :, PLAYER_FIELDS["missing_suit"]]
+        missing = (missing_suit.unsqueeze(-1) == self._suit_ids).to(dtype)
+        shape = self._hand_shape(counts, scaled, missing)
+        tile_tok = tile_tok + self._tile_residual(shape, scaled, inputs.exchanges)
+        player_tok = player_tok + self._player_residual(inputs, shape, missing)
 
         type_weights = self.token_type_emb.weight.to(dtype=dtype)
         global_tok = global_tok + type_weights[0]

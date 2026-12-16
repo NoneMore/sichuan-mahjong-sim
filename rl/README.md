@@ -176,7 +176,9 @@ audit, `last_diagnostics`, and a fixed-size `history` anchor referencing
 immutable v3 opponents beginning at P0 and copies of any fixed opponents.
 Resume uses these copies, not the original checkpoint paths. Privileged
 runs also check the Critic input schema and architecture, including changes
-to the attention head count that preserve parameter shapes.
+to the attention head count that preserve parameter shapes. Privileged
+schema v1 runs cannot resume with the v2 Critic; their Actor can still
+be exported as a standalone policy.
 
 With `torch_compile` enabled, committed diagnostics include
 `compile_execution` call-path counts and eager reasons so validation can
