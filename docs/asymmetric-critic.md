@@ -7,9 +7,13 @@ Transformer. It does not establish a new baseline or a playing-strength gain.
 ## Scope and design
 
 The default `full` Critic keeps the original value network. The `privileged`
-Critic uses 36 tokens: the public global, player and tile tokens plus one
-hidden token per seat. It has no history sequence or candidate scorer.
-The Actor, player-visible encoding and Actor-only policy export are unchanged.
+Critic (schema v2) uses 32 fixed tokens (1 global, 4 player, and 27 tile
+tokens). Concealed hands are processed by a seat-and-suit-shared 1D ConvNet
+along the 9 ranks of each suit (conditioned on each seat's public missing suit)
+and fused residually onto the aligned 27 tile tokens and 4 player tokens
+together with passed-Hu locks and completed exchange triples. It has no history
+sequence or candidate scorer. The Actor, player-visible encoding and Actor-only
+policy export are unchanged.
 
 The [training observer](../online/README.md) supplies a separate pre-action
 snapshot only for accepted, non-forced learner decisions. It contains
@@ -34,7 +38,7 @@ Critic dimensions and enables the optional gradient probe:
 {
   "critic_architecture": "privileged",
   "critic_d_model": 64,
-  "critic_layers": 1,
+  "critic_layers": 2,
   "critic_heads": 4,
   "critic_ffn_hidden": 128,
   "actor_gradient_probe_interval": 16

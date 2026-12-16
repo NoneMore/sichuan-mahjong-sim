@@ -45,7 +45,7 @@
           "critic_d_model": 64,
           "critic_ffn_hidden": 128,
           "critic_heads": 4,
-          "critic_layers": 1,
+          "critic_layers": 2,
           "critic_lr_schedule": {
             "end_factor": 1.0,
             "horizon": null,
@@ -147,7 +147,7 @@
           "critic_d_model": 64,
           "critic_ffn_hidden": 128,
           "critic_heads": 4,
-          "critic_layers": 1,
+          "critic_layers": 2,
           "critic_lr_schedule": {
             "end_factor": 1.0,
             "horizon": null,
@@ -249,7 +249,7 @@
           "critic_d_model": 64,
           "critic_ffn_hidden": 128,
           "critic_heads": 4,
-          "critic_layers": 1,
+          "critic_layers": 2,
           "critic_lr_schedule": {
             "end_factor": 1.0,
             "horizon": null,
@@ -351,7 +351,7 @@
           "critic_d_model": 64,
           "critic_ffn_hidden": 128,
           "critic_heads": 4,
-          "critic_layers": 1,
+          "critic_layers": 2,
           "critic_lr_schedule": {
             "end_factor": 1.0,
             "horizon": null,
@@ -549,7 +549,7 @@
         "critic_d_model": 64,
         "critic_ffn_hidden": 128,
         "critic_heads": 4,
-        "critic_layers": 1,
+        "critic_layers": 2,
         "critic_lr_schedule": {
           "end_factor": 1.0,
           "horizon": null,
@@ -606,7 +606,7 @@
         "train_seed_start": 0,
         "warmup_iterations": 8
       },
-      "resolved_config_sha256": "2490111796adae7353a9546d6bec8596e0ac8b0028157a03fe578dcd83aa0c5e",
+      "resolved_config_sha256": "b4566bd5c337df7d156056dc6fc7532735dae1d77ffae4fe21183011886ab59c",
       "source": "rl/reference/baseline-v3/manifest.json#training.config"
     },
     "full_tuned_primary_control": {
@@ -670,7 +670,7 @@
         "critic_d_model": 64,
         "critic_ffn_hidden": 128,
         "critic_heads": 4,
-        "critic_layers": 1,
+        "critic_layers": 2,
         "critic_lr_schedule": {
           "end_factor": 1.0,
           "horizon": null,
@@ -727,7 +727,7 @@
         "train_seed_start": 0,
         "warmup_iterations": 8
       },
-      "resolved_config_sha256": "ddede7f972eed28eb76fa18b218ab55328699b3bdc9d8a22df408369ea146d85",
+      "resolved_config_sha256": "417b2c597d5eb35ff0fcef23536ddb0849461e684242f61b996047d5383c2519",
       "source": "baseline_v3_legacy + documented Critic/budget overrides"
     }
   },

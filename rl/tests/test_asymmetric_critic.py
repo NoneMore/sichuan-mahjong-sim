@@ -12,7 +12,7 @@ import pytest
 import torch
 from mahjong_bc import TransformerConfig, build_policy, load_policy_checkpoint
 from mahjong_rl import _optimize_runtime, rollout, run, training
-from mahjong_rl.asymmetric import PrivilegedInputs
+from mahjong_rl.asymmetric import PRIVILEGED_SCHEMA_VERSION, PrivilegedInputs
 from mahjong_rl.config import TrainConfig
 from mahjong_rl.model import critic_values
 from mahjong_rl.planning import Snapshot, build_plan
@@ -70,15 +70,17 @@ def test_privileged_config_rejects_incompatible_models(tmp_path: Path, bc_checkp
 
 
 def test_critic_uses_hidden_facts_and_checks_exchange_completion(small_v2_model):
+    assert TrainConfig(critic_architecture="privileged").critic_layers == 2
     models = Models.create(small_v2_model, TrainConfig(**PRIVILEGED))
+    assert int(models.critic.privileged_spec[0].item()) == PRIVILEGED_SCHEMA_VERSION
     inputs = _privileged_inputs()
     values = models.critic(inputs)
-    changed = replace(
-        inputs,
-        hand_counts=torch.flip(inputs.hand_counts, dims=[1]),
-        pass_locks=1 - inputs.pass_locks,
-    )
-    assert not torch.allclose(values, models.critic(changed))
+    for changed in (
+        replace(inputs, hand_counts=torch.flip(inputs.hand_counts, dims=[1])),
+        replace(inputs, pass_locks=1 - inputs.pass_locks),
+        replace(inputs, exchanges=(inputs.exchanges + 1) % 27),
+    ):
+        assert not torch.allclose(values, models.critic(changed))
     incomplete = replace(inputs, exchange_complete=torch.zeros_like(inputs.exchange_complete))
     with pytest.raises(ValueError, match="exchange"):
         models.critic(incomplete)
@@ -260,6 +262,13 @@ def test_aac_cpu_train_recovery_export_and_replay(tmp_path, small_v2_model, monk
     write_commit(interrupted, right)
     with pytest.raises(ValueError, match="Critic architecture"):
         run.resume(interrupted, ppo_iterations=2)
+
+    # Older privileged schema versions are rejected even if tensor keys match.
+    stale_schema = read_commit(control)
+    stale_schema["models"]["critic"]["privileged_spec"][0] = 1
+    write_commit(control, stale_schema)
+    with pytest.raises(ValueError, match="Critic architecture"):
+        run.resume(control, ppo_iterations=2)
 
 
 def test_aac_trace_preserves_training_channel(tmp_path):
