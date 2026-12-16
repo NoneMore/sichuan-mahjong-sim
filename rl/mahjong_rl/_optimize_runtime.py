@@ -497,10 +497,7 @@ class OptimizeRuntime:
             if batches.table is not None:
                 inputs = batches.table.gather(pos)[0]
             else:
-                rows = [targets.rows[i] for i in pos.tolist()]
-                _, inputs = self.adapter.collate_steps(
-                    rows, device, include_candidates=True
-                )
+                _, inputs = batches.v1_inputs(pos, include_candidates=True)
                 assert inputs is not None
             selected = targets.indices[pos].to(device)
             with torch.enable_grad():

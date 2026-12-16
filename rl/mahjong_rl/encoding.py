@@ -299,14 +299,39 @@ class V2Adapter:
         self.candidate_batch_capacity = candidate_batch_capacity
 
     def pad_decisions(self, decisions: Sequence[object]) -> DecisionInputsV2:
-        if native_v2_decisions(decisions):
-            histories = [self.window(d.history) for d in decisions]
-            return self._pad_rows(decisions, histories, include_candidates=True)
-        return pad_decision_inputs_v2(
-            decisions,
-            max_history_len=self.max_history_len,
-            history_capacity=self.history_batch_capacity,
-            candidate_capacity=self.candidate_batch_capacity,
+        if not native_v2_decisions(decisions):
+            return pad_decision_inputs_v2(
+                decisions,
+                max_history_len=self.max_history_len,
+                history_capacity=self.history_batch_capacity,
+                candidate_capacity=self.candidate_batch_capacity,
+            )
+        history, history_mask = _pad_steps(
+            [self.window(d.history) for d in decisions],
+            _HISTORY_PAD_NP,
+            self.history_batch_capacity,
+        )
+        candidates, mask = _pad_steps(
+            [d.candidates for d in decisions],
+            _CANDIDATE_PAD_NP,
+            self.candidate_batch_capacity,
+        )
+        return DecisionInputsV2(
+            tiles=torch.from_numpy(np.stack([d.tiles for d in decisions])),
+            players=torch.from_numpy(np.stack([d.players for d in decisions])),
+            player_scores=torch.from_numpy(
+                np.stack([d.player_scores for d in decisions])
+            ),
+            global_features=torch.from_numpy(
+                np.stack([d.global_features for d in decisions])
+            ),
+            history_lengths=torch.tensor(
+                [d.history_len for d in decisions], dtype=torch.int32
+            ),
+            history=history,
+            history_mask=history_mask,
+            candidates=candidates,
+            candidate_mask=mask,
         )
 
     def validate_forced_decision(self, decision: Any) -> None:
@@ -382,64 +407,10 @@ class V2Adapter:
         raw = np.concatenate([step.candidates[:, _V2_ACTION_KIND_COL] for step in steps])
         return _V2_ACTION_KIND_TO_UNIFIED[raw]
 
-    def collate_steps(
-        self,
-        steps: Sequence[SnapshotV2],
-        device: torch.device,
-        *,
-        include_candidates: bool,
-    ) -> tuple[DecisionInputsV2, DecisionInputsV2 | None]:
-        # Replay exactly the histories stored at sampling, without re-windowing.
-        inputs = self._pad_rows(
-            steps, [step.history for step in steps], include_candidates=include_candidates
-        ).to(device)
-        return inputs, inputs if include_candidates else None
-
     def window(self, history: np.ndarray) -> np.ndarray:
         if self.max_history_len is None or len(history) <= self.max_history_len:
             return history
         return history[len(history) - self.max_history_len :]
-
-    def _pad_rows(
-        self,
-        steps: Sequence[SnapshotV2 | mahjong_eval.DecisionV2],
-        histories: list[np.ndarray],
-        *,
-        include_candidates: bool,
-    ) -> DecisionInputsV2:
-        history, history_mask = _pad_steps(
-            histories, _HISTORY_PAD_NP, self.history_batch_capacity
-        )
-        if include_candidates:
-            candidates, mask = _pad_steps(
-                [step.candidates for step in steps],
-                _CANDIDATE_PAD_NP,
-                self.candidate_batch_capacity,
-            )
-        else:
-            # The state-only Critic needs no candidate padding during warmup.
-            candidates = torch.from_numpy(
-                np.stack([step.candidates[:1] for step in steps])
-            )
-            mask = torch.ones((len(steps), 1), dtype=torch.bool)
-
-        return DecisionInputsV2(
-            tiles=torch.from_numpy(np.stack([step.tiles for step in steps])),
-            players=torch.from_numpy(np.stack([step.players for step in steps])),
-            player_scores=torch.from_numpy(
-                np.stack([step.player_scores for step in steps])
-            ),
-            global_features=torch.from_numpy(
-                np.stack([step.global_features for step in steps])
-            ),
-            history_lengths=torch.tensor(
-                [step.history_len for step in steps], dtype=torch.int32
-            ),
-            history=history,
-            history_mask=history_mask,
-            candidates=candidates,
-            candidate_mask=mask,
-        )
 
     def history_length_distribution(
         self, steps: Sequence[SnapshotV2]

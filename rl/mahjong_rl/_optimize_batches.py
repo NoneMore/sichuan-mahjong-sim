@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
+from mahjong_bc.data import DecisionInputs
 from mahjong_bc.encoding_v2 import DecisionInputsV2
 from mahjong_bc.transformer import PackedDecisionInputsV2
 from torch import Tensor
@@ -17,6 +18,8 @@ from .encoding import (
     PrepackedV2Table,
     RolloutStep,
     SnapshotV2,
+    Step,
+    V1Adapter,
     V2Adapter,
 )
 
@@ -83,12 +86,19 @@ class OptimizeBatches:
         )
         self.eval_positions = self.eval_order.split(size)
 
+    def v1_inputs(
+        self, positions: Tensor, *, include_candidates: bool
+    ) -> tuple[Tensor, DecisionInputs | None]:
+        assert isinstance(self._adapter, V1Adapter)
+        steps = cast(tuple[Step, ...], self._rows)
+        rows = [steps[i] for i in positions.tolist()]
+        return self._adapter.collate_steps(
+            rows, self._device, include_candidates=include_candidates
+        )
+
     def valuation_inputs(self, positions: Tensor) -> CriticInputs:
         if self.table is None:
-            rows = [self._rows[i] for i in positions.tolist()]
-            return self._adapter.collate_steps(
-                rows, self._device, include_candidates=False
-            )[0]
+            return self.v1_inputs(positions, include_candidates=False)[0]
         if self._privileged:
             return self.table.gather_privileged(positions)
         return self.gather_inputs(positions, state_only=True)[0]
@@ -118,9 +128,8 @@ class OptimizeBatches:
         reference = None
         if self.table is None:
             indices = positions
-            rows = [self._rows[i] for i in positions.tolist()]
-            critic_inputs, policy_inputs = self._adapter.collate_steps(
-                rows, self._device, include_candidates=self._ppo
+            critic_inputs, policy_inputs = self.v1_inputs(
+                positions, include_candidates=self._ppo
             )
         elif self._privileged and not self._ppo:
             indices = positions.to(self._device, non_blocking=True)

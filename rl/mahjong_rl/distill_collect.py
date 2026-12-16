@@ -124,7 +124,6 @@ def collect_paired_dataset(
     batch_size: int,
     decision_limit: int,
     max_history_len: int | None = None,
-    history_batch_capacity: int | None = None,
     candidate_batch_capacity: int | None = None,
     verify_candidate_alignment: bool = False,
 ) -> CollectedDataset:
@@ -138,11 +137,7 @@ def collect_paired_dataset(
         )
         for seed in seeds
     ]
-    v2_adapter = V2Adapter(
-        max_history_len=max_history_len,
-        history_batch_capacity=history_batch_capacity,
-        candidate_batch_capacity=candidate_batch_capacity,
-    )
+    v2_adapter = V2Adapter(max_history_len=max_history_len)
     selector = TeacherDistillSelector(
         teacher,
         device,
@@ -193,24 +188,6 @@ def collect_paired_dataset(
         history_length_distribution=v2_adapter.history_length_distribution(samples),
         collection_seconds=elapsed,
     )
-
-
-def collate_distill_batch(
-    samples: Sequence[DistillSample],
-    v2_adapter: V2Adapter,
-    device: torch.device,
-) -> tuple[DecisionInputsV2, Tensor, np.ndarray]:
-    """Collate Encoding v2 Student inputs, padded Teacher log-probs, and stage codes."""
-    inputs, _ = v2_adapter.collate_steps(samples, device, include_candidates=True)
-    batch_size = len(samples)
-    cand_width = inputs.candidate_count
-    teacher_logs = np.zeros((batch_size, cand_width), dtype=np.float32)
-    stages = np.empty(batch_size, dtype=np.int64)
-    for row, sample in enumerate(samples):
-        count = sample.candidate_count
-        teacher_logs[row, :count] = sample.teacher_log_probs
-        stages[row] = sample.stage
-    return inputs, torch.from_numpy(teacher_logs).to(device), stages
 
 
 class PrepackedDistillDataset:
