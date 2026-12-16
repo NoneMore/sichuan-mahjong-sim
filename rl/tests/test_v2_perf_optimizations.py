@@ -36,7 +36,6 @@ from mahjong_rl.distill import (
 )
 from mahjong_rl.distill_collect import (
     PrepackedDistillDataset,
-    collate_distill_batch,
     collect_paired_dataset,
 )
 from mahjong_rl.distill_config import DistillConfig
@@ -127,7 +126,7 @@ def test_fast_native_v1_padding_matches_reference_bit_for_bit() -> None:
         V1Adapter(candidate_batch_capacity=0).pad_decisions(decisions[:2])
 
 
-def test_prepacked_distill_dataset_matches_collate_bit_for_bit(
+def test_prepacked_distill_dataset_matches_snapshots_bit_for_bit(
     bc_checkpoint: Path,
 ) -> None:
     teacher = load_policy_checkpoint(bc_checkpoint).model.eval().requires_grad_(False)
@@ -165,20 +164,25 @@ def test_prepacked_distill_dataset_matches_collate_bit_for_bit(
             prepacked = PrepackedDistillDataset(ds.samples, adapter, device)
             for idx_list in (
                 opening_indices[:4],  # All H=0 opening decisions
-                [0, 5, len(ds.samples) - 1, 2],  # Mixed H and C
+                [0, 5, len(ds.samples) - 1, 2, 5],  # Mixed lengths and repeated row
             ):
                 positions = torch.tensor(idx_list, dtype=torch.int64)
                 got_inp, got_tlogs, got_stages = prepacked.batch(positions)
-                ref_inp, ref_tlogs, ref_stages = collate_distill_batch(
-                    [ds.samples[i] for i in idx_list], adapter, device
+                rows = [ds.samples[i] for i in idx_list]
+                ref_inp = pad_decision_inputs_v2(
+                    rows, history_capacity=h_cap, candidate_capacity=c_cap
                 )
                 for f in fields(ref_inp):
                     assert torch.equal(
                         getattr(got_inp, f.name).cpu(),
                         getattr(ref_inp, f.name).cpu(),
                     ), f.name
-                assert torch.equal(got_tlogs.cpu(), ref_tlogs.cpu())
-                assert (got_stages == ref_stages).all()
+                labels = torch.zeros_like(ref_inp.candidate_mask, dtype=torch.float32)
+                labels[ref_inp.candidate_mask] = torch.cat(
+                    [torch.tensor(s.teacher_log_probs) for s in rows]
+                )
+                assert torch.equal(got_tlogs.cpu(), labels)
+                assert got_stages.tolist() == [s.stage for s in rows]
 
 
 @pytest.mark.parametrize("rows", [5, 16, 17, 48, 50])
@@ -574,8 +578,9 @@ def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None
         batches = OptimizeBatches(targets.rows, cfg, ppo=ppo, adapter=opt.adapter)
         batches.bind_targets(targets)
         batch = batches.batch(positions, training=True)
-        expected, _ = opt.adapter.collate_steps(
-            rows, torch.device("cpu"), include_candidates=ppo
+        expected = pad_decision_inputs_v2(
+            rows if ppo else [replace(r, candidates=r.candidates[:1]) for r in rows],
+            candidate_capacity=cfg.candidate_batch_capacity if ppo else None,
         )
         for field in fields(expected):
             assert torch.equal(
@@ -589,6 +594,19 @@ def test_v2_ppo_gathers_shuffled_targets_and_reuses_one_reference_pass() -> None
             assert torch.equal(batch.policy.advantages, targets.advantages[positions])
         else:
             assert batch.policy is None
+
+    # Packed positions restart in the stored window, not in the original history.
+    table = PrepackedV2Table(targets.rows, V2Adapter(), torch.device("cpu"))
+    packed, _, _ = table.gather_packed(positions)
+    expected = pad_decision_inputs_v2(rows)
+    assert any(r.history_len > len(r.history) for r in rows)
+    assert torch.equal(packed.history_lengths, expected.history_lengths)
+    assert torch.equal(packed.history, expected.history[expected.history_mask])
+    assert torch.equal(packed.candidates, expected.candidates[expected.candidate_mask])
+    assert torch.equal(packed.candidate_mask, expected.candidate_mask)
+    offsets = [torch.arange(len(r.history)) for r in rows]
+    assert torch.equal(packed.history_pos, torch.cat(offsets))
+    assert torch.equal(packed.history_recency, torch.cat([p.flip(0) for p in offsets]))
 
     reference_rows = 0
 

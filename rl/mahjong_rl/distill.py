@@ -33,6 +33,7 @@ from mahjong_bc.constants import (
     ROLE_POLICY,
     SPLIT_ALGORITHM,
 )
+from mahjong_bc.encoding_v2 import DecisionInputsV2
 from mahjong_bc.policy import PolicyModel, build_policy
 from mahjong_bc.transformer import MahjongTransformerPolicy
 from mahjong_eval import arena
@@ -48,7 +49,7 @@ from .distill_collect import (
     scan_split_seeds,
 )
 from .distill_config import DistillConfig
-from .distill_loss import aggregate_distill_metrics, masked_kl_terms
+from .distill_loss import DistillationTerms, aggregate_distill_metrics, masked_kl_terms
 from .encoding import V2Adapter, shuffled_minibatches
 from .model import FiniteChecks, amp_context, make_optimizer
 from .profiling import gpu_memory_snapshot
@@ -214,6 +215,27 @@ def _scheduled_lr(optimizer: torch.optim.AdamW, lr: float) -> Iterator[None]:
         group["lr"] = base_lr
 
 
+def _distill_step(
+    student: MahjongTransformerPolicy,
+    optimizer: torch.optim.AdamW,
+    inputs: DecisionInputsV2,
+    teacher_logs: torch.Tensor,
+    max_grad_norm: float,
+    scaler: torch.amp.GradScaler | None,
+) -> tuple[DistillationTerms, torch.Tensor]:
+    checks = FiniteChecks()
+    amp = scaler is not None and scaler.is_enabled()
+    with amp_context(inputs.tiles.device, amp):
+        logits = student(inputs, validate=False)
+    terms = masked_kl_terms(
+        logits.float(), teacher_logs, inputs.candidate_mask, checks=checks, validate=False
+    )
+    norm = update(
+        student, optimizer, terms.kl.mean(), max_grad_norm, checks=checks, scaler=scaler
+    )
+    return terms, norm
+
+
 def train_distill_epochs(
     student: MahjongTransformerPolicy,
     optimizer: torch.optim.AdamW,
@@ -232,7 +254,6 @@ def train_distill_epochs(
     """Train Student on collected paired samples via masked KL divergence."""
     batches = []
     grad_norm_tensors: list[torch.Tensor] = []
-    amp = scaler is not None and scaler.is_enabled()
     prepacked = PrepackedDistillDataset(samples, v2_adapter, device)
     history_lengths = (
         prepacked.history_counts.tolist() if length_bucketing else None
@@ -249,24 +270,8 @@ def train_distill_epochs(
                 history_lengths=history_lengths,
             ):
                 inputs, teacher_logs, stages = prepacked.batch(positions)
-                checks = FiniteChecks()
-                with amp_context(device, amp):
-                    logits = student(inputs, validate=False)
-                terms = masked_kl_terms(
-                    logits.float(),
-                    teacher_logs,
-                    inputs.candidate_mask,
-                    checks=checks,
-                    validate=False,
-                )
-                loss = terms.kl.mean()
-                grad_norm = update(
-                    student,
-                    optimizer,
-                    loss,
-                    max_grad_norm,
-                    checks=checks,
-                    scaler=scaler,
+                terms, grad_norm = _distill_step(
+                    student, optimizer, inputs, teacher_logs, max_grad_norm, scaler
                 )
                 grad_norm_tensors.append(grad_norm)
                 batches.append((torch.stack(terms).detach(), stages))
@@ -422,7 +427,6 @@ def _collect_dataset(
             batch_size=config.batch_size,
             decision_limit=config.decision_limit,
             max_history_len=config.max_history_len,
-            history_batch_capacity=config.history_batch_capacity,
             candidate_batch_capacity=config.candidate_batch_capacity,
             verify_candidate_alignment=config.verify_candidate_alignment,
         )

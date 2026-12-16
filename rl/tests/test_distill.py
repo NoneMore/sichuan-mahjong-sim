@@ -33,7 +33,7 @@ from mahjong_rl.distill import (
     train_distill_epochs,
 )
 from mahjong_rl.distill_collect import (
-    collate_distill_batch,
+    PrepackedDistillDataset,
     collect_paired_dataset,
 )
 from mahjong_rl.distill_config import DistillConfig
@@ -201,8 +201,14 @@ def test_transformer_kl_and_gradients_invariant_to_history_and_candidate_padding
     adapter_tight = V2Adapter()
     adapter_padded = V2Adapter(history_batch_capacity=256, candidate_batch_capacity=64)
 
-    inputs_a, t_logs_a, _ = collate_distill_batch(batch, adapter_tight, torch.device("cpu"))
-    inputs_b, t_logs_b, _ = collate_distill_batch(batch, adapter_padded, torch.device("cpu"))
+    device = torch.device("cpu")
+    positions = torch.arange(len(batch))
+    inputs_a, t_logs_a, _ = PrepackedDistillDataset(batch, adapter_tight, device).batch(
+        positions
+    )
+    inputs_b, t_logs_b, _ = PrepackedDistillDataset(batch, adapter_padded, device).batch(
+        positions
+    )
     assert inputs_b.history_capacity >= 256
     assert inputs_b.candidate_count >= 64
 
