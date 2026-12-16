@@ -114,8 +114,9 @@ inconclusive. Verify a local bundle with
 ### Experimental Critic validation
 
 For new full-history Transformer PPO experiments, start from the Full-tuned
-control configuration in the AAC manifest rather than the historical
-Baseline v3 training settings.
+control rather than the historical Baseline v3 training settings. Both validation
+commands read `controls.full_tuned_primary_control.resolved_config` directly
+from the frozen manifest before applying overrides.
 
 The [AAC manifest](reference/aac-validation-protocol/manifest.json) fixes
 controls, budgets, cohorts and gates. Full-tuned λ=0.95 remains the control,
@@ -132,7 +133,6 @@ group every N PPO updates. Compare equal group and row counts, not minibatch
 norm variances. See the [original validation methods](https://github.com/NoneMore/sichuan-mahjong-sim/blob/cc9e11fa1e7804afbe9261f80cd4dc8f83678cbe/docs/aac-validation-protocol.md).
 
 ```sh
-python scripts/aac_protocol.py --check
 python scripts/validate_aac.py stack --checkpoint artifacts/rl-baseline-v3/models/p0.pt --work-dir runs/aac-stack
 python scripts/validate_aac.py frozen --checkpoint artifacts/rl-baseline-v3/models/p0.pt --out runs/aac-frozen.json
 ```
