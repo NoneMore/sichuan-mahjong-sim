@@ -55,6 +55,7 @@ class Targets:
     advantages: Tensor
     returns: Tensor
     mc: Tensor
+    raw_advantages: Tensor
 
 
 def rollout_rows(
@@ -96,14 +97,17 @@ def prepare_targets(
         advantages.extend(a)
         returns.extend(r)
         mc.extend(m)
+    raw_advantages = torch.tensor(advantages, dtype=torch.float64)
     targets = Targets(
         rows,
         torch.tensor([step.behavior.index for step in rows], dtype=torch.int64),
         torch.tensor([step.behavior.log_prob for step in rows], dtype=torch.float32),
-        normalize(torch.tensor(advantages, dtype=torch.float64)).float(),
+        normalize(raw_advantages).float(),
         torch.tensor(returns, dtype=torch.float32),
         torch.tensor(mc, dtype=torch.float32),
+        raw_advantages,
     )
+    # normalize already checked the raw float64 advantages.
     for name in ("old_logs", "advantages", "returns", "mc"):
         require_finite(getattr(targets, name), name)
     return targets
@@ -316,13 +320,21 @@ def _update_metrics(
 
 
 def gradient_probe_positions(
-    rows: tuple[RolloutStep, ...], *, seed: int, max_rows: int
+    rows: tuple[RolloutStep, ...],
+    *,
+    seed: int,
+    max_rows: int | None,
+    groups: int = 4,
 ) -> list[Tensor]:
     """Sample equal row counts from disjoint games without consuming training RNG."""
+    if groups < 2:
+        raise ValueError("gradient probe requires at least two groups")
+    if max_rows is not None and max_rows < 1:
+        raise ValueError("gradient probe row cap must be positive")
     by_game = defaultdict(list)
     for index, step in enumerate(rows):
         by_game[step.behavior.key[0]].append(index)
-    groups = min(4, len(by_game))
+    groups = min(groups, len(by_game))
     if groups < 2:
         return []
     rng = random.Random(seed)
@@ -331,7 +343,8 @@ def gradient_probe_positions(
     pools = [[] for _ in range(groups)]
     for i, game in enumerate(games):
         pools[i % groups].extend(game)
-    size = min(max_rows, *(len(pool) for pool in pools))
+    limit = min(len(pool) for pool in pools)
+    size = limit if max_rows is None else min(max_rows, limit)
     return [torch.tensor(rng.sample(pool, size)) for pool in pools]
 
 

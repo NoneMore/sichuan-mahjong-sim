@@ -1,0 +1,975 @@
+{
+  "ablation": {
+    "arms": {
+      "full_tuned_lambda095": {
+        "budget": {
+          "games_per_iteration": 512,
+          "ppo_games": 131072,
+          "ppo_iterations": 256,
+          "total_learner_games": 135168,
+          "warmup_games": 4096,
+          "warmup_iterations": 8
+        },
+        "overrides_from_full_tuned": {
+          "critic_architecture": "full",
+          "gae_lambda": 0.95
+        },
+        "resolved_config": {
+          "actor_gradient_probe_interval": 16,
+          "actor_lr_schedule": {
+            "end_factor": 0.2,
+            "horizon": 256,
+            "kind": "cosine"
+          },
+          "actor_max_grad_norm": 0.5,
+          "actor_optimizer": {
+            "amsgrad": false,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 1.2e-05,
+            "maximize": false,
+            "weight_decay": 0.01
+          },
+          "amp": true,
+          "batch_size": 128,
+          "candidate_batch_capacity": null,
+          "clip_epsilon": 0.2,
+          "concurrent_games": 128,
+          "critic_architecture": "full",
+          "critic_d_model": 64,
+          "critic_ffn_hidden": 128,
+          "critic_heads": 4,
+          "critic_layers": 1,
+          "critic_lr_schedule": {
+            "end_factor": 1.0,
+            "horizon": null,
+            "kind": "constant"
+          },
+          "critic_max_grad_norm": 0.5,
+          "critic_optimizer": {
+            "amsgrad": false,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 0.0001,
+            "maximize": false,
+            "weight_decay": 0.05
+          },
+          "cuda_graphs": true,
+          "decision_limit": 10000,
+          "device": "cuda:0",
+          "entropy_coef": 0.0005,
+          "entropy_schedule": {
+            "end_factor": 0.0,
+            "horizon": 96,
+            "kind": "linear"
+          },
+          "epochs": 2,
+          "frozen_opponents": [
+            "models/v1-p704.pt"
+          ],
+          "gae_lambda": 0.95,
+          "games_per_iteration": 512,
+          "history_batch_capacity": null,
+          "history_capacity": 12,
+          "huber_delta": 1.0,
+          "kl_coef": 0.0,
+          "length_bucketing": true,
+          "max_history_len": null,
+          "minibatch_size": 1024,
+          "mode_weights": [
+            55.0,
+            35.0,
+            10.0
+          ],
+          "packed_attention": true,
+          "ppo_iterations": 256,
+          "publication_interval": 4,
+          "run_seed": 7,
+          "teacher_cache_bytes": 27787264,
+          "torch_compile": true,
+          "train_seed_start": 0,
+          "warmup_iterations": 8
+        }
+      },
+      "full_tuned_lambda100": {
+        "budget": {
+          "games_per_iteration": 512,
+          "ppo_games": 131072,
+          "ppo_iterations": 256,
+          "total_learner_games": 135168,
+          "warmup_games": 4096,
+          "warmup_iterations": 8
+        },
+        "overrides_from_full_tuned": {
+          "critic_architecture": "full",
+          "gae_lambda": 1.0
+        },
+        "resolved_config": {
+          "actor_gradient_probe_interval": 16,
+          "actor_lr_schedule": {
+            "end_factor": 0.2,
+            "horizon": 256,
+            "kind": "cosine"
+          },
+          "actor_max_grad_norm": 0.5,
+          "actor_optimizer": {
+            "amsgrad": false,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 1.2e-05,
+            "maximize": false,
+            "weight_decay": 0.01
+          },
+          "amp": true,
+          "batch_size": 128,
+          "candidate_batch_capacity": null,
+          "clip_epsilon": 0.2,
+          "concurrent_games": 128,
+          "critic_architecture": "full",
+          "critic_d_model": 64,
+          "critic_ffn_hidden": 128,
+          "critic_heads": 4,
+          "critic_layers": 1,
+          "critic_lr_schedule": {
+            "end_factor": 1.0,
+            "horizon": null,
+            "kind": "constant"
+          },
+          "critic_max_grad_norm": 0.5,
+          "critic_optimizer": {
+            "amsgrad": false,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 0.0001,
+            "maximize": false,
+            "weight_decay": 0.05
+          },
+          "cuda_graphs": true,
+          "decision_limit": 10000,
+          "device": "cuda:0",
+          "entropy_coef": 0.0005,
+          "entropy_schedule": {
+            "end_factor": 0.0,
+            "horizon": 96,
+            "kind": "linear"
+          },
+          "epochs": 2,
+          "frozen_opponents": [
+            "models/v1-p704.pt"
+          ],
+          "gae_lambda": 1.0,
+          "games_per_iteration": 512,
+          "history_batch_capacity": null,
+          "history_capacity": 12,
+          "huber_delta": 1.0,
+          "kl_coef": 0.0,
+          "length_bucketing": true,
+          "max_history_len": null,
+          "minibatch_size": 1024,
+          "mode_weights": [
+            55.0,
+            35.0,
+            10.0
+          ],
+          "packed_attention": true,
+          "ppo_iterations": 256,
+          "publication_interval": 4,
+          "run_seed": 7,
+          "teacher_cache_bytes": 27787264,
+          "torch_compile": true,
+          "train_seed_start": 0,
+          "warmup_iterations": 8
+        }
+      },
+      "privileged_lambda095": {
+        "budget": {
+          "games_per_iteration": 512,
+          "ppo_games": 131072,
+          "ppo_iterations": 256,
+          "total_learner_games": 135168,
+          "warmup_games": 4096,
+          "warmup_iterations": 8
+        },
+        "overrides_from_full_tuned": {
+          "critic_architecture": "privileged",
+          "gae_lambda": 0.95
+        },
+        "resolved_config": {
+          "actor_gradient_probe_interval": 16,
+          "actor_lr_schedule": {
+            "end_factor": 0.2,
+            "horizon": 256,
+            "kind": "cosine"
+          },
+          "actor_max_grad_norm": 0.5,
+          "actor_optimizer": {
+            "amsgrad": false,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 1.2e-05,
+            "maximize": false,
+            "weight_decay": 0.01
+          },
+          "amp": true,
+          "batch_size": 128,
+          "candidate_batch_capacity": null,
+          "clip_epsilon": 0.2,
+          "concurrent_games": 128,
+          "critic_architecture": "privileged",
+          "critic_d_model": 64,
+          "critic_ffn_hidden": 128,
+          "critic_heads": 4,
+          "critic_layers": 1,
+          "critic_lr_schedule": {
+            "end_factor": 1.0,
+            "horizon": null,
+            "kind": "constant"
+          },
+          "critic_max_grad_norm": 0.5,
+          "critic_optimizer": {
+            "amsgrad": false,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 0.0001,
+            "maximize": false,
+            "weight_decay": 0.05
+          },
+          "cuda_graphs": true,
+          "decision_limit": 10000,
+          "device": "cuda:0",
+          "entropy_coef": 0.0005,
+          "entropy_schedule": {
+            "end_factor": 0.0,
+            "horizon": 96,
+            "kind": "linear"
+          },
+          "epochs": 2,
+          "frozen_opponents": [
+            "models/v1-p704.pt"
+          ],
+          "gae_lambda": 0.95,
+          "games_per_iteration": 512,
+          "history_batch_capacity": null,
+          "history_capacity": 12,
+          "huber_delta": 1.0,
+          "kl_coef": 0.0,
+          "length_bucketing": true,
+          "max_history_len": null,
+          "minibatch_size": 1024,
+          "mode_weights": [
+            55.0,
+            35.0,
+            10.0
+          ],
+          "packed_attention": true,
+          "ppo_iterations": 256,
+          "publication_interval": 4,
+          "run_seed": 7,
+          "teacher_cache_bytes": 27787264,
+          "torch_compile": true,
+          "train_seed_start": 0,
+          "warmup_iterations": 8
+        }
+      },
+      "privileged_lambda100": {
+        "budget": {
+          "games_per_iteration": 512,
+          "ppo_games": 131072,
+          "ppo_iterations": 256,
+          "total_learner_games": 135168,
+          "warmup_games": 4096,
+          "warmup_iterations": 8
+        },
+        "overrides_from_full_tuned": {
+          "critic_architecture": "privileged",
+          "gae_lambda": 1.0
+        },
+        "resolved_config": {
+          "actor_gradient_probe_interval": 16,
+          "actor_lr_schedule": {
+            "end_factor": 0.2,
+            "horizon": 256,
+            "kind": "cosine"
+          },
+          "actor_max_grad_norm": 0.5,
+          "actor_optimizer": {
+            "amsgrad": false,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 1.2e-05,
+            "maximize": false,
+            "weight_decay": 0.01
+          },
+          "amp": true,
+          "batch_size": 128,
+          "candidate_batch_capacity": null,
+          "clip_epsilon": 0.2,
+          "concurrent_games": 128,
+          "critic_architecture": "privileged",
+          "critic_d_model": 64,
+          "critic_ffn_hidden": 128,
+          "critic_heads": 4,
+          "critic_layers": 1,
+          "critic_lr_schedule": {
+            "end_factor": 1.0,
+            "horizon": null,
+            "kind": "constant"
+          },
+          "critic_max_grad_norm": 0.5,
+          "critic_optimizer": {
+            "amsgrad": false,
+            "betas": [
+              0.9,
+              0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 0.0001,
+            "maximize": false,
+            "weight_decay": 0.05
+          },
+          "cuda_graphs": true,
+          "decision_limit": 10000,
+          "device": "cuda:0",
+          "entropy_coef": 0.0005,
+          "entropy_schedule": {
+            "end_factor": 0.0,
+            "horizon": 96,
+            "kind": "linear"
+          },
+          "epochs": 2,
+          "frozen_opponents": [
+            "models/v1-p704.pt"
+          ],
+          "gae_lambda": 1.0,
+          "games_per_iteration": 512,
+          "history_batch_capacity": null,
+          "history_capacity": 12,
+          "huber_delta": 1.0,
+          "kl_coef": 0.0,
+          "length_bucketing": true,
+          "max_history_len": null,
+          "minibatch_size": 1024,
+          "mode_weights": [
+            55.0,
+            35.0,
+            10.0
+          ],
+          "packed_attention": true,
+          "ppo_iterations": 256,
+          "publication_interval": 4,
+          "run_seed": 7,
+          "teacher_cache_bytes": 27787264,
+          "torch_compile": true,
+          "train_seed_start": 0,
+          "warmup_iterations": 8
+        }
+      }
+    },
+    "contrast_interpretation": "The interaction contrast isolates the AAC-specific lambda interaction from the general lambda main effect; all arms use the same Actor, data budget, optimizer, rollout seeds and evaluation cohorts.",
+    "contrasts": {
+      "aac_lambda_interaction": "(privileged_lambda100 - full_tuned_lambda100) - (privileged_lambda095 - full_tuned_lambda095)",
+      "lambda_within_full": "full_tuned_lambda100 - full_tuned_lambda095",
+      "lambda_within_privileged": "privileged_lambda100 - privileged_lambda095",
+      "privileged_vs_full_lambda095": "privileged_lambda095 - full_tuned_lambda095",
+      "privileged_vs_full_lambda100": "privileged_lambda100 - full_tuned_lambda100"
+    },
+    "design": "Full-tuned vs Privileged Critic x GAE lambda 0.95 vs 1.0",
+    "fixed_common_conditions": {
+      "device_and_runtime": "same verified GPU runtime for all arms",
+      "initial_actor": {
+        "bytes": 3665149,
+        "file": "models/p0.pt",
+        "ppo_iterations": null,
+        "role": "policy",
+        "run_id": "ec62467cd1b44befa87a434cb4a63a72",
+        "sha256": "0ca583579e0169197ddda2e6749811bb1a7a5cf23001b7817311406442084d01",
+        "source_recovery_sha256": null,
+        "train_seed_start": null,
+        "training_seed": null
+      },
+      "replicate_overrides": "Replace run_seed and train_seed_start in every arm template with the corresponding audited replicate values before training."
+    },
+    "primary_control_arm": "full_tuned_lambda095"
+  },
+  "controls": {
+    "baseline_v3_legacy": {
+      "budget": {
+        "games_per_iteration": 256,
+        "ppo_games": 131072,
+        "ppo_iterations": 512,
+        "total_learner_games": 133120,
+        "warmup_games": 2048,
+        "warmup_iterations": 8
+      },
+      "effective_values_audit": {
+        "actor_gradient_probe_interval": 0,
+        "critic_architecture": "full",
+        "critic_lr_schedule": {
+          "end_factor": 1.0,
+          "horizon": null,
+          "kind": "constant"
+        },
+        "critic_optimizer.amsgrad": false,
+        "critic_optimizer.betas": [
+          0.9,
+          0.999
+        ],
+        "critic_optimizer.differentiable": false,
+        "critic_optimizer.eps": 1e-08,
+        "critic_optimizer.foreach": false,
+        "critic_optimizer.maximize": false,
+        "critic_optimizer.weight_decay": 0.01
+      },
+      "raw_config": {
+        "actor_lr_schedule": {
+          "end_factor": 0.2,
+          "horizon": 512,
+          "kind": "cosine"
+        },
+        "actor_max_grad_norm": 0.5,
+        "actor_optimizer": {
+          "fused": true,
+          "lr": 1.2e-05
+        },
+        "amp": true,
+        "batch_size": 128,
+        "clip_epsilon": 0.2,
+        "concurrent_games": 128,
+        "critic_max_grad_norm": 0.5,
+        "critic_optimizer": {
+          "fused": true,
+          "lr": 0.0005
+        },
+        "cuda_graphs": true,
+        "device": "cuda:0",
+        "entropy_coef": 0.0005,
+        "entropy_schedule": {
+          "end_factor": 0.0,
+          "horizon": 192,
+          "kind": "linear"
+        },
+        "epochs": 2,
+        "frozen_opponents": [
+          "models/v1-p704.pt"
+        ],
+        "gae_lambda": 0.95,
+        "games_per_iteration": 256,
+        "history_capacity": 12,
+        "huber_delta": 1.0,
+        "kl_coef": 0.0,
+        "length_bucketing": true,
+        "max_history_len": null,
+        "minibatch_size": 768,
+        "mode_weights": [
+          55,
+          35,
+          10
+        ],
+        "packed_attention": true,
+        "ppo_iterations": 512,
+        "publication_interval": 4,
+        "teacher_cache_bytes": 27787264,
+        "torch_compile": true,
+        "warmup_iterations": 8
+      },
+      "raw_config_sha256": "ccf23b1b999844216535a01c05f1a521f2c2c10bdc5bd2c243f686323ba8c328",
+      "resolved_config": {
+        "actor_gradient_probe_interval": 0,
+        "actor_lr_schedule": {
+          "end_factor": 0.2,
+          "horizon": 512,
+          "kind": "cosine"
+        },
+        "actor_max_grad_norm": 0.5,
+        "actor_optimizer": {
+          "amsgrad": false,
+          "betas": [
+            0.9,
+            0.999
+          ],
+          "differentiable": false,
+          "eps": 1e-08,
+          "foreach": false,
+          "fused": true,
+          "lr": 1.2e-05,
+          "maximize": false,
+          "weight_decay": 0.01
+        },
+        "amp": true,
+        "batch_size": 128,
+        "candidate_batch_capacity": null,
+        "clip_epsilon": 0.2,
+        "concurrent_games": 128,
+        "critic_architecture": "full",
+        "critic_d_model": 64,
+        "critic_ffn_hidden": 128,
+        "critic_heads": 4,
+        "critic_layers": 1,
+        "critic_lr_schedule": {
+          "end_factor": 1.0,
+          "horizon": null,
+          "kind": "constant"
+        },
+        "critic_max_grad_norm": 0.5,
+        "critic_optimizer": {
+          "amsgrad": false,
+          "betas": [
+            0.9,
+            0.999
+          ],
+          "differentiable": false,
+          "eps": 1e-08,
+          "foreach": false,
+          "fused": true,
+          "lr": 0.0005,
+          "maximize": false,
+          "weight_decay": 0.01
+        },
+        "cuda_graphs": true,
+        "decision_limit": 10000,
+        "device": "cuda:0",
+        "entropy_coef": 0.0005,
+        "entropy_schedule": {
+          "end_factor": 0.0,
+          "horizon": 192,
+          "kind": "linear"
+        },
+        "epochs": 2,
+        "frozen_opponents": [
+          "models/v1-p704.pt"
+        ],
+        "gae_lambda": 0.95,
+        "games_per_iteration": 256,
+        "history_batch_capacity": null,
+        "history_capacity": 12,
+        "huber_delta": 1.0,
+        "kl_coef": 0.0,
+        "length_bucketing": true,
+        "max_history_len": null,
+        "minibatch_size": 768,
+        "mode_weights": [
+          55.0,
+          35.0,
+          10.0
+        ],
+        "packed_attention": true,
+        "ppo_iterations": 512,
+        "publication_interval": 4,
+        "run_seed": 7,
+        "teacher_cache_bytes": 27787264,
+        "torch_compile": true,
+        "train_seed_start": 0,
+        "warmup_iterations": 8
+      },
+      "resolved_config_sha256": "2490111796adae7353a9546d6bec8596e0ac8b0028157a03fe578dcd83aa0c5e",
+      "source": "rl/reference/baseline-v3/manifest.json#training.config"
+    },
+    "full_tuned_primary_control": {
+      "budget": {
+        "games_per_iteration": 512,
+        "ppo_games": 131072,
+        "ppo_iterations": 256,
+        "total_learner_games": 135168,
+        "warmup_games": 4096,
+        "warmup_iterations": 8
+      },
+      "notes": "The four documented validation-only Critic/throughput overrides are games_per_iteration=512, minibatch_size=1024, critic_lr=1e-4 and weight_decay=0.05. ppo_iterations and schedule horizons are scaled from Baseline v3 to keep the same 131,072 PPO learner games and preserve schedule progress; actor_gradient_probe_interval=16 is fixed for all arms as a non-semantic diagnostic.",
+      "overrides_from_baseline_v3": {
+        "actor_gradient_probe_interval": 16,
+        "actor_lr_schedule": {
+          "end_factor": 0.2,
+          "horizon": 256,
+          "kind": "cosine"
+        },
+        "critic_optimizer": {
+          "lr": 0.0001,
+          "weight_decay": 0.05
+        },
+        "entropy_schedule": {
+          "end_factor": 0.0,
+          "horizon": 96,
+          "kind": "linear"
+        },
+        "games_per_iteration": 512,
+        "minibatch_size": 1024,
+        "ppo_iterations": 256
+      },
+      "resolved_config": {
+        "actor_gradient_probe_interval": 16,
+        "actor_lr_schedule": {
+          "end_factor": 0.2,
+          "horizon": 256,
+          "kind": "cosine"
+        },
+        "actor_max_grad_norm": 0.5,
+        "actor_optimizer": {
+          "amsgrad": false,
+          "betas": [
+            0.9,
+            0.999
+          ],
+          "differentiable": false,
+          "eps": 1e-08,
+          "foreach": false,
+          "fused": true,
+          "lr": 1.2e-05,
+          "maximize": false,
+          "weight_decay": 0.01
+        },
+        "amp": true,
+        "batch_size": 128,
+        "candidate_batch_capacity": null,
+        "clip_epsilon": 0.2,
+        "concurrent_games": 128,
+        "critic_architecture": "full",
+        "critic_d_model": 64,
+        "critic_ffn_hidden": 128,
+        "critic_heads": 4,
+        "critic_layers": 1,
+        "critic_lr_schedule": {
+          "end_factor": 1.0,
+          "horizon": null,
+          "kind": "constant"
+        },
+        "critic_max_grad_norm": 0.5,
+        "critic_optimizer": {
+          "amsgrad": false,
+          "betas": [
+            0.9,
+            0.999
+          ],
+          "differentiable": false,
+          "eps": 1e-08,
+          "foreach": false,
+          "fused": true,
+          "lr": 0.0001,
+          "maximize": false,
+          "weight_decay": 0.05
+        },
+        "cuda_graphs": true,
+        "decision_limit": 10000,
+        "device": "cuda:0",
+        "entropy_coef": 0.0005,
+        "entropy_schedule": {
+          "end_factor": 0.0,
+          "horizon": 96,
+          "kind": "linear"
+        },
+        "epochs": 2,
+        "frozen_opponents": [
+          "models/v1-p704.pt"
+        ],
+        "gae_lambda": 0.95,
+        "games_per_iteration": 512,
+        "history_batch_capacity": null,
+        "history_capacity": 12,
+        "huber_delta": 1.0,
+        "kl_coef": 0.0,
+        "length_bucketing": true,
+        "max_history_len": null,
+        "minibatch_size": 1024,
+        "mode_weights": [
+          55.0,
+          35.0,
+          10.0
+        ],
+        "packed_attention": true,
+        "ppo_iterations": 256,
+        "publication_interval": 4,
+        "run_seed": 7,
+        "teacher_cache_bytes": 27787264,
+        "torch_compile": true,
+        "train_seed_start": 0,
+        "warmup_iterations": 8
+      },
+      "resolved_config_sha256": "ddede7f972eed28eb76fa18b218ab55328699b3bdc9d8a22df408369ea146d85",
+      "source": "baseline_v3_legacy + documented Critic/budget overrides"
+    }
+  },
+  "evaluation": {
+    "acceptance_criteria": {
+      "compute_efficiency": {
+        "criterion": "Require throughput gate, equal-games direct non-inferiority without regression, equal-time direct superiority and fixed-reference gates at both budgets.",
+        "min_throughput_gain": 0.1,
+        "throughput": "Median across three paired equal-games runs of candidate/control committed learner games/s minus one, including warmup, >= threshold."
+      },
+      "decision_order": "Exclude invalid runs; report regression, superiority, non-inferiority or inconclusive, in that order. Decide fallback separately.",
+      "fallback": "Retain full_tuned_lambda095 unless the locked path passes every gate in one fresh Test confirmation. No reselection or alternative path.",
+      "fixed_references": {
+        "criterion": "For each opponent and required budget, candidate minus matched control per-seat score vs that opponent on paired deals must pass non-inferiority without regression.",
+        "opponents": [
+          "native_teacher",
+          "baseline_v3_p0"
+        ]
+      },
+      "guard": "Mechanism metrics (EV, gradient variance/noise, lambda interaction) never override strength acceptance criteria and are never reported as standalone proof of playing strength or of bootstrap-bias absence.",
+      "inconclusive": "Without regression, either lower bound <= -delta means non-inferiority not established, not evidence of regression.",
+      "margin_definition": {
+        "non_inferiority_margin_delta": 0.02,
+        "reason": "pre-registered practical margin; fixed before Test access",
+        "units": "same signed per-seat score per deal scale as the primary endpoint"
+      },
+      "non_inferiority": {
+        "criterion": "deal-paired 95% CI lower > -delta AND training-seed Student-t 95% CI lower > -delta",
+        "meaning": "both intervals exclude losses of delta or more"
+      },
+      "regression": {
+        "criterion": "deal-paired 95% CI upper < 0 OR training-seed Student-t 95% CI upper < 0",
+        "scope": "name the supporting interval; both required for cross-source confirmation"
+      },
+      "safety_invalid_runs": [
+        "any nonfinite loss/gradient/diagnostic or checkpoint/history verification failure",
+        "validation split contamination in tuning or Test cohort reuse",
+        "training seed interval overlap between independent replicates or prior baselines",
+        "missing paired-row/paired-group fingerprints in frozen or gradient studies"
+      ],
+      "sample_efficiency": "Equal-games direct superiority and equal-games fixed-reference gates.",
+      "superiority": {
+        "criterion": "deal-paired 95% CI lower > 0 AND all three replicate point estimates > 0 AND training-seed Student-t 95% CI lower > 0",
+        "otherwise": "if deal lower > 0 but seed t CI includes 0, label deal-supported but training-seed-limited, not confirmed superiority"
+      },
+      "validation_selection": "On the pinned Validation cohort apply the same gates to both Privileged arms. Prefer qualifying sample over compute paths, then largest direct panel mean at the path's superiority budget, then lambda 0.95. Lock one arm, path and checkpoints before Test; no qualifier means no Test."
+    },
+    "analysis": {
+      "blocks_export": "Export per-deal blocks for every arm and use mahjong-eval analyze comparability checks; contrast estimates are linear combinations of paired per-deal arm differences.",
+      "deal_paired_vs_training_seed": "Deal-paired CI quantifies Test-deal sampling uncertainty for fixed trained checkpoints; training-seed t CI quantifies replicate-training dispersion. Report both; do not treat deal-paired CI as training-seed uncertainty."
+    },
+    "measurements": {
+      "equal_games": "All arms commit the same declared budget (135,168 total learner games: 4,096 warmup + 131,072 PPO) and are evaluated once at the end.",
+      "equal_gpu_time": {
+        "budget": "Per replicate, use full_tuned_lambda095 equal-games seconds. Keep the last commit at or below budget, not the crossing update. Record seconds, slack, games and PPO steps; audit all consumed seeds.",
+        "clock": "Sum committed iteration_seconds (plan through checkpoint write, including warmup, compilation, graph capture and probes; exclude startup, downtime and evaluation). Match GPU, software and cold caches.",
+        "schedule": "Use the same training prefix; extend ppo_iterations as needed. Keep 8 warmups, zero-based PPO-step Actor LR cosine horizon 256 and entropy linear horizon 96, clamp at endpoints; constant Critic LR. No time rescaling or restart."
+      },
+      "primary": "deal-paired 95% CI over the 4096 fixed Test deals",
+      "training_seed": "across the 3 replicate seed means on fixed Test deals (Student-t df=2)"
+    },
+    "primary_endpoint": {
+      "cohort": {
+        "first_seed": 200000009,
+        "last_seed": 200040801,
+        "range_end": 200100000,
+        "range_start": 200000000,
+        "seed_count": 4096,
+        "seeds_sha256": "c9dd93b15bb4ed654e108f44704e52a66af383245549f1ce27425e26bdc05601",
+        "selection": "first 4096 native test seeds in audited fresh range [200000000,200100000)",
+        "split": "test"
+      },
+      "name": "direct_2v2_panel_vs_full_tuned_lambda095_control",
+      "protocol": "For each training replicate, evaluate candidate checkpoint directly 2v2 against the same-replicate full_tuned_lambda095 checkpoint on all 4096 fresh Test deals with balanced seating; average matched-replicate candidate scores within deal for the panel estimate. Also report training-seed dispersion with Student-t 95% CI (df=2).",
+      "unit": "candidate signed seat-score sum / 12 per direct Test deal (not twice the zero-sum score)"
+    },
+    "secondary_endpoints": [
+      "2v2 vs native heuristic Teacher on the same fresh Test cohort",
+      "2v2 vs Baseline v3 P0 on the same fresh Test cohort",
+      "indirect vs-Teacher comparison to the legacy Baseline v3 panel (descriptive only because legacy resolved config differs)"
+    ],
+    "training_seed_design": {
+      "baseline_v3_test_cohort": {
+        "audited_range": [
+          100000000,
+          100100000
+        ],
+        "fresh_cohort_disjoint": true,
+        "seed_count": 4096,
+        "seeds_sha256": "691cc359bc319c2210f1ef36cb09bf27497ecfdc7ca6eb1f4642be150b001976",
+        "selection": "first 4096 native test seeds in the audited fresh range [100000000,100100000) (identical cohort to rl-baseline-v1 and rl-baseline-v2)"
+      },
+      "confirmation_split": "fresh test cohort",
+      "equal_time_audit": "The audited intervals are for equal games only. For equal time, audit actual committed games before evaluation; independent replicate and baseline intervals must remain disjoint.",
+      "seed_audit": {
+        "arms_within_replicate_share_interval": true,
+        "baseline_v3_intervals": {
+          "seed-17": {
+            "end_exclusive": 6366208,
+            "first_seed": 6200000,
+            "games": 133120,
+            "last_seed": 6366207,
+            "seeds_sha256": "3f94714b32cfb93b302702347ba1456a9e2e639ca89472f75e7b1a3cf322d054",
+            "split": "train",
+            "start": 6200000
+          },
+          "seed-29": {
+            "end_exclusive": 6566695,
+            "first_seed": 6400001,
+            "games": 133120,
+            "last_seed": 6566694,
+            "seeds_sha256": "7f33f51701d99ed081d388d6937c57755fd6d59e34eac98af8c1e0acccb81113",
+            "split": "train",
+            "start": 6400000
+          },
+          "seed-7": {
+            "end_exclusive": 6166262,
+            "first_seed": 6000001,
+            "games": 133120,
+            "last_seed": 6166261,
+            "seeds_sha256": "a68b1bd4d41cee894e69f28fdaeacec1adc4e167cb62da274f48ce8b93a8bf3a",
+            "split": "train",
+            "start": 6000000
+          }
+        },
+        "independent_intervals_disjoint": true,
+        "new_replicate_intervals": [
+          {
+            "interval": {
+              "end_exclusive": 20169051,
+              "first_seed": 20000000,
+              "games": 135168,
+              "last_seed": 20169050,
+              "seeds_sha256": "eb17faa979c60ea1f89d4d987fb38197112c3964c77118a2d9aa5508bf93974a",
+              "split": "train",
+              "start": 20000000
+            },
+            "label": "seed-7",
+            "run_seed": 7,
+            "train_seed_start": 20000000
+          },
+          {
+            "interval": {
+              "end_exclusive": 20569362,
+              "first_seed": 20400000,
+              "games": 135168,
+              "last_seed": 20569361,
+              "seeds_sha256": "d12257b3ee6cbfcdf58ec1787e2a96a724e8d2d3d98ad9784304106691ca6208",
+              "split": "train",
+              "start": 20400000
+            },
+            "label": "seed-17",
+            "run_seed": 17,
+            "train_seed_start": 20400000
+          },
+          {
+            "interval": {
+              "end_exclusive": 20969037,
+              "first_seed": 20800000,
+              "games": 135168,
+              "last_seed": 20969036,
+              "seeds_sha256": "e26253d1ba2e280ff493353c768a50a3dc7c7ac3e1102d5b579a4fbd278bb99d",
+              "split": "train",
+              "start": 20800000
+            },
+            "label": "seed-29",
+            "run_seed": 29,
+            "train_seed_start": 20800000
+          }
+        ],
+        "overlaps": [],
+        "shared_interval_rationale": "Control and treatment arms at the same replicate use the same run_seed and train_seed_start so the training-deal stream is a paired replicate; replicate intervals and all baseline intervals are disjoint."
+      },
+      "tuning_split": "validation only"
+    },
+    "validation_cohort": {
+      "first_seed": 2,
+      "last_seed": 42345,
+      "range_start": 0,
+      "seed_count": 4096,
+      "seeds_sha256": "c306e3b9357e51e4fe888c632d70df91c0c9597f724ac44017496a0a228b52a9",
+      "selection": "first 4096 native validation seeds from 0",
+      "split": "validation"
+    }
+  },
+  "frozen_critic_validation": {
+    "actor": "artifacts/rl-baseline-v3/models/p0.pt",
+    "actor_requirements": "fixed weights, no Actor optimizer step, no Actor .grad",
+    "non_side_effect_requirements": [
+      "identical validation row fingerprints across Critic variants",
+      "identical gradient group fingerprints across Critic variants",
+      "unchanged Actor parameters and empty Actor optimizer/grad state"
+    ],
+    "paired_outputs": [
+      "validation explained variance",
+      "paired per-trajectory squared-error difference with game-clustered 95% CI",
+      "train pre/post-update vs validation EV gaps",
+      "actor gradient variance/noise ratio and normalization sensitivity",
+      "cosine to independent large-sample Monte Carlo reference with reference-sampling bootstrap uncertainty"
+    ],
+    "probes": [
+      "Full-tuned Critic vs Privileged Critic with identical Actor rollouts",
+      "critic capacity variants (critic_d_model/layers/heads/ffn_hidden)",
+      "critic optimizer variants (lr/weight_decay/betas/minibatch)"
+    ],
+    "recommended": {
+      "bootstrap_samples": 64,
+      "gradient_groups": 4,
+      "gradient_max_rows": 128,
+      "iterations": 1,
+      "reference_games": 128,
+      "reference_groups": 8,
+      "reference_max_rows": 256,
+      "train_games": 64,
+      "validation_games": 64
+    },
+    "rollout_protocol": "4N fixed learner Actor games on disjoint train/validation seeds; one shared rollout reused by every Critic variant; independent larger reference rollout for Monte Carlo gradient diagnostics"
+  },
+  "gradient_diagnostics": {
+    "interpretation_guard": "Higher EV, lower gradient noise or lambda effects are mechanism diagnostics, not sufficient evidence of playing-strength gain or bootstrap-bias absence.",
+    "normalization_control": "Report both rollout-normalized GAE and raw GAE gradients on the same Actor, trajectories and game-group sampling; report MC reference with normalized and raw MC returns.",
+    "primary_metrics": [
+      "out_of_sample_explained_variance",
+      "train_post_minus_out_of_sample_explained_variance",
+      "train_post_minus_validation_explained_variance",
+      "actor_gradient_variance",
+      "actor_gradient_noise_ratio",
+      "mean_gradient_cosine_vs_monte_carlo_reference",
+      "reference_bootstrap_cosine_ci95"
+    ],
+    "reference_gradient_uncertainty": "Independent distinct-seed rollout; group gradients across disjoint games; bootstrap over reference groups reports cosine standard deviation and 95% interval."
+  },
+  "research_scope_exclusions": [
+    "no new Critic architecture; current Full/Privileged comparison cannot isolate privileged information from capacity or architecture",
+    "small-public matched control and History-privileged Critic are deferred",
+    "no full PPO ablation, three-seed confirmation or scaled training is executed by this protocol artifact alone"
+  ],
+  "schema": "aac-validation-protocol",
+  "schema_version": 2,
+  "sources": {
+    "baseline_v3_confirmation": "Colab T4 Transformer PPO Confirmation (2026-12-15)",
+    "baseline_v3_evaluated_revision": "b688ee8a36c987611b5f78c90e1d72635261170d",
+    "baseline_v3_manifest": "rl/reference/baseline-v3/manifest.json"
+  }
+}

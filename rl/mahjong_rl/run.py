@@ -232,6 +232,8 @@ def _run_iterations(
                         ppo_step=progress["ppo"] if phase == "ppo" else None,
                     )
                 optimize_seconds = perf_counter() - optimize_start
+                if config.torch_compile and learner_graph is not None:
+                    metrics["compile_execution"]["learner_graph_rows"] = learner.graph_rows
 
                 progress = {
                     **progress,

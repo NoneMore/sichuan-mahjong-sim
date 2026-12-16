@@ -6,7 +6,7 @@ import math
 import sys
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
-from typing import Literal
+from typing import Literal, Self
 
 import mahjong_eval
 import torch
@@ -127,7 +127,9 @@ class ScheduleConfig:
 
 
 @dataclass(frozen=True)
-class TrainConfig:
+class TrainSettings:
+    """Training settings for a declared target, independent of local hardware."""
+
     run_seed: int = 7
     train_seed_start: int = 0
     games_per_iteration: int = 8
@@ -265,7 +267,8 @@ class TrainConfig:
         ):
             raise ValueError("gradient norm limits and huber_delta must be positive")
 
-        object.__setattr__(self, "device", training_device(self.device))
+        if self.device != "cpu" and not self.device.startswith("cuda:"):
+            raise ValueError("settings require an explicit CPU or indexed CUDA target")
         for name in (
             "amp",
             "length_bucketing",
@@ -286,7 +289,7 @@ class TrainConfig:
         return getattr(self, name).resolve(self.device)
 
     @classmethod
-    def from_dict(cls, values: dict) -> TrainConfig:
+    def from_dict(cls, values: dict) -> Self:
         """Resolve a partial JSON configuration against the defaults."""
         if not isinstance(values, dict):
             raise TypeError("configuration must be a JSON object")
@@ -311,6 +314,24 @@ class TrainConfig:
             result[name] = asdict(self.resolved_optimizer(name))
         result["frozen_opponents"] = list(self.frozen_opponents)
         return result
+
+    def with_overrides(self, patch: dict) -> Self:
+        """Preserve resolved optimizer and schedule fields in partial JSON overrides."""
+        values = self.to_dict()
+        for key, value in patch.items():
+            if isinstance(value, dict) and isinstance(values.get(key), dict):
+                value = {**values[key], **value}
+            values[key] = value
+        return type(self).from_dict(values)
+
+
+@dataclass(frozen=True)
+class TrainConfig(TrainSettings):
+    """Executable settings require a device available on this host."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "device", training_device(self.device))
+        super().__post_init__()
 
     def extend(self, total: int) -> TrainConfig:
         integer(total, "ppo_iterations")

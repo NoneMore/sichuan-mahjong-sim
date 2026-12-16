@@ -32,7 +32,10 @@ positive on all three seeds but does not reach per-seed 95% CI significance.
 
 [Asymmetric Actor-Critic training](../docs/asymmetric-critic.md) optionally
 gives a lightweight Critic access to a separate training-only state channel.
-It is not part of the confirmed Baseline v3 panel.
+It is not part of the confirmed Baseline v3 panel. Controlled production-stack,
+frozen-Actor Critic and gradient-quality validation plus the pre-registered
+Full/Privileged x GAE lambda 0.95/1.0 protocol are documented in
+[AAC controlled validation and protocol](../docs/aac-validation-protocol.md).
 
 Follow-up validation-only tuning on Colab T4 showed that
 `games_per_iteration = 512`, `minibatch_size = 1024`, `critic_lr = 1e-4`, and
@@ -174,6 +177,11 @@ immutable v3 opponents beginning at P0 and copies of any fixed opponents.
 Resume uses these copies, not the original checkpoint paths. Privileged
 runs also check the Critic input schema and architecture, including changes
 to the attention head count that preserve parameter shapes.
+
+With `torch_compile` enabled, committed diagnostics include
+`compile_execution` call-path counts and eager reasons so validation can
+confirm the Actor actually used the compiled path instead of only checking
+compile initialization.
 
 `resume` checks the resolved configuration, device, source identity, active
 snapshots, history boundary, and cursors before discarding any uncommitted tail.

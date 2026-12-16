@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
@@ -86,6 +87,7 @@ class OptimizeRuntime:
         self._last_entropy_value: float | None = None
         self._dummy_c_packed: tuple[Tensor, Tensor, Tensor, Tensor] | None = None
         self._dummy_c_padded: tuple[Tensor, Tensor] | None = None
+        self._execution = Counter()
         if config.torch_compile and isinstance(self.adapter, V2Adapter):
             if can_use_inductor(device):
                 self._init_compiled(device)
@@ -118,26 +120,28 @@ class OptimizeRuntime:
 
         def policy_logs(inputs, max_h_tok, checks, model):
             inputs = restore_packed(inputs, max_h_tok)
-            return legal_log_probs(model, inputs, checks=checks, validate=False, amp=amp)
+            logs = legal_log_probs(model, inputs, checks=checks, validate=False, amp=amp)
+            return logs, torch.compiler.is_compiling()
 
         def actor_train(
             inputs, max_h_tok, checks, selected, old_logs, advantages, reference,
             entropy_coef,
         ):
-            logs = policy_logs(inputs, max_h_tok, checks, actor)
+            logs, compiled = policy_logs(inputs, max_h_tok, checks, actor)
             ratio, _, kl, entropy = training.policy_terms(
                 logs, reference, inputs.mask, selected, old_logs, checks=checks
             )
-            return training.actor_loss(
+            loss = training.actor_loss(
                 ratio, advantages, kl, entropy, config, entropy_coef
             )
+            return loss, compiled
 
         def critic_forward(inputs, max_h_tok, checks, targets):
             inputs = restore_packed(inputs, max_h_tok)
             values = critic_values(critic, inputs, checks=checks, validate=False, amp=amp)
-            if targets is None:
-                return values
-            return F.huber_loss(values, targets, delta=config.huber_delta)
+            if targets is not None:
+                values = F.huber_loss(values, targets, delta=config.huber_delta)
+            return values, torch.compiler.is_compiling()
 
         try:
             self._actor_train_fn = torch.compile(actor_train, **compile_kwargs)
@@ -176,24 +180,66 @@ class OptimizeRuntime:
     def compiled(self) -> bool:
         return self._actor_train_fn is not None
 
+    def _record_execution(self, kind: str, eager_reason: str | None = None) -> None:
+        if self.config.torch_compile:
+            self._execution[kind, eager_reason] += 1
+
+    def execution_stats(self) -> dict:
+        """Snapshot calls since the start of the current Optimize iteration."""
+        calls = {}
+        reasons = {}
+        for kind in ("actor_train", "actor_eval", "critic_train", "critic_eval"):
+            eager = {
+                reason: count
+                for (name, reason), count in self._execution.items()
+                if name == kind and reason is not None
+            }
+            calls[kind] = {
+                "compiled": self._execution[kind, None],
+                "eager": sum(eager.values()),
+            }
+            if eager:
+                reasons[kind] = eager
+        return {
+            "compiled_initialized": self.compiled,
+            "packed_attention": self.packed,
+            "privileged_critic_eager": (
+                self.config.critic_architecture == "privileged"
+                and self._critic_fn is None
+            ),
+            "calls": calls,
+            "eager_reasons": reasons,
+        }
+
     def _try_compiled(
-        self, fn, inputs, checks: FiniteChecks, *args, critic: bool = False
+        self,
+        fn,
+        inputs,
+        checks: FiniteChecks,
+        *args,
+        critic: bool = False,
+        kind: str,
     ) -> Tensor | None:
         if fn is None:
+            self._record_execution(kind, "compiled_function_unavailable")
             return None
         prepared = self._prepare_compiled_inputs(inputs, critic=critic)
         if prepared is None:
+            self._record_execution(kind, "uncompiled_input")
             return None
         # A failed trace must not leak partial checks into the eager retry.
         pending = FiniteChecks()
         try:
-            result = fn(*prepared, pending, *args)
+            # Dynamo can bypass a compiled callable without raising (e.g. cache limits).
+            result, compiled = fn(*prepared, pending, *args)
         except torch.cuda.OutOfMemoryError:
             raise
         except _COMPILE_FALLBACK_ERRORS as error:
             self._fallback_to_eager(error)
+            self._record_execution(kind, "runtime_fallback")
             return None
         checks.extend(pending)
+        self._record_execution(kind, None if compiled else "compiler_bypassed")
         return result
 
     def _prepare_compiled_inputs(
@@ -294,9 +340,17 @@ class OptimizeRuntime:
                     policy.advantages,
                     policy.reference_logs,
                     self._entropy_tensor(entropy_coef),
+                    kind="actor_train",
                 )
             if loss is not None:
                 return loss
+        else:
+            self._record_execution(
+                "actor_train",
+                "compiled_function_unavailable"
+                if not self.compiled
+                else "reference_not_precomputed",
+            )
 
         amp = self.config.amp
         with section("forward"):
@@ -337,7 +391,12 @@ class OptimizeRuntime:
         checks: FiniteChecks,
     ) -> Tensor:
         loss = self._try_compiled(
-            self._critic_fn, critic_inputs, checks, targets, critic=True
+            self._critic_fn,
+            critic_inputs,
+            checks,
+            targets,
+            critic=True,
+            kind="critic_train",
         )
         if loss is not None:
             return loss
@@ -359,7 +418,9 @@ class OptimizeRuntime:
         inputs: DecisionInputsV2 | PackedDecisionInputsV2,
         checks: FiniteChecks,
     ) -> Tensor:
-        logs = self._try_compiled(self._policy_fn, inputs, checks, model)
+        logs = self._try_compiled(
+            self._policy_fn, inputs, checks, model, kind="actor_eval"
+        )
         if logs is not None:
             return logs
         return legal_log_probs(
@@ -371,7 +432,14 @@ class OptimizeRuntime:
         inputs: CriticInputs,
         checks: FiniteChecks,
     ) -> Tensor:
-        values = self._try_compiled(self._critic_fn, inputs, checks, None, critic=True)
+        values = self._try_compiled(
+            self._critic_fn,
+            inputs,
+            checks,
+            None,
+            critic=True,
+            kind="critic_eval",
+        )
         if values is not None:
             return values
         return critic_values(
@@ -413,22 +481,18 @@ class OptimizeRuntime:
             batches.bind_targets(targets)
         return batches, targets, values
 
-    def _actor_gradient_probe(
-        self, batches: OptimizeBatches, targets: training.Targets, ppo_step: int
-    ) -> dict:
-        """Pre-update score-function gradients, without KL, entropy, AMP or clipping."""
-        groups = training.gradient_probe_positions(
-            targets.rows,
-            seed=self.config.run_seed + ppo_step,
-            max_rows=min(128, self.config.minibatch_size),
-        )
-        if not groups:
-            return {"actor_gradient_groups": 0}
+    def actor_gradient_groups(
+        self,
+        batches: OptimizeBatches,
+        targets: training.Targets,
+        positions: Sequence[Tensor],
+        advantages: Tensor,
+    ) -> Iterator[Tensor]:
+        """Pre-update score gradients, without KL, entropy, AMP or clipping."""
         actor = self.models.actor
         params = tuple(p for p in actor.parameters() if p.requires_grad)
         device = torch.device(self.config.device)
-
-        def gradient(pos: Tensor) -> Tensor:
+        for pos in positions:
             # Padded FP32 also works on devices with FP16-only packed attention.
             if batches.table is not None:
                 inputs = batches.table.gather(pos)[0]
@@ -439,14 +503,26 @@ class OptimizeRuntime:
                 )
                 assert inputs is not None
             selected = targets.indices[pos].to(device)
-            advantages = targets.advantages[pos].to(device)
-            logs = legal_log_probs(actor, inputs, validate=False)
-            chosen = logs.gather(1, selected[:, None]).squeeze(1)
-            loss = -(chosen * advantages).mean()
-            grads = torch.autograd.grad(loss, params)
-            return torch.nn.utils.parameters_to_vector(grads)
+            with torch.enable_grad():
+                logs = legal_log_probs(actor, inputs, validate=False)
+                chosen = logs.gather(1, selected[:, None]).squeeze(1)
+                loss = -(chosen * advantages[pos].to(device)).mean()
+                grads = torch.autograd.grad(loss, params)
+            yield torch.nn.utils.parameters_to_vector(grads)
 
-        stats = training.gradient_statistics(gradient(pos) for pos in groups)
+    def _actor_gradient_probe(
+        self, batches: OptimizeBatches, targets: training.Targets, ppo_step: int
+    ) -> dict:
+        groups = training.gradient_probe_positions(
+            targets.rows,
+            seed=self.config.run_seed + ppo_step,
+            max_rows=min(128, self.config.minibatch_size),
+        )
+        if not groups:
+            return {"actor_gradient_groups": 0}
+        stats = training.gradient_statistics(
+            self.actor_gradient_groups(batches, targets, groups, targets.advantages)
+        )
         stats["actor_gradient_rows_per_group"] = len(groups[0])
         training.finite_state(stats, "actor gradient probe")
         return stats
@@ -541,6 +617,7 @@ class OptimizeRuntime:
                 config.actor_optimizer.lr, ppo_step
             )
             entropy_coef = config.entropy_schedule.value(config.entropy_coef, ppo_step)
+        self._execution.clear()
         batches, targets, values = self._prepare_batches(
             rollout, version, ppo=ppo, section=section
         )
@@ -642,6 +719,8 @@ class OptimizeRuntime:
                 out_of_sample_explained_variance=out_of_sample_ev,
                 **probe,
             )
+            if config.torch_compile:
+                diagnostics["compile_execution"] = self.execution_stats()
             if config.amp:
                 diagnostics["actor_optimizer_steps"] = training.optimizer_steps(
                     models.actor_optimizer

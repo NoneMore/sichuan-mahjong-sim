@@ -57,6 +57,12 @@ Per-iteration diagnostics include existing metrics plus:
   variance of per-minibatch gradient norms in the iteration. These measure
   update magnitudes, not gradient vector variance.
 
+When `torch_compile` is enabled, per-iteration diagnostics also include
+`compile_execution`: actual compiled/eager call counts and eager reasons for
+Actor/Critic training and evaluation, plus whether the privileged Critic stayed
+eager. Production validation must reject any Actor eager fallback rather than
+only checking that compile initialized.
+
 Set `actor_gradient_probe_interval` to a positive N to measure gradient
 noise before every Nth PPO update. The default (0) disables the probe.
 The probe randomly partitions games into up to four disjoint groups using
@@ -76,6 +82,12 @@ divided by K−1). `actor_gradient_noise_ratio` divides it by
 a per-decision IID variance estimate. The profile reports
 `optimize.actor_gradient_probe_seconds`.
 
+## Controlled validation and protocol
+
+See [AAC controlled validation and protocol](aac-validation-protocol.md) for
+production-stack checks, fixed-rollout Full/Privileged comparisons, frozen
+Actor studies and the pre-registered PPO ablations.
+
 ## Completed validation
 
 - Verified pre-action snapshot alignment, exclusion of forced actions and
@@ -84,11 +96,64 @@ a per-decision IID variance estimate. The profile reports
 - Verified batched value ordering, gradient-probe non-interference, CPU
   recovery and replay, Actor-only export, and rejection of incompatible
   Critic head counts even when parameter shapes match.
-- Ran CUDA AMP and graph checks, profiler tracing, and the Transformer PPO
-  benchmark with the privileged Critic and gradient probe enabled. CUDA
-  Inductor/Triton checks were skipped because the backend was unavailable.
+- The initial [PR #74](https://github.com/NoneMore/sichuan-mahjong-sim/pull/74)
+  T4 smoke logs predate the warmup, graph-row and compiler-bypass checks in
+  `c9051c7`. The rerun below covers those checks and the final protocol,
+  shared seed scanner and single-run report compatibility changes.
+
+### PR #74 T4 verification
+
+Source identity (Git trees, independent of subsequent documentation):
+`rl` `e44338e1f1e9f7d9eae5c2023feace38b89a466c`,
+`scripts` `efa5d420be3a6fba7b0bf9c50ed54e282254e982`, unchanged BC and
+`mahjong_eval` release wheel from `prebuilt-46efe998ce64` (no native or
+Arena changes). Linux Colab Tesla T4, driver 580.82.07, Python 3.13.18,
+PyTorch 2.14.1+cu130, Triton 3.8.0, OMP/MKL threads 1.
+
+Ran `scripts/validate_aac.py stack` from Baseline v3 P0 with the bundled
+v1-p704 opponent, changing only `critic_architecture` between runs. Seed 7,
+train cursor 0, 16 games per iteration, AMP, length bucketing, CUDA Graphs,
+packed Optimize and Inductor. In **both** runs graph replay served 570/570
+warmup and 571/571 resumed PPO learner rows. Actor train/eval compiled 2/2
+calls respectively in PPO, zero eager. Critic train/eval ran twice each per
+phase, compiled for Full and intentionally eager for Privileged. Both verified
+two history entries, exported identical-to-commit Actor weights and completed
+six Arena games against Teacher on Validation deal 2.
+
+The [fixed-rollout command](aac-validation-protocol.md#full-vs-privileged-same-condition-comparison)
+used the Privileged run's `rl_last.pt` (SHA-256
+`86bad676b376fb1b4cc49674c68b4fce51964d08b7c4ce3048af6e30d8027428`),
+32 shared 4N games, 1,455 rows, fresh Critics, KL 0, two epochs, minibatch
+1,024. Median Optimize seconds over three timed repeats after warmup:
+
+| Critic | Packed eager | Padded eager | Packed compiled | Padded compiled | Packed compiled rows/s | Peak allocated/reserved (GB)¹ | Probe (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full | 0.788 | 1.659 | 0.536 | 1.290 | 2,712 | 1.92 / 9.95 | 0.311 |
+| Privileged | 0.498 | 1.010 | 0.369 | 0.831 | 3,948 | 1.85 / 6.78 | 0.313 |
+
+¹ Packed compiled, process-wide. Probe timed separately. Architectures ran
+sequentially, Full first; these are not end-to-end throughput estimates.
+Both had recomputed ratios 0.98605–1.01074, zero clipped rows, zero packed
+vs padded forward differences and no reported skipped updates. Across both
+layouts and architectures, compiled vs eager minimum gradient/update cosines
+were 0.9999928/0.9999898; maximum absolute differences were 2.96e-4/1.83e-4.
+The single-architecture restore also returned matching legacy skip counts
+(16 games, 712 rows, one repeat). No strength or efficiency gate was tested.
+
+Report SHA-256 (Full stack, Privileged stack, fixed rollout respectively):
+
+```text
+07af0a87e8f9f16c6147faddd73f4f31f1b6673a90bf95a52292eb345a603d6f
+3c4b01419bb23351e953088277f9da6dffa2089728d82e95dc169fa16f1cac7f
+65f5d7d652f590d8a82514093ad254b72d06a03ee236c2bd57756ad58b101b77
+```
+
+### Earlier measurements
 
 [PR #73](https://github.com/NoneMore/sichuan-mahjong-sim/pull/73) records
 the local RTX 2070 throughput smoke test comparing `2c6314f` and `795d696`.
 Those single-seed measurements cover only those revisions, not steady-state
-performance or playing strength.
+performance or playing strength. High Critic EV, low gradient noise or a
+lambda ablation result is not sufficient evidence of a playing-strength gain
+or of bootstrap bias; current Full/Privileged differences cannot be attributed
+to privileged information without the deferred matched control.
