@@ -420,12 +420,19 @@
     },
     "design": "Full-tuned vs Privileged Critic x GAE lambda 0.95 vs 1.0",
     "fixed_common_conditions": {
-      "actor_gradient_probe_interval": 16,
-      "critic_d_model": 64,
-      "critic_ffn_hidden": 128,
-      "critic_heads": 4,
-      "critic_layers": 1,
-      "device_and_runtime": "same verified GPU runtime for all arms"
+      "device_and_runtime": "same verified GPU runtime for all arms",
+      "initial_actor": {
+        "bytes": 3665149,
+        "file": "models/p0.pt",
+        "ppo_iterations": null,
+        "role": "policy",
+        "run_id": "ec62467cd1b44befa87a434cb4a63a72",
+        "sha256": "0ca583579e0169197ddda2e6749811bb1a7a5cf23001b7817311406442084d01",
+        "source_recovery_sha256": null,
+        "train_seed_start": null,
+        "training_seed": null
+      },
+      "replicate_overrides": "Replace run_seed and train_seed_start in every arm template with the corresponding audited replicate values before training."
     },
     "primary_control_arm": "full_tuned_lambda095"
   },
@@ -440,64 +447,23 @@
         "warmup_iterations": 8
       },
       "effective_values_audit": {
-        "actor_gradient_probe_interval": {
-          "raw": null,
-          "resolved": 0
-        },
-        "amp": {
-          "raw": true,
-          "resolved": true
-        },
-        "critic_architecture": {
-          "note": "omitted in Baseline v3 raw config; resolves to the 'full' control Critic",
-          "raw": null,
-          "resolved": "full"
-        },
-        "critic_lr": {
-          "raw": 0.0005,
-          "resolved": 0.0005
-        },
+        "actor_gradient_probe_interval": 0,
+        "critic_architecture": "full",
         "critic_lr_schedule": {
-          "raw": null,
-          "resolved": {
-            "end_factor": 1.0,
-            "horizon": null,
-            "kind": "constant"
-          }
+          "end_factor": 1.0,
+          "horizon": null,
+          "kind": "constant"
         },
-        "critic_optimizer_fused": {
-          "raw": true,
-          "resolved": true
-        },
-        "critic_optimizer_weight_decay": {
-          "note": "omitted in Baseline v3 raw config; resolves to AdamW default 0.01",
-          "raw": null,
-          "resolved": 0.01
-        },
-        "cuda_graphs": {
-          "raw": true,
-          "resolved": true
-        },
-        "gae_lambda": {
-          "raw": 0.95,
-          "resolved": 0.95
-        },
-        "kl_coef": {
-          "raw": 0.0,
-          "resolved": 0.0
-        },
-        "length_bucketing": {
-          "raw": true,
-          "resolved": true
-        },
-        "packed_attention": {
-          "raw": true,
-          "resolved": true
-        },
-        "torch_compile": {
-          "raw": true,
-          "resolved": true
-        }
+        "critic_optimizer.amsgrad": false,
+        "critic_optimizer.betas": [
+          0.9,
+          0.999
+        ],
+        "critic_optimizer.differentiable": false,
+        "critic_optimizer.eps": 1e-08,
+        "critic_optimizer.foreach": false,
+        "critic_optimizer.maximize": false,
+        "critic_optimizer.weight_decay": 0.01
       },
       "raw_config": {
         "actor_lr_schedule": {
@@ -767,6 +733,7 @@
   },
   "evaluation": {
     "acceptance_criteria": {
+      "decision_order": "Invalidate first; regression/fallback takes precedence over non-inferiority. Otherwise test superiority, then non-inferiority; report unresolved cases as inconclusive.",
       "guard": "Mechanism metrics (EV, gradient variance/noise, lambda interaction) never override strength acceptance criteria and are never reported as standalone proof of playing strength or of bootstrap-bias absence.",
       "margin_definition": {
         "non_inferiority_margin_delta": 0.02,
@@ -823,7 +790,6 @@
       "indirect vs-Teacher comparison to the legacy Baseline v3 panel (descriptive only because legacy resolved config differs)"
     ],
     "training_seed_design": {
-      "arms_within_replicate_share_interval": true,
       "baseline_v3_test_cohort": {
         "audited_range": [
           100000000,
@@ -835,50 +801,7 @@
         "selection": "first 4096 native test seeds in the audited fresh range [100000000,100100000) (identical cohort to rl-baseline-v1 and rl-baseline-v2)"
       },
       "confirmation_split": "fresh test cohort",
-      "replicates": [
-        {
-          "interval": {
-            "end_exclusive": 20169051,
-            "first_seed": 20000000,
-            "games": 135168,
-            "last_seed": 20169050,
-            "seeds_sha256": "eb17faa979c60ea1f89d4d987fb38197112c3964c77118a2d9aa5508bf93974a",
-            "split": "train",
-            "start": 20000000
-          },
-          "label": "seed-7",
-          "run_seed": 7,
-          "train_seed_start": 20000000
-        },
-        {
-          "interval": {
-            "end_exclusive": 20569362,
-            "first_seed": 20400000,
-            "games": 135168,
-            "last_seed": 20569361,
-            "seeds_sha256": "d12257b3ee6cbfcdf58ec1787e2a96a724e8d2d3d98ad9784304106691ca6208",
-            "split": "train",
-            "start": 20400000
-          },
-          "label": "seed-17",
-          "run_seed": 17,
-          "train_seed_start": 20400000
-        },
-        {
-          "interval": {
-            "end_exclusive": 20969037,
-            "first_seed": 20800000,
-            "games": 135168,
-            "last_seed": 20969036,
-            "seeds_sha256": "e26253d1ba2e280ff493353c768a50a3dc7c7ac3e1102d5b579a4fbd278bb99d",
-            "split": "train",
-            "start": 20800000
-          },
-          "label": "seed-29",
-          "run_seed": 29,
-          "train_seed_start": 20800000
-        }
-      ],
+      "equal_time_audit": "The audited intervals are for equal games only. For equal time, audit actual committed games before evaluation; independent replicate and baseline intervals must remain disjoint.",
       "seed_audit": {
         "arms_within_replicate_share_interval": true,
         "baseline_v3_intervals": {
@@ -958,7 +881,6 @@
         "overlaps": [],
         "shared_interval_rationale": "Control and treatment arms at the same replicate use the same run_seed and train_seed_start so the training-deal stream is a paired replicate; replicate intervals and all baseline intervals are disjoint."
       },
-      "shared_interval_rationale": "Control and treatment arms at the same replicate use the same run_seed and train_seed_start so the training-deal stream is a paired replicate; replicate intervals and all baseline intervals are disjoint.",
       "tuning_split": "validation only"
     },
     "validation_cohort": {
@@ -981,7 +903,7 @@
     ],
     "paired_outputs": [
       "validation explained variance",
-      "paired per-trajectory squared-error difference with 95% CI",
+      "paired per-trajectory squared-error difference with game-clustered 95% CI",
       "train pre/post-update vs validation EV gaps",
       "actor gradient variance/noise ratio and normalization sensitivity",
       "cosine to independent large-sample Monte Carlo reference with reference-sampling bootstrap uncertainty"

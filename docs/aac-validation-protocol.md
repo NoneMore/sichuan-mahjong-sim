@@ -8,7 +8,8 @@ playing-strength gains, bootstrap-bias properties, or a new baseline.
 The machine-readable protocol manifest is
 [`rl/reference/aac-validation-protocol/manifest.json`](../rl/reference/aac-validation-protocol/manifest.json).
 It records resolved configurations, sources, budgets, seed audits, evaluation
-cohorts and acceptance criteria. Regenerate or verify it with:
+cohorts and acceptance criteria. Check it without a GPU (omit `--check` to
+print the generated JSON):
 
 ```sh
 python scripts/aac_protocol.py --check
@@ -29,13 +30,15 @@ An eager run is not accepted as production compile verification.
 - `compiled_initialized` and `privileged_critic_eager`;
 - compiled/eager call counts for `actor_train`, `actor_eval`, `critic_train`
   and `critic_eval`;
-- eager reasons, including `compiled_function_unavailable`, `uncompiled_input`
-  (for example a history longer than the compiled cache) and `runtime_fallback`.
+- actual Optimize packed layout and learner rows served by CUDA Graph replay;
+- reasons for eager calls, including inputs outside the compiled history cache,
+  runtime failures and compiler bypass (the callable returned without tracing).
 
-The stack validator fails if Actor training/evaluation has any eager call, if
-initialization fell back, or if a Full Critic left the compiled path. The
-Privileged Critic intentionally stays eager; its eager path is asserted
-instead of silently being counted as compiled.
+Both warmup and PPO must use packed Optimize and graph replay for all eligible
+learner decisions. The Full Critic must execute compiled training and evaluation;
+the Privileged Critic must do both eagerly. PPO additionally requires compiled
+Actor training and evaluation with no eager calls. This checks dispatch through
+Torch Compile, not that every operation was fused into a single graph.
 
 The Colab smoke script exposes the same settings for an end-to-end T4 run:
 `MAHJONG_RL_CRITIC_ARCHITECTURE=privileged`, `MAHJONG_RL_AMP=1`,
@@ -55,16 +58,19 @@ python scripts/check_ppo_amp.py RUN_DIR --games 32 --repeats 3 \
   --torch-compile --critic-architectures full,privileged
 ```
 
-The tool reconstructs the same fixed rollout once and evaluates each requested
-architecture on identical rows and seeds. It reports:
+The tool collects one rollout. Multi-architecture comparisons start both
+Critics fresh, with the same Actor, reference and Actor optimizer state. A
+single matching architecture restores the committed Critic as well. It reports:
 
 - recompute/AMP/temporal/packed-padded/attention/native-promotion parity;
-- Actor and Critic first-minibatch gradients and two-epoch update deltas across
+- Actor and Critic first-minibatch gradients and update deltas over the run’s configured epochs across
   packed, padded and Inductor modes;
 - median Optimize seconds, rows/s, `gpu_memory_snapshot` peak allocated and
-  reserved bytes, and per-section Optimize stage timings;
+  reserved bytes (process-wide, including other resident modes), incremental
+  peaks, and host section timings. Only the overall Optimize and probe times
+  synchronize CUDA; nested section timings are not GPU kernel times;
 - `gradient_probe.seconds` and the direct measure of the Actor gradient probe
-  overhead relative to Optimize;
+  overhead relative to Optimize with the scheduled probe disabled;
 - `compile_execution` per mode and a hard failure if a compiled Actor silently
   falls back.
 
@@ -76,22 +82,21 @@ The same script works on a single run directory with either `full` or
 `scripts/validate_aac.py frozen` freezes a supplied Actor (default Baseline v3
 `p0`) and:
 
-1. Collects 4N learner games on disjoint train, validation and independent
-   reference train seeds once; every Critic variant reuses the exact same
-   ordered training and validation rows (fingerprints are checked).
-2. Trains only the Critic through the existing warmup Optimize path
-   (`ppo_step=None`), so no Actor update, Actor optimizer step or Actor `.grad`
-   occurs. Any such change aborts the report.
-3. Evaluates every variant on the same ordered validation samples and reports
-   validation EV, per-trajectory paired squared-error differences with 95% CI,
-   initial/final validation EV and train pre/post-update vs validation EV gaps.
-4. Runs gradient diagnostics at the fixed Actor using the final Critic's GAE
-   advantages and reports variance, mean-gradient norm, sample-covariance noise
-   ratio, normalization sensitivity and cosine direction against an independent
-   larger Monte Carlo reference rollout with bootstrap sampling uncertainty.
+1. Collects 4N games once on disjoint train, Validation and reference (train)
+   deals, using separate action RNG streams. Every variant reuses the same
+   ordered rows. The MC reference needs only public Actor inputs and rewards.
+2. Fits only the Critic through warmup Optimize (`ppo_step=None`). Actor
+   parameter changes, optimizer state or gradients abort the report.
+3. Reports initial/final Validation EV, train pre/post-update EV and the gap
+   to Validation. Paired MSE reduction weights each trajectory equally; its
+   approximate 95% normal interval clusters the seats of each game together.
+4. Computes GAE gradients on **held-out Validation games**, not the Critic
+   fitting rows. The MC direction and bootstrap use independent reference
+   games. Both cohorts require at least two games with eligible rows.
+   Zero-norm gradients have no defined direction.
 
-Capacity and optimizer probes are controlled by a variant JSON file, for
-example:
+The first named variant is the paired control. Use a JSON object of named
+overrides for capacity and optimizer probes, for example:
 
 ```json
 {
@@ -110,8 +115,8 @@ example:
 }
 ```
 
-Example run (add `--disable-compile` or an explicit config on a host without
-Triton; do not treat that as production compile verification):
+Example run (use `--disable-compile` without Triton or `--device cpu` without
+CUDA; neither is production compile verification):
 
 ```sh
 python scripts/validate_aac.py frozen \
@@ -131,8 +136,8 @@ unchanged.
 
 ### Controls and resolved configuration audit
 
-The legacy Baseline v3 manifest omits some fields. Parsing its raw configuration
-with the current `TrainConfig` yields the effective legacy control:
+The legacy Baseline v3 manifest omits some fields. Resolving its raw settings
+with current training defaults yields the effective legacy control:
 
 - `critic_architecture = "full"` (omitted, not privileged);
 - `critic_optimizer = {lr: 5e-4, weight_decay: 0.01, fused: true}` (AdamW
@@ -155,8 +160,10 @@ stores both raw and fully resolved configurations and their SHA-256 hashes.
 
 ### Controlled matrix and contrasts
 
-Four arms are pre-registered on identical Actor initialization, data budget,
-optimizer, runtime, seeds and evaluation cohorts:
+Each arm starts from the pinned Baseline v3 P0. The resolved arm configurations
+are templates: override **both** `run_seed` and `train_seed_start` from
+`evaluation.training_seed_design.seed_audit.new_replicate_intervals` for each
+replicate. Keep optimizer, runtime and evaluation cohorts matched:
 
 | Arm | Critic | GAE lambda |
 | --- | --- | --- |
@@ -174,12 +181,13 @@ deferred small-public matched control.
 
 ### Budgets and evaluation
 
-- **Equal games:** each arm commits 135,168 total learner games (4,096 warmup
-  + 131,072 PPO) across three training replicates and is evaluated once.
+- **Equal games:** each arm commits 135,168 learner games (4,096 warmup
+  + 131,072 PPO) **per replicate** and is evaluated once per replicate.
 - **Equal GPU time:** measure Full-tuned lambda 0.95 committed-training wall
   time on the same runtime; run each arm until its own committed-training wall
   time reaches that target, record actual games/iterations, and evaluate the
-  last committed checkpoint. Equal-games and equal-time conclusions are
+  last committed checkpoint. Re-audit actual seed intervals before evaluation:
+  the manifest intervals cover only equal games. Equal-games and equal-time conclusions are
   reported separately and never mixed.
 - **Tuning split:** only native Validation split seeds may be used for tuning,
   selection or threshold decisions. The manifest pins a 4,096-deal Validation
@@ -189,7 +197,7 @@ deferred small-public matched control.
   `[100000000, 100100000)` and from all training seed intervals.
 - **Training-seed audit:** three new replicates use `run_seed` 7/17/29 and
   `train_seed_start` 20,000,000 / 20,400,000 / 20,800,000. Actual consumed
-  native train-seed intervals are audited and disjoint from each other and all
+  native train-seed intervals must be disjoint from each other and all
   Baseline v3 intervals. Arms within a replicate intentionally share the same
   paired training-deal stream; the audit records this explicitly.
 
@@ -205,6 +213,10 @@ Full-tuned lambda 0.95 control on the 4,096-deal fresh Test cohort, in signed
 per-seat score per deal (the same 12-seat-score/block convention as
 `rl/reference/baseline-v3/test-blocks.csv`). Pre-registered practical
 non-inferiority margin: `delta = 0.02`.
+
+Exclude invalid runs first. Regression/fallback takes precedence even when a
+small but significant loss falls inside the non-inferiority margin. Otherwise
+check superiority, then non-inferiority; report remaining cases as inconclusive.
 
 - **Superiority:** deal-paired 95% CI lower > 0, all three replicate point
   estimates > 0, and training-seed Student-t 95% CI lower > 0. If the deal CI

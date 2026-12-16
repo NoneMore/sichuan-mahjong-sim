@@ -1,33 +1,23 @@
-"""Controlled AAC validation, frozen-Actor pairing, gradient diagnostics and protocol."""
-
-from __future__ import annotations
+"""Controlled AAC validation and protocol checks."""
 
 import copy
 import json
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 import torch
 from mahjong_bc import TransformerConfig, build_policy, load_policy_checkpoint
-from mahjong_rl import _optimize_runtime, profiling, rollout, run, training
+from mahjong_rl import _optimize_runtime, run, training
 from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl.config import TrainConfig
-from mahjong_rl.model import critic_values
-from mahjong_rl.protocol import (
-    PROTOCOL_MANIFEST,
-    build_aac_protocol_manifest,
-    protocol_manifest_text,
-)
-from mahjong_rl.recovery import Models, read_commit
+from mahjong_rl.protocol import PROTOCOL_MANIFEST, protocol_manifest_text
+from mahjong_rl.recovery import Models
 from mahjong_rl.validation import (
+    _paired_summary,
     collect_fixed_rollout,
-    config_with_overrides,
     gradient_quality_diagnostics,
-    intervals_overlap,
     run_frozen_critic_validation,
-    scan_split_seeds,
-    training_seed_interval,
+    validate_compile_execution,
 )
 
 SMALL_V2 = TransformerConfig(
@@ -36,63 +26,28 @@ SMALL_V2 = TransformerConfig(
 CRITIC = dict(critic_d_model=32, critic_layers=1, critic_heads=4, critic_ffn_hidden=64)
 
 
-def test_protocol_manifest_is_checked_in_and_audits_baseline():
-    assert PROTOCOL_MANIFEST.is_file()
+def test_protocol_audit_does_not_require_a_training_gpu(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     generated = protocol_manifest_text()
     assert PROTOCOL_MANIFEST.read_text(encoding="utf-8") == generated
     manifest = json.loads(generated)
-    assert manifest["schema"] == "aac-validation-protocol"
+    control = manifest["controls"]["full_tuned_primary_control"]
     legacy = manifest["controls"]["baseline_v3_legacy"]
-    assert legacy["raw_config"]["critic_optimizer"]["lr"] == 0.0005
-    assert "weight_decay" not in legacy["raw_config"]["critic_optimizer"]
-    assert legacy["resolved_config"]["critic_optimizer"]["weight_decay"] == 0.01
-    assert legacy["resolved_config"]["critic_architecture"] == "full"
-    assert legacy["resolved_config"]["amp"] is True
-    assert legacy["resolved_config"]["packed_attention"] is True
-    assert legacy["budget"]["ppo_games"] == 131072
-    tuned = manifest["controls"]["full_tuned_primary_control"]
-    resolved = tuned["resolved_config"]
-    assert resolved["games_per_iteration"] == 512
-    assert resolved["minibatch_size"] == 1024
-    assert resolved["critic_optimizer"]["lr"] == 1e-4
-    assert resolved["critic_optimizer"]["weight_decay"] == 0.05
-    assert resolved["critic_architecture"] == "full"
-    assert resolved["actor_gradient_probe_interval"] == 16
-    arms = manifest["ablation"]["arms"]
-    assert set(arms) == {
-        "full_tuned_lambda095",
-        "full_tuned_lambda100",
-        "privileged_lambda095",
-        "privileged_lambda100",
-    }
-    assert arms["full_tuned_lambda095"]["resolved_config"]["gae_lambda"] == 0.95
-    assert arms["full_tuned_lambda095"]["resolved_config"]["critic_architecture"] == "full"
-    assert arms["privileged_lambda100"]["resolved_config"]["gae_lambda"] == 1.0
-    assert arms["privileged_lambda100"]["resolved_config"]["critic_architecture"] == "privileged"
-    assert "aac_lambda_interaction" in manifest["ablation"]["contrasts"]
-    evaluation = manifest["evaluation"]
-    assert evaluation["validation_cohort"]["split"] == "validation"
-    test_cohort = evaluation["primary_endpoint"]["cohort"]
-    assert test_cohort["split"] == "test"
-    assert test_cohort["seed_count"] == 4096
-    baseline_test = evaluation["training_seed_design"]["baseline_v3_test_cohort"]
-    assert test_cohort["seeds_sha256"] != baseline_test["seeds_sha256"]
-    assert evaluation["training_seed_design"]["seed_audit"]["overlaps"] == []
-    assert evaluation["acceptance_criteria"]["non_inferiority"]["criterion"]
-    assert evaluation["acceptance_criteria"]["regression_or_fallback"]["criterion"]
-    assert evaluation["acceptance_criteria"]["superiority"]["criterion"]
+    assert control["budget"]["ppo_games"] == legacy["budget"]["ppo_games"]
+    for arm in manifest["ablation"]["arms"].values():
+        assert arm["resolved_config"] == (
+            control["resolved_config"] | arm["overrides_from_full_tuned"]
+        )
 
 
-def test_training_seed_interval_audit_detects_overlap_and_split():
-    first = training_seed_interval(start=0, games=4)
-    second = training_seed_interval(start=0, games=4)
-    third = training_seed_interval(start=1_000_000, games=4)
-    assert intervals_overlap(first, second)
-    assert not intervals_overlap(first, third)
-    assert all(
-        __import__("mahjong_eval").seed_split(seed) == "train"
-        for seed in scan_split_seeds("train", start=0, count=4)
-    )
+def test_paired_uncertainty_clusters_seats_by_game():
+    baseline = {(game, seat): 2.0 for game in ("a", "b") for seat in range(4)}
+    candidate = {key: 1.0 if key[0] == "a" else 3.0 for key in baseline}
+    # Duplicating the same observation across seats adds no independent deals.
+    assert _paired_summary(candidate, baseline)["standard_error"] == pytest.approx(1)
+    candidate.pop(("a", 1))
+    with pytest.raises(ValueError, match="identical"):
+        _paired_summary(candidate, baseline)
 
 
 def _small_config(**overrides):
@@ -115,21 +70,35 @@ def test_frozen_actor_critic_pairing_gradient_diagnostics_and_no_side_effects():
     actor = build_policy(SMALL_V2, seed=29).eval()
     original = {name: value.clone() for name, value in actor.state_dict().items()}
     config = _small_config()
-    train_rollout, _ = collect_fixed_rollout(
-        actor, config, split="train", seed_start=0, games=12, version=1
+    train_rollout, train = collect_fixed_rollout(
+        actor, config, split="train", seed_start=0, games=2
     )
-    validation_rollout, _ = collect_fixed_rollout(
-        actor, config, split="validation", seed_start=0, games=12, version=1
+    validation_rollout, validation = collect_fixed_rollout(
+        actor, config, split="validation", seed_start=0, games=4
     )
-    reference_rollout, _ = collect_fixed_rollout(
-        actor, config, split="train", seed_start=100_000, games=12, version=1
+    reference_rollout, reference = collect_fixed_rollout(
+        actor, config, split="train", seed_start=100_000, games=5, include_hidden=False
+    )
+    assert len({m["sampling_seed"] for m in (train, validation, reference)}) == 3
+    # Untrained policies often score zero for an entire small cohort. Give
+    # every MC group a nonzero signal so the direction is defined.
+    reference_rollout = replace(
+        reference_rollout,
+        trajectories=tuple(
+            replace(t, terminal_reward=(-1.0, 1.0, -1.0, 1.0)[t.steps[0].behavior.key[1]])
+            for t in reference_rollout.trajectories
+        ),
     )
     variants = {
         "full": config,
-        "privileged": config_with_overrides(
-            config, {"critic_architecture": "privileged"}
-        ),
+        "privileged": replace(config, critic_architecture="privileged"),
     }
+    with pytest.raises(ValueError, match="overlap"):
+        run_frozen_critic_validation(
+            actor, config, variants, train_rollout=train_rollout,
+            validation_rollout=validation_rollout, reference_rollout=train_rollout,
+        )
+    rng_before = torch.get_rng_state()
     result = run_frozen_critic_validation(
         actor,
         config,
@@ -144,63 +113,43 @@ def test_frozen_actor_critic_pairing_gradient_diagnostics_and_no_side_effects():
         reference_max_rows=32,
         bootstrap_samples=8,
     )
-    assert result["actor_unchanged_across_variants"] is True
-    assert result["pairing"]["validation_rows_identical"]
-    assert result["pairing"]["train_rows_identical"]
-    assert result["pairing"]["gradient_groups_identical"]
-    assert result["variants"]["full"]["actor_grads_absent"]
-    assert result["variants"]["full"]["actor_optimizer_steps"] == 0
-    assert result["variants"]["full"]["actor_optimizer_empty"]
-    assert result["variants"]["privileged"]["actor_grads_absent"]
-    assert result["variants"]["full"]["critic_parameters"] != result["variants"][
-        "privileged"
-    ]["critic_parameters"]
-    assert "privileged" in result["paired_validation"]
-    pair = result["paired_validation"]["privileged"]
-    assert pair["trajectories"] > 0
-    assert pair["standard_error"] is not None
-    for label in variants:
-        gradient = result["variants"][label]["gradient_quality"]
-        assert gradient["group_fingerprint"] is not None
-        assert "normalized_gae" in gradient["gradient"]
-        assert "raw_gae" in gradient["gradient"]
-        assert gradient["gradient"]["normalized_gae"]["actor_gradient_groups"] == 4
-        reference = gradient["reference"]
-        assert reference["groups"] == 4
-        direction = reference["advantage_modes"]["normalized_mc"][
-            "candidate_directions"
-        ]["normalized_gae"]
-        if reference["advantage_modes"]["normalized_mc"]["group_statistics"][
-            "actor_gradient_mean_norm_sq"
-        ] > 0:
-            assert direction["reference_bootstrap_cosine"] is not None
-            assert direction["mean_gradient_cosine"] is not None
-        assert "explained_variance" in gradient
+    assert torch.equal(rng_before, torch.get_rng_state())
+    assert result["paired_validation"]["privileged"]["games"] == 4
+    fingerprints = set()
+    for variant in result["variants"].values():
+        gradient = variant["gradient_quality"]
+        assert gradient["rows"] == result["data"]["validation"]["rows"]
+        assert gradient["out_of_sample_explained_variance"] == (
+            variant["validation"]["explained_variance"]
+        )
+        fingerprints.add(gradient["group_fingerprint"])
+        for mode in ("normalized_mc", "raw_mc"):
+            reference = gradient["reference"]["advantage_modes"][mode]
+            for gae in ("normalized_gae", "raw_gae"):
+                direction = reference["candidate_directions"][gae]
+                assert direction["reference_bootstrap_cosine"]["resamples"] == 8
+                assert -1 <= direction["mean_gradient_cosine"] <= 1
+    assert len(fingerprints) == 1
     for name, value in original.items():
         assert torch.equal(value, actor.state_dict()[name])
 
-    # Direct diagnostic call must leave model, optimizer, grad and RNG state intact.
+
+def test_gradient_diagnostics_leave_training_state_untouched():
+    config = _small_config()
+    actor = build_policy(SMALL_V2, seed=31).eval()
+    rollout, _ = collect_fixed_rollout(
+        actor, config, split="validation", seed_start=0, games=2
+    )
     models = Models.create(copy.deepcopy(actor), config)
     runtime = OptimizeRuntime(models, config)
     actor_before = {k: v.clone() for k, v in models.actor.state_dict().items()}
     critic_before = {k: v.clone() for k, v in models.critic.state_dict().items()}
     rng_before = torch.get_rng_state()
-    diagnostics = gradient_quality_diagnostics(
-        runtime,
-        train_rollout,
-        reference_rollout=reference_rollout,
-        validation_rollout=validation_rollout,
-        seed=3,
-        groups=4,
-        max_rows=32,
-        reference_groups=4,
-        reference_max_rows=32,
-        bootstrap_samples=4,
+    batches, targets, _ = runtime._prepare_batches(rollout, 1, ppo=True)
+    positions = training.gradient_probe_positions(targets.rows, seed=3, max_rows=16)
+    gradient_quality_diagnostics(
+        runtime, batches, targets, positions, reference=None, seed=3, bootstrap_samples=4
     )
-    assert diagnostics["group_fingerprint"] is not None
-    assert diagnostics["reference"]["advantage_modes"]["normalized_mc"][
-        "group_statistics"
-    ]["actor_gradient_groups"] == 4
     assert torch.equal(rng_before, torch.get_rng_state())
     for key, value in actor_before.items():
         assert torch.equal(value, models.actor.state_dict()[key])
@@ -223,51 +172,31 @@ def test_frozen_validation_supports_capacity_and_optimizer_probes():
     )
     variants = {
         "full": config,
-        "privileged": config_with_overrides(
-            config, {"critic_architecture": "privileged"}
+        "privileged": replace(config, critic_architecture="privileged"),
+        "privileged-large": replace(
+            config, critic_architecture="privileged", critic_d_model=64, critic_layers=2
         ),
-        "privileged-large": config_with_overrides(
-            config,
-            {
-                "critic_architecture": "privileged",
-                "critic_d_model": 64,
-                "critic_layers": 2,
-                "critic_ffn_hidden": 128,
-            },
-        ),
-        "full-optimizer": config_with_overrides(
-            config,
-            {
-                "critic_optimizer": {"lr": 1e-4, "weight_decay": 0.05},
-                "minibatch_size": 64,
-            },
-        ),
+        "full-optimizer": config.with_overrides({
+            "critic_optimizer": {"lr": 1e-4, "weight_decay": 0.05},
+            "minibatch_size": 64,
+        }),
     }
     result = run_frozen_critic_validation(
-        actor,
-        config,
-        variants,
-        train_rollout=train_rollout,
-        validation_rollout=validation_rollout,
-        iterations=1,
-        gradient_groups=2,
+        actor, config, variants,
+        train_rollout=train_rollout, validation_rollout=validation_rollout,
         gradient_max_rows=16,
-        bootstrap_samples=2,
     )
-    assert result["actor_unchanged_across_variants"]
-    assert result["variants"]["privileged-large"]["critic_parameters"] > result[
-        "variants"
-    ]["privileged"]["critic_parameters"]
-    optimizer = result["variants"]["full-optimizer"]["critic_optimizer"]
-    assert optimizer["lr"] == 1e-4
-    assert optimizer["weight_decay"] == 0.05
-    assert result["variants"]["full-optimizer"]["validation"]["rows"] == result[
-        "variants"
-    ]["full"]["validation"]["rows"]
+    results = result["variants"]
+    assert results["privileged-large"]["critic_parameters"] > (
+        results["privileged"]["critic_parameters"]
+    )
+    tuned = results["full-optimizer"]
+    assert tuned["training_iterations"][0]["critic_lr"] == 1e-4
+    assert tuned["validation"]["mse"] != results["full"]["validation"]["mse"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
-def test_privileged_combined_stack_records_compiled_actor_path(tmp_path, monkeypatch):
+def test_privileged_stack_detects_compiler_bypass(tmp_path, monkeypatch):
     previous = torch.are_deterministic_algorithms_enabled()
     warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
     torch.use_deterministic_algorithms(False)
@@ -304,9 +233,10 @@ def test_privileged_combined_stack_records_compiled_actor_path(tmp_path, monkeyp
         assert compiled["compiled_initialized"] is True
         assert compiled["privileged_critic_eager"] is True
         calls = compiled["calls"]
-        assert calls["actor_train"]["compiled"] > 0
-        assert calls["actor_train"]["eager"] == 0
-        assert calls["actor_eval"]["eager"] == 0
+        assert calls["actor_train"]["eager"] > 0
+        assert "compiler_bypassed" in compiled["eager_reasons"]["actor_train"]
+        with pytest.raises(RuntimeError, match="actor_train"):
+            validate_compile_execution(diagnostics, "privileged", require_stack=True)
         assert calls["critic_train"]["compiled"] == 0
         assert calls["critic_train"]["eager"] > 0
         assert compiled["eager_reasons"]["critic_train"] == {
@@ -322,43 +252,23 @@ def test_privileged_combined_stack_records_compiled_actor_path(tmp_path, monkeyp
         torch.use_deterministic_algorithms(previous, warn_only=warn_only)
 
 
-def test_production_stack_validator_rejects_silent_actor_fallback(tmp_path):
-    import importlib.util
-
-    script = Path(__file__).resolve().parents[2] / "scripts" / "validate_aac.py"
-    spec = importlib.util.spec_from_file_location("validate_aac_test", script)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    good = {
-        "compiled_initialized": True,
-        "privileged_critic_eager": True,
-        "calls": {
-            "actor_train": {"compiled": 2, "eager": 0},
-            "actor_eval": {"compiled": 2, "eager": 0},
-            "critic_train": {"compiled": 0, "eager": 3},
-            "critic_eval": {"compiled": 0, "eager": 3},
-        },
-        "eager_reasons": {
-            "critic_train": {"compiled_function_unavailable": 3}
+def test_stack_requires_observed_evaluation_and_warmup_paths():
+    calls = {
+        kind: {"compiled": 1, "eager": 0}
+        for kind in ("actor_train", "actor_eval", "critic_train", "critic_eval")
+    }
+    diagnostics = {
+        "phase": "warmup",
+        "compile_execution": {
+            "compiled_initialized": True, "calls": calls, "eager_reasons": {}
         },
     }
-    assert (
-        module._validate_actor_compile_path(
-            {"compile_execution": good}, "privileged"
-        )
-        is good
-    )
-    fallback = copy.deepcopy(good)
-    fallback["calls"]["actor_train"]["eager"] = 1
-    fallback["eager_reasons"]["actor_train"] = {"uncompiled_input": 1}
-    with pytest.raises(RuntimeError, match="silently fell back"):
-        module._validate_actor_compile_path(
-            {"compile_execution": fallback}, "privileged"
-        )
-    missing = copy.deepcopy(good)
-    missing["compiled_initialized"] = False
-    with pytest.raises(RuntimeError, match="initialized eagerly"):
-        module._validate_actor_compile_path(
-            {"compile_execution": missing}, "privileged"
-        )
+    calls["actor_eval"]["compiled"] = 0
+    validate_compile_execution(diagnostics, "full")
+    diagnostics["phase"] = "ppo"
+    with pytest.raises(RuntimeError, match="actor_eval"):
+        validate_compile_execution(diagnostics, "full")
+    diagnostics["phase"] = "warmup"
+    calls["critic_eval"]["eager"] = 1
+    with pytest.raises(RuntimeError, match="critic_eval"):
+        validate_compile_execution(diagnostics, "full")

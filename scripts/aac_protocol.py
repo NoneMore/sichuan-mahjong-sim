@@ -7,8 +7,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from mahjong_rl.protocol import PROTOCOL_MANIFEST, build_aac_protocol_manifest
-from mahjong_rl.validation import sha256_json
+from mahjong_rl.protocol import PROTOCOL_MANIFEST, protocol_manifest_text
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,8 +25,7 @@ def main(argv: list[str] | None = None) -> int:
         help="verify a checked-in manifest matches the generated protocol",
     )
     args = parser.parse_args(argv)
-    manifest = build_aac_protocol_manifest()
-    encoded = __import__("json").dumps(manifest, indent=2, sort_keys=True) + "\n"
+    encoded = protocol_manifest_text()
     if args.out is not None:
         if args.out.exists():
             existing = args.out.read_text(encoding="utf-8")
@@ -42,11 +40,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         existing = args.check.read_text(encoding="utf-8")
         if existing != encoded:
-            print(
-                f"protocol manifest differs: {args.check} "
-                f"(generated sha256 {sha256_json(manifest)})",
-                file=sys.stderr,
-            )
+            print(f"protocol manifest differs: {args.check}", file=sys.stderr)
             return 1
     if args.out is None and args.check is None:
         print(encoded, end="")

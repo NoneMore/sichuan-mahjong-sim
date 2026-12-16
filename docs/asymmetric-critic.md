@@ -84,32 +84,9 @@ a per-decision IID variance estimate. The profile reports
 
 ## Controlled validation and protocol
 
-The controlled infrastructure and pre-registered follow-up protocol are
-documented in [AAC controlled validation and protocol](aac-validation-protocol.md):
-
-- `scripts/validate_aac.py stack` runs the combined CUDA AMP + CUDA Graphs +
-  packed attention + Torch Compile stack through training, resume, history
-  verification, Actor-only export and Arena inference. It requires a real
-  Inductor/Triton runtime and rejects silent Actor eager fallback.
-- `scripts/check_ppo_amp.py --critic-architectures full,privileged
-  --torch-compile` compares both Critic architectures on one fixed rollout,
-  reporting numerical parity, throughput, memory, Optimize stage timing,
-  gradient-probe overhead and actual compile execution paths.
-- `scripts/validate_aac.py frozen` freezes an Actor (Baseline v3 P0 by default),
-  trains only Full/Privileged and capacity/optimizer Critic variants on the
-  same rollout and strictly paired validation samples, verifies zero Actor
-  updates/side effects, and reports out-of-sample/validation EV plus gradient
-  variance, noise ratio, normalization sensitivity and direction cosine
-  against an independent large-sample Monte Carlo reference with sampling
-  uncertainty. It uses the existing PPO/warmup runtime instead of changing
-  formal PPO probe triggers.
-- The checked-in [protocol manifest](../rl/reference/aac-validation-protocol/manifest.json)
-  audits the legacy Baseline v3 resolved configuration, fixes the Full-tuned
-  primary control, Full/Privileged x GAE lambda 0.95/1.0 contrasts, equal-game
-  and equal-GPU-time budgets, Validation-only tuning, a fresh Test cohort,
-  disjoint training seed intervals, and superiority/non-inferiority/fallback
-  criteria. Deal-paired uncertainty and training-seed dispersion are reported
-  separately.
+See [AAC controlled validation and protocol](aac-validation-protocol.md) for
+production-stack checks, fixed-rollout Full/Privileged comparisons, frozen
+Actor studies and the pre-registered PPO ablations.
 
 ## Completed validation
 
@@ -119,25 +96,10 @@ documented in [AAC controlled validation and protocol](aac-validation-protocol.m
 - Verified batched value ordering, gradient-probe non-interference, CPU
   recovery and replay, Actor-only export, and rejection of incompatible
   Critic head counts even when parameter shapes match.
-- Verified the privileged combined AMP/graph/packed/compile production stack
-  end to end on Colab T4 with actual CUDA Inductor/Triton: warmup, PPO commits,
-  resume, history verification, Actor-only export and 2v2 Arena inference all
-  completed with compiled Actor training/evaluation and zero Actor eager
-  calls; the Privileged Critic recorded its expected eager path. On the local
-  RTX 2070 without Triton, the stack validator fails explicitly rather than
-  substituting eager execution; the explicit compile-hook tests still assert
-  the same path checks.
-- Ran the fixed-rollout Full-vs-Privileged comparison with actual Inductor on
-  Colab T4: zero skipped updates, compiled-vs-eager gradient/update cosines
-  above 0.9999, expected full-Critic compile and privileged-Critic eager
-  paths, plus throughput, memory, stage timing and gradient-probe overhead
-  measurements. Ran frozen-Actor paired Critic and gradient-quality
-  diagnostics for P0 on the local RTX 2070, including raw/normalized GAE,
-  Monte Carlo reference bootstrap uncertainty and zero Actor/optimizer/RNG
-  side effects. These narrow checks are not playing-strength evidence.
-- Added tests for frozen-Actor pairing, zero Actor/optimizer/grad/RNG side
-  effects, Critic capacity/optimizer probes, gradient normalization and
-  Monte Carlo reference sampling uncertainty, and protocol manifest/seed audits.
+- The initial [PR #74](https://github.com/NoneMore/sichuan-mahjong-sim/pull/74)
+  checks exercised the combined privileged stack and fixed-rollout comparison
+  on Colab T4 with Inductor/Triton. These were execution and numerical checks,
+  not strength evidence or verification of subsequent changes.
 
 [PR #73](https://github.com/NoneMore/sichuan-mahjong-sim/pull/73) records
 the local RTX 2070 throughput smoke test comparing `2c6314f` and `795d696`.

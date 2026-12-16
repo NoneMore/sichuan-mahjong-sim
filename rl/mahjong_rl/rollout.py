@@ -74,6 +74,7 @@ class LearnerSelector:
         self.version = version
         self.amp = amp
         self.graph_runner = graph_runner
+        self.graph_rows = 0
         self.profiler = profiler
         self.adapter = adapter_for_encoding(
             actor.encoding_version,
@@ -118,6 +119,7 @@ class LearnerSelector:
                 profiler=profiler,
             )
             if pending is not None:
+                self.graph_rows += len(requests)
                 return requests, pending
 
         with section("learner_pad"):

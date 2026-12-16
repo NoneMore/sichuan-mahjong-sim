@@ -24,6 +24,7 @@ from mahjong_rl.model import FiniteChecks, critic_values, legal_log_probs
 from mahjong_rl.planning import build_plan
 from mahjong_rl.profiling import gpu_memory_snapshot
 from mahjong_rl.recovery import Models, build_actor, read_commit
+from mahjong_rl.validation import validate_compile_execution
 from torch.nn.utils import parameters_to_vector
 
 
@@ -68,17 +69,12 @@ class OptimizeTimer:
         self.valid_candidates = 0
         self.padded_candidates = 0
 
+    @contextmanager
     def optimize_section(self, name, *, prefix=""):
-        @contextmanager
-        def measure():
-            start = perf_counter()
-            yield
-            key = f"{prefix}{name}"
-            self.sections[key] = self.sections.get(key, 0.0) + (
-                perf_counter() - start
-            )
-
-        return measure()
+        start = perf_counter()
+        yield
+        key = f"{prefix}{name}"
+        self.sections[key] = self.sections.get(key, 0.0) + (perf_counter() - start)
 
 
 def check_rows(rt, runner, batches, targets, positions, rollout_values):
@@ -111,17 +107,11 @@ def check_rows(rt, runner, batches, targets, positions, rollout_values):
         train = predict(public, chosen, critic_inputs, grad=True)
         inference = predict(public, chosen, critic_inputs)
         template = predict(public, chosen, critic_inputs, half=True)
-        if batches.table is not None:
-            padded_public, padded_idx, _ = batches.table.gather(pos)
-            if privileged:
-                padded_critic = batches.table.gather_privileged(
-                    padded_idx, padded_public
-                )
-            else:
-                padded_critic = padded_public
-        else:
-            padded_public = public
-            padded_critic = critic_inputs
+        padded_public, padded_idx, _ = batches.table.gather(pos)
+        padded_critic = (
+            batches.table.gather_privileged(padded_idx, padded_public)
+            if privileged else padded_public
+        )
         padded = predict(padded_public, chosen, padded_critic, grad=True)
         with patch("mahjong_bc.transformer._varlen_attention", padded_attention):
             sdpa = predict(public, chosen, critic_inputs, grad=True)
@@ -200,7 +190,7 @@ def _snapshot(models):
                 key: value.detach().cpu().clone()
                 for key, value in getattr(models, name).state_dict().items()
             }
-            for name in ("actor", "critic", "reference")
+            for name in ("actor", "critic")
         },
         "optimizers": {
             name: deepcopy(getattr(models, name + "_optimizer").state_dict())
@@ -214,9 +204,8 @@ def _snapshot(models):
 
 
 def _restore(models, snapshot):
-    for name in ("actor", "critic", "reference"):
-        getattr(models, name).load_state_dict(snapshot["models"][name])
     for name in ("actor", "critic"):
+        getattr(models, name).load_state_dict(snapshot["models"][name])
         getattr(models, name + "_optimizer").load_state_dict(
             deepcopy(snapshot["optimizers"][name])
         )
@@ -232,7 +221,6 @@ def _models_for_architecture(
         return Models.restore(dict(commit, optimizers=deepcopy(commit["optimizers"])), trial)
     actor = build_actor(commit)
     models = Models.create(actor, trial)
-    models.actor.load_state_dict(commit["models"]["actor"])
     models.reference.load_state_dict(commit["models"]["reference"])
     models.actor_optimizer.load_state_dict(deepcopy(commit["optimizers"]["actor"]))
     if trial.amp:
@@ -242,49 +230,19 @@ def _models_for_architecture(
     return models
 
 
-def _validate_compiled_diagnostics(diag, architecture):
-    report = diag.get("compile_execution")
-    if not isinstance(report, dict):
-        raise RuntimeError("missing compile_execution diagnostics")
-    if not report.get("compiled_initialized"):
-        raise RuntimeError("torch_compile requested but Optimize stayed eager")
-    calls = report["calls"]
-    if calls["actor_train"]["compiled"] <= 0 or calls["actor_train"]["eager"]:
-        raise RuntimeError(
-            "Actor training fell back or never compiled: "
-            f"{report.get('eager_reasons', {})}"
-        )
-    if calls["actor_eval"]["eager"]:
-        raise RuntimeError(
-            "Actor evaluation fell back: "
-            f"{report.get('eager_reasons', {})}"
-        )
-    if architecture == "full":
-        if calls["critic_train"]["compiled"] <= 0 or calls["critic_train"]["eager"]:
-            raise RuntimeError("full Critic did not stay on compiled path")
-    else:
-        if calls["critic_train"]["compiled"] != 0:
-            raise RuntimeError("privileged Critic unexpectedly used compile")
-        if not report.get("privileged_critic_eager"):
-            raise RuntimeError("privileged Critic eager mode not recorded")
-
-
 def _measure_probe(opt, batches, targets, ppo_step, device):
-    # Warm once without state changes, then time with CUDA synchronization.
     opt._actor_gradient_probe(batches, targets, ppo_step)
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+    torch.cuda.synchronize(device)
     start = perf_counter()
     stats = opt._actor_gradient_probe(batches, targets, ppo_step)
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    elapsed = perf_counter() - start
-    return elapsed, stats
+    torch.cuda.synchronize(device)
+    return perf_counter() - start, stats
 
 
 def run_architecture_suite(
     args, commit, base_cfg, fixed, architecture, *, force_fresh_critic=False
 ):
+    device = torch.device(base_cfg.device)
     trial_base = replace(base_cfg, critic_architecture=architecture)
     models_check = _models_for_architecture(
         commit,
@@ -313,13 +271,16 @@ def run_architecture_suite(
         raise RuntimeError(
             "history exceeds the compiled cache; comparison would include eager batches"
         )
-    runner = CUDAGraphV2Runner(models_check.actor, device=torch.device(trial_base.device), amp=True)
+    runner = CUDAGraphV2Runner(models_check.actor, device=device, amp=True)
     consistency = check_rows(
         rt, runner, batches, targets, positions, rollout_values
     )
     probe_seconds, probe_stats = _measure_probe(
-        rt, batches, targets, ppo_step, torch.device(trial_base.device)
+        rt, batches, targets, ppo_step, device
     )
+    snapshot = _snapshot(models_check)
+    initial = [vector(models_check.actor), vector(models_check.critic)]
+    del rt, runner, batches, models_check
 
     layouts = ["packed"] if args.packed_only else ["packed", "padded"]
     modes = list(layouts)
@@ -331,7 +292,6 @@ def run_architecture_suite(
     skips = {}
     compile_execution = {}
     runtimes = {}
-    snapshots = {}
     for mode in modes:
         trial = replace(
             trial_base,
@@ -350,69 +310,56 @@ def run_architecture_suite(
         if trial.torch_compile and not opt.compiled:
             raise RuntimeError(f"{mode} requested torch_compile but Inductor is unavailable")
         runtimes[mode] = (trial, m, opt)
-        snapshots[mode] = _snapshot(m)
         times[mode] = []
         stage_times[mode] = []
         memory_peaks[mode] = []
-
-    def initial_vectors(mode):
-        m = runtimes[mode][1]
-        return [vector(m.actor), vector(m.critic)]
 
     for i in range(args.repeats + 1):
         order = list(times) if i % 2 else list(reversed(times))
         for mode in order:
             trial, m, opt = runtimes[mode]
-            _restore(m, snapshots[mode])
-            if i == 0:
+            if i:
+                # Reuse compiled model identities; the reference is immutable.
+                _restore(m, snapshot)
+            else:
                 grads[mode] = gradients(opt, targets, positions[0], ppo_step)
-            initial = initial_vectors(mode)
+                if trial.torch_compile:
+                    paths = opt.execution_stats()
+                    for name in names:
+                        if name == "critic" and architecture == "privileged":
+                            continue
+                        if not paths["calls"][name + "_train"]["compiled"]:
+                            raise RuntimeError(f"{mode}: eager {name} gradient comparison")
             base_steps = {
                 n: training.optimizer_steps(getattr(m, n + "_optimizer"))
                 for n in names
             }
             shuffle = torch.Generator().manual_seed(seed)
             timer = OptimizeTimer()
-            device = torch.device(trial.device)
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-                before_allocated = int(torch.cuda.memory_allocated(device))
-                before_reserved = int(torch.cuda.memory_reserved(device))
-                torch.cuda.reset_peak_memory_stats(device)
-            else:
-                before_allocated = before_reserved = 0
+            torch.cuda.synchronize(device)
+            before_allocated = torch.cuda.memory_allocated(device)
+            before_reserved = torch.cuda.memory_reserved(device)
+            torch.cuda.reset_peak_memory_stats(device)
             start = perf_counter()
-            diag = opt.optimize(
-                fixed, 1, shuffle, profiler=timer, ppo_step=ppo_step
-            )
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
+            diag = opt.optimize(fixed, 1, shuffle, profiler=timer, ppo_step=ppo_step)
+            torch.cuda.synchronize(device)
             elapsed = perf_counter() - start
-            memory = gpu_memory_snapshot(device)
-            memory_entry = (
-                {
-                    "before_allocated_bytes": before_allocated,
-                    "before_reserved_bytes": before_reserved,
-                    "peak_allocated_bytes": memory["max_allocated_bytes"],
-                    "peak_reserved_bytes": memory["max_reserved_bytes"],
-                    "optimize_peak_allocated_delta_bytes": max(
-                        0, memory["max_allocated_bytes"] - before_allocated
-                    ),
-                    "optimize_peak_reserved_delta_bytes": max(
-                        0, memory["max_reserved_bytes"] - before_reserved
-                    ),
-                }
-                if memory is not None
-                else None
-            )
             if trial.torch_compile:
-                _validate_compiled_diagnostics(diag, architecture)
-            if trial.torch_compile:
-                compile_execution[mode] = diag["compile_execution"]
+                compile_execution[mode] = validate_compile_execution(diag, architecture)
             if i:
                 times[mode].append(elapsed)
                 stage_times[mode].append(dict(timer.sections))
-                memory_peaks[mode].append(memory_entry)
+                memory = gpu_memory_snapshot(device)
+                memory_peaks[mode].append({
+                    "peak_allocated_bytes": memory["max_allocated_bytes"],
+                    "peak_reserved_bytes": memory["max_reserved_bytes"],
+                    "optimize_peak_allocated_delta_bytes": (
+                        memory["max_allocated_bytes"] - before_allocated
+                    ),
+                    "optimize_peak_reserved_delta_bytes": (
+                        memory["max_reserved_bytes"] - before_reserved
+                    ),
+                })
             else:
                 compile_first[mode] = elapsed
                 updates[mode] = [
@@ -459,46 +406,14 @@ def run_architecture_suite(
             key: statistics.median(entry.get(key, 0.0) for entry in stage_times[mode])
             for key in keys
         }
-        if memory_peaks[mode] and memory_peaks[mode][0] is not None:
-            entries = memory_peaks[mode]
-            report["memory_peak"][mode] = {
-                "before_allocated_bytes": entries[-1]["before_allocated_bytes"],
-                "before_reserved_bytes": entries[-1]["before_reserved_bytes"],
-                "max_peak_allocated_bytes": max(
-                    entry["peak_allocated_bytes"] for entry in entries
-                ),
-                "max_peak_reserved_bytes": max(
-                    entry["peak_reserved_bytes"] for entry in entries
-                ),
-                "max_optimize_peak_allocated_delta_bytes": max(
-                    entry["optimize_peak_allocated_delta_bytes"]
-                    for entry in entries
-                ),
-                "max_optimize_peak_reserved_delta_bytes": max(
-                    entry["optimize_peak_reserved_delta_bytes"]
-                    for entry in entries
-                ),
-            }
-        else:
-            report["memory_peak"][mode] = None
+        entries = memory_peaks[mode]
+        report["memory_peak"][mode] = {
+            "max_" + key: max(entry[key] for entry in entries) for key in entries[0]
+        }
     report["gradient_probe"] = {
         "seconds": probe_seconds,
-        "stats": {
-            key: value
-            for key, value in probe_stats.items()
-            if key
-            in (
-                "actor_gradient_groups",
-                "actor_gradient_rows_per_group",
-                "actor_gradient_variance",
-                "actor_gradient_mean_norm_sq",
-                "actor_gradient_noise_ratio",
-            )
-        },
-        "fraction_of_packed_eager_optimize": probe_seconds
-        / report["seconds_median"]["packed"]
-        if "packed" in report["seconds_median"]
-        else None,
+        "stats": probe_stats,
+        "fraction_of_packed_eager_optimize": probe_seconds / report["seconds_median"]["packed"],
     }
     for label, pair in [("grad", grads), ("update", updates)]:
         if not args.packed_only:
@@ -507,7 +422,6 @@ def run_architecture_suite(
                 for n, a, b in zip(names, pair["packed"], pair["padded"], strict=True)
             }
         if args.torch_compile:
-            report[f"{label}_compiled_vs_eager"] = {}
             for layout in layouts:
                 report[f"{label}_{layout}_compiled_vs_eager"] = {
                     n: compare(a, b)
@@ -522,7 +436,7 @@ def parse_architectures(value):
     if value is None:
         return None
     parts = [part.strip() for part in value.split(",") if part.strip()]
-    if not parts or any(part not in ("full", "privileged") for part in parts):
+    if not parts or len(parts) != len(set(parts)) or not set(parts) <= {"full", "privileged"}:
         raise ValueError("critic architectures must be 'full', 'privileged', or 'full,privileged'")
     return parts
 
@@ -563,9 +477,10 @@ def main():
         concurrent_games=args.games,
         packed_attention=True,
         torch_compile=False,
+        actor_gradient_probe_interval=0,
     )
-    if not cfg.amp or cfg.max_history_len is not None or args.repeats < 1:
-        parser.error("requires CUDA AMP, full history and positive repeats")
+    if not cfg.amp or cfg.max_history_len is not None or args.repeats < 1 or args.games < 2:
+        parser.error("requires CUDA AMP, full history, at least two games and positive repeats")
     device = torch.device(cfg.device)
     requested = architectures or [base_architecture]
     collection_cfg = replace(
@@ -597,8 +512,7 @@ def main():
             suites[architecture] = run_architecture_suite(
                 args, commit, cfg, fixed, architecture, force_fresh_critic=True
             )
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
+            torch.cuda.empty_cache()
         report = {
             "rows": next(iter(suites.values()))["rows"],
             "seed": seed,

@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import os
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from .config import TrainConfig
+from mahjong_eval.arena import seeds_sha256
+
+from .config import TrainSettings
 from .validation import (
-    config_with_overrides,
     intervals_overlap,
     scan_split_seeds,
-    seeds_digest,
     sha256_json,
     training_seed_interval,
 )
+
 
 def _repo_root() -> Path:
     candidates = []
@@ -68,58 +67,21 @@ def _baseline_v3_manifest() -> dict[str, Any]:
     return json.loads(BASELINE_V3_MANIFEST.read_text(encoding="utf-8"))
 
 
-def _audit_effective_baseline_config(
-    raw: dict[str, Any], resolved: dict[str, Any]
-) -> dict[str, Any]:
+def full_tuned_settings() -> TrainSettings:
+    raw = _baseline_v3_manifest()["training"]["config"]
+    return TrainSettings.from_dict(raw).with_overrides(FULL_TUNED_OVERRIDES)
+
+
+def _audit_effective_baseline_config(raw: dict, resolved: dict) -> dict:
+    # Keep the audit focused on omissions; explicit values are in raw_config.
     return {
-        "critic_architecture": {
-            "raw": raw.get("critic_architecture"),
-            "resolved": resolved["critic_architecture"],
-            "note": "omitted in Baseline v3 raw config; resolves to the 'full' control Critic",
-        },
-        "critic_lr": {
-            "raw": raw["critic_optimizer"]["lr"],
-            "resolved": resolved["critic_optimizer"]["lr"],
-        },
-        "critic_optimizer_weight_decay": {
-            "raw": raw["critic_optimizer"].get("weight_decay"),
-            "resolved": resolved["critic_optimizer"]["weight_decay"],
-            "note": "omitted in Baseline v3 raw config; resolves to AdamW default 0.01",
-        },
-        "critic_optimizer_fused": {
-            "raw": raw["critic_optimizer"].get("fused"),
-            "resolved": resolved["critic_optimizer"]["fused"],
-        },
-        "critic_lr_schedule": {
-            "raw": raw.get("critic_lr_schedule"),
-            "resolved": resolved["critic_lr_schedule"],
-        },
-        "actor_gradient_probe_interval": {
-            "raw": raw.get("actor_gradient_probe_interval"),
-            "resolved": resolved["actor_gradient_probe_interval"],
-        },
-        "packed_attention": {
-            "raw": raw.get("packed_attention"),
-            "resolved": resolved["packed_attention"],
-        },
-        "amp": {"raw": raw.get("amp"), "resolved": resolved["amp"]},
-        "length_bucketing": {
-            "raw": raw.get("length_bucketing"),
-            "resolved": resolved["length_bucketing"],
-        },
-        "cuda_graphs": {
-            "raw": raw.get("cuda_graphs"),
-            "resolved": resolved["cuda_graphs"],
-        },
-        "torch_compile": {
-            "raw": raw.get("torch_compile"),
-            "resolved": resolved["torch_compile"],
-        },
-        "kl_coef": {"raw": raw.get("kl_coef"), "resolved": resolved["kl_coef"]},
-        "gae_lambda": {
-            "raw": raw.get("gae_lambda"),
-            "resolved": resolved["gae_lambda"],
-        },
+        key: resolved[key]
+        for key in ("critic_architecture", "critic_lr_schedule", "actor_gradient_probe_interval")
+        if key not in raw
+    } | {
+        "critic_optimizer." + key: value
+        for key, value in resolved["critic_optimizer"].items()
+        if key not in raw["critic_optimizer"]
     }
 
 
@@ -139,6 +101,8 @@ def _budget(config: dict[str, Any]) -> dict[str, Any]:
 
 def _test_cohort(start: int, count: int) -> dict[str, Any]:
     seeds = scan_split_seeds("test", start=start, count=count)
+    if seeds[-1] >= start + 100_000:
+        raise ValueError("test cohort exceeds the audited range")
     return {
         "split": "test",
         "selection": (
@@ -150,7 +114,7 @@ def _test_cohort(start: int, count: int) -> dict[str, Any]:
         "seed_count": count,
         "first_seed": seeds[0],
         "last_seed": seeds[-1],
-        "seeds_sha256": seeds_digest(seeds),
+        "seeds_sha256": seeds_sha256(seeds),
     }
 
 
@@ -168,7 +132,7 @@ def _validation_cohort() -> dict[str, Any]:
         "seed_count": VALIDATION_COHORT_COUNT,
         "first_seed": seeds[0],
         "last_seed": seeds[-1],
-        "seeds_sha256": seeds_digest(seeds),
+        "seeds_sha256": seeds_sha256(seeds),
     }
 
 
@@ -191,12 +155,12 @@ def _seed_audit(
             start=replicate["train_seed_start"],
             games=tuned_budget["total_learner_games"],
         )
-        replicates.append({**replicate, "training_seed_interval": interval})
+        replicates.append({**replicate, "interval": interval})
     all_labelled = [
         (f"baseline-v3/{label}", interval)
         for label, interval in baseline_intervals.items()
     ] + [
-        (f"protocol/{entry['label']}", entry["training_seed_interval"])
+        (f"protocol/{entry['label']}", entry["interval"])
         for entry in replicates
     ]
     overlaps = []
@@ -208,15 +172,7 @@ def _seed_audit(
         raise ValueError(f"protocol training seed intervals overlap: {overlaps}")
     return {
         "baseline_v3_intervals": baseline_intervals,
-        "new_replicate_intervals": [
-            {
-                "label": entry["label"],
-                "run_seed": entry["run_seed"],
-                "train_seed_start": entry["train_seed_start"],
-                "interval": entry["training_seed_interval"],
-            }
-            for entry in replicates
-        ],
+        "new_replicate_intervals": replicates,
         "arms_within_replicate_share_interval": True,
         "shared_interval_rationale": (
             "Control and treatment arms at the same replicate use the same "
@@ -229,13 +185,12 @@ def _seed_audit(
     }
 
 
-@lru_cache(maxsize=1)
-def _build_manifest_cached() -> dict[str, Any]:
+def build_aac_protocol_manifest() -> dict[str, Any]:
     baseline_manifest = _baseline_v3_manifest()
     baseline_raw = baseline_manifest["training"]["config"]
-    baseline_config = TrainConfig.from_dict(baseline_raw)
+    baseline_config = TrainSettings.from_dict(baseline_raw)
     baseline_resolved = baseline_config.to_dict()
-    full_tuned_config = config_with_overrides(baseline_config, FULL_TUNED_OVERRIDES)
+    full_tuned_config = baseline_config.with_overrides(FULL_TUNED_OVERRIDES)
     full_tuned_resolved = full_tuned_config.to_dict()
     arm_overrides = {
         "full_tuned_lambda095": {"critic_architecture": "full", "gae_lambda": 0.95},
@@ -251,16 +206,19 @@ def _build_manifest_cached() -> dict[str, Any]:
     }
     arms = {}
     for label, overrides in arm_overrides.items():
-        config = config_with_overrides(full_tuned_config, overrides)
+        config = full_tuned_config.with_overrides(overrides).to_dict()
         arms[label] = {
             "overrides_from_full_tuned": overrides,
-            "resolved_config": config.to_dict(),
-            "budget": _budget(config.to_dict()),
+            "resolved_config": config,
+            "budget": _budget(config),
         }
     test_cohort = _test_cohort(TEST_COHORT_START, TEST_COHORT_COUNT)
     validation_cohort = _validation_cohort()
     baseline_test = baseline_manifest["test"]
     baseline_test_range = (100_000_000, 100_100_000)
+    prior = _test_cohort(baseline_test_range[0], baseline_test["seed_count"])
+    if prior["seeds_sha256"] != baseline_test["seeds_sha256"]:
+        raise ValueError("Baseline v3 Test cohort does not match the audited range")
     if not (
         test_cohort["range_end"] <= baseline_test_range[0]
         or test_cohort["range_start"] >= baseline_test_range[1]
@@ -335,11 +293,11 @@ def _build_manifest_cached() -> dict[str, Any]:
                 "evaluation cohorts."
             ),
             "fixed_common_conditions": {
-                "critic_d_model": 64,
-                "critic_layers": 1,
-                "critic_heads": 4,
-                "critic_ffn_hidden": 128,
-                "actor_gradient_probe_interval": 16,
+                "initial_actor": baseline_manifest["checkpoints"]["models"]["p0"],
+                "replicate_overrides": (
+                    "Replace run_seed and train_seed_start in every arm template "
+                    "with the corresponding audited replicate values before training."
+                ),
                 "device_and_runtime": "same verified GPU runtime for all arms",
             },
         },
@@ -369,7 +327,7 @@ def _build_manifest_cached() -> dict[str, Any]:
             ],
             "paired_outputs": [
                 "validation explained variance",
-                "paired per-trajectory squared-error difference with 95% CI",
+                "paired per-trajectory squared-error difference with game-clustered 95% CI",
                 "train pre/post-update vs validation EV gaps",
                 "actor gradient variance/noise ratio and normalization sensitivity",
                 "cosine to independent large-sample Monte Carlo reference with "
@@ -446,6 +404,7 @@ def _build_manifest_cached() -> dict[str, Any]:
                 ),
             },
             "acceptance_criteria": {
+                "decision_order": "Invalidate first; regression/fallback takes precedence over non-inferiority. Otherwise test superiority, then non-inferiority; report unresolved cases as inconclusive.",
                 "margin_definition": {
                     "non_inferiority_margin_delta": NON_INFERIORITY_MARGIN,
                     "units": "same signed per-seat score per deal scale as the primary endpoint",
@@ -488,13 +447,11 @@ def _build_manifest_cached() -> dict[str, Any]:
                 ),
             },
             "training_seed_design": {
-                "replicates": seed_audit["new_replicate_intervals"],
-                "arms_within_replicate_share_interval": seed_audit[
-                    "arms_within_replicate_share_interval"
-                ],
-                "shared_interval_rationale": seed_audit[
-                    "shared_interval_rationale"
-                ],
+                "equal_time_audit": (
+                    "The audited intervals are for equal games only. For equal time, "
+                    "audit actual committed games before evaluation; independent "
+                    "replicate and baseline intervals must remain disjoint."
+                ),
                 "tuning_split": "validation only",
                 "confirmation_split": "fresh test cohort",
                 "seed_audit": seed_audit,
@@ -502,7 +459,7 @@ def _build_manifest_cached() -> dict[str, Any]:
                     "seeds_sha256": baseline_test["seeds_sha256"],
                     "seed_count": baseline_test["seed_count"],
                     "selection": baseline_test["selection"],
-                    "audited_range": [100_000_000, 100_100_000],
+                    "audited_range": list(baseline_test_range),
                     "fresh_cohort_disjoint": True,
                 },
             },
@@ -526,10 +483,6 @@ def _build_manifest_cached() -> dict[str, Any]:
             "no full PPO ablation, three-seed confirmation or scaled training is executed by this protocol artifact alone",
         ],
     }
-
-
-def build_aac_protocol_manifest() -> dict[str, Any]:
-    return copy.deepcopy(_build_manifest_cached())
 
 
 def protocol_manifest_text() -> str:

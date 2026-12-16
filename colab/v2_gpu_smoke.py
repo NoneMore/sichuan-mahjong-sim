@@ -100,10 +100,6 @@ def main() -> int:
     packed_attention = _env_bool("MAHJONG_RL_PACKED_ATTENTION", True)
     torch_compile = _env_bool("MAHJONG_RL_TORCH_COMPILE", False)
     gradient_probe = _env_int("MAHJONG_RL_GRADIENT_PROBE_INTERVAL", None)
-    critic_d_model = _env_int("MAHJONG_RL_CRITIC_D_MODEL", None)
-    critic_layers = _env_int("MAHJONG_RL_CRITIC_LAYERS", None)
-    critic_heads = _env_int("MAHJONG_RL_CRITIC_HEADS", None)
-    critic_ffn_hidden = _env_int("MAHJONG_RL_CRITIC_FFN_HIDDEN", None)
 
     rl_config: dict = {
         "device": device,
@@ -127,12 +123,8 @@ def main() -> int:
         rl_config["critic_architecture"] = critic_architecture
     if gradient_probe is not None:
         rl_config["actor_gradient_probe_interval"] = gradient_probe
-    for key, value in (
-        ("critic_d_model", critic_d_model),
-        ("critic_layers", critic_layers),
-        ("critic_heads", critic_heads),
-        ("critic_ffn_hidden", critic_ffn_hidden),
-    ):
+    for key in ("critic_d_model", "critic_layers", "critic_heads", "critic_ffn_hidden"):
+        value = _env_int(f"MAHJONG_RL_{key.upper()}")
         if value is not None:
             rl_config[key] = value
     if max_history_len is not None:
@@ -208,31 +200,14 @@ def main() -> int:
     last_diagnostics = commit["last_diagnostics"]
     compile_execution = last_diagnostics.get("compile_execution")
     if torch_compile:
-        if not isinstance(compile_execution, dict):
-            raise SystemExit(
-                "torch_compile instrumentation missing compile_execution diagnostics"
+        from mahjong_rl.history import read_committed_entries
+        from mahjong_rl.validation import validate_compile_execution
+
+        for entry in read_committed_entries(run_dir, commit):
+            validate_compile_execution(
+                entry["diagnostics"], commit["config"]["critic_architecture"],
+                require_stack=cuda_graphs and packed_attention,
             )
-        calls = compile_execution["calls"]
-        if not compile_execution.get("compiled_initialized"):
-            raise SystemExit("torch_compile fell back to eager Optimize initialization")
-        if calls["actor_train"]["compiled"] <= 0 or calls["actor_train"]["eager"]:
-            raise SystemExit(
-                "Actor did not stay on the compiled production path: "
-                f"{compile_execution.get('eager_reasons')}"
-            )
-        if calls["actor_eval"]["eager"]:
-            raise SystemExit(
-                "Actor evaluation fell back to eager: "
-                f"{compile_execution.get('eager_reasons')}"
-            )
-        if critic_architecture == "full":
-            if calls["critic_train"]["compiled"] <= 0 or calls["critic_train"]["eager"]:
-                raise SystemExit("full Critic did not stay on compiled path")
-        elif critic_architecture == "privileged":
-            if calls["critic_train"]["compiled"] != 0:
-                raise SystemExit("privileged Critic unexpectedly used compile")
-            if not compile_execution.get("privileged_critic_eager"):
-                raise SystemExit("privileged Critic eager path not recorded")
     _run(
         [*rl_cmd, "export", "--run-dir", str(run_dir), "--out", str(export_path)],
         cwd=work,

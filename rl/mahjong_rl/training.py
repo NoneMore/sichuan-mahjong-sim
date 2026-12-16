@@ -105,9 +105,10 @@ def prepare_targets(
         normalize(raw_advantages).float(),
         torch.tensor(returns, dtype=torch.float32),
         torch.tensor(mc, dtype=torch.float32),
-        raw_advantages.float(),
+        raw_advantages,
     )
-    for name in ("old_logs", "advantages", "returns", "mc", "raw_advantages"):
+    # normalize already checked the raw float64 advantages.
+    for name in ("old_logs", "advantages", "returns", "mc"):
         require_finite(getattr(targets, name), name)
     return targets
 
