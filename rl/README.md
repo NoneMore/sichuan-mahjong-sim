@@ -150,7 +150,7 @@ below:
 | `epochs`, `minibatch_size` | 2, 128 | Shared passes and eligible rows per minibatch |
 | `actor_optimizer`, `critic_optimizer` | AdamW, `lr` of 0.0001 and 0.0003 | Accepts `lr`, `betas`, `eps`, `weight_decay`, `amsgrad`, and on CUDA `fused`/`foreach` (defaults to `fused=true` on CUDA) |
 | `critic_architecture` | `full` | `full` keeps the existing control Critic; `privileged` selects the experimental fixed-size, history-free Critic using `TrainingHiddenView` (Encoding v2 only) |
-| `critic_d_model`, `critic_layers`, `critic_heads`, `critic_ffn_hidden` | 64, 1, 4, 128 | Privileged Critic size and depth (`critic_d_model` must be divisible by `critic_heads`) |
+| `critic_d_model`, `critic_layers`, `critic_heads`, `critic_ffn_hidden` | 64, 2, 4, 128 | Privileged Critic size and depth (`critic_d_model` must be divisible by `critic_heads`) |
 | `actor_lr_schedule`, `critic_lr_schedule`, `entropy_schedule` | Constant | Optional `linear` or `cosine` schedules with `horizon` and `end_factor` |
 | `actor_gradient_probe_interval` | 0 | Probe pre-update Actor gradient variance every N PPO iterations (0 disables); see the [AAC diagnostics](../docs/asymmetric-critic.md#diagnostics) |
 | `actor_max_grad_norm`, `critic_max_grad_norm` | 0.5, 0.5 | Independent gradient clipping limits |
@@ -176,7 +176,9 @@ audit, `last_diagnostics`, and a fixed-size `history` anchor referencing
 immutable v3 opponents beginning at P0 and copies of any fixed opponents.
 Resume uses these copies, not the original checkpoint paths. Privileged
 runs also check the Critic input schema and architecture, including changes
-to the attention head count that preserve parameter shapes.
+to the attention head count that preserve parameter shapes. Privileged
+schema v1 runs cannot resume with the v2 Critic; their Actor can still
+be exported as a standalone policy.
 
 With `torch_compile` enabled, committed diagnostics include
 `compile_execution` call-path counts and eager reasons so validation can

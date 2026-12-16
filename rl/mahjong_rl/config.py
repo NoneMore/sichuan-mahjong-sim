@@ -149,7 +149,7 @@ class TrainSettings:
     critic_optimizer: AdamWConfig = field(default_factory=lambda: AdamWConfig(lr=3e-4))
     critic_architecture: str = "full"
     critic_d_model: int = 64
-    critic_layers: int = 1
+    critic_layers: int = 2
     critic_heads: int = 4
     critic_ffn_hidden: int = 128
     actor_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)

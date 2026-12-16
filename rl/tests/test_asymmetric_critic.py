@@ -70,15 +70,15 @@ def test_privileged_config_rejects_incompatible_models(tmp_path: Path, bc_checkp
 
 
 def test_critic_uses_hidden_facts_and_checks_exchange_completion(small_v2_model):
-    models = Models.create(small_v2_model, TrainConfig(**PRIVILEGED))
+    models = Models.create(small_v2_model, TrainConfig(critic_architecture="privileged"))
     inputs = _privileged_inputs()
     values = models.critic(inputs)
-    changed = replace(
-        inputs,
-        hand_counts=torch.flip(inputs.hand_counts, dims=[1]),
-        pass_locks=1 - inputs.pass_locks,
-    )
-    assert not torch.allclose(values, models.critic(changed))
+    for changed in (
+        replace(inputs, hand_counts=torch.flip(inputs.hand_counts, dims=[1])),
+        replace(inputs, pass_locks=1 - inputs.pass_locks),
+        replace(inputs, exchanges=(inputs.exchanges + 1) % 27),
+    ):
+        assert not torch.allclose(values, models.critic(changed))
     incomplete = replace(inputs, exchange_complete=torch.zeros_like(inputs.exchange_complete))
     with pytest.raises(ValueError, match="exchange"):
         models.critic(incomplete)
@@ -260,6 +260,12 @@ def test_aac_cpu_train_recovery_export_and_replay(tmp_path, small_v2_model, monk
     write_commit(interrupted, right)
     with pytest.raises(ValueError, match="Critic architecture"):
         run.resume(interrupted, ppo_iterations=2)
+
+    # Older privileged schema versions are rejected even if tensor keys match.
+    left["models"]["critic"]["privileged_spec"][0] = 1
+    write_commit(control, left)
+    with pytest.raises(ValueError, match="Critic architecture"):
+        run.resume(control, ppo_iterations=2)
 
 
 def test_aac_trace_preserves_training_channel(tmp_path):
