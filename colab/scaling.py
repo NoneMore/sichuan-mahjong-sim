@@ -1,4 +1,4 @@
-"""Run chunked PPO or evaluate its published milestones (see scaling/README.md)."""
+"""Run chunked PPO or evaluate its published milestones (see colab/README.md)."""
 
 import csv
 import hashlib

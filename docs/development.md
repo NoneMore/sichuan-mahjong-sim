@@ -10,22 +10,16 @@ documentation that materially helps understanding, development or verification;
 remove repetition, unnecessary defensive caveats and stale details. Keep shared
 conventions discoverable from the [project README](../README.md).
 
-Working materials serve the work at hand. Keep findings only while they help
-understand, develop or verify the current system; do not require past work
-to understand or use the current development baseline.
-
 ## Running
 
-The workspace contains the dependency-free simulator core and a
-[neural encoding crate](../crates/neural/README.md) that consumes the public
-core API. Both declare Rust 1.75 as their minimum; use a recent stable
-toolchain locally and leave minimum-version verification to CI:
+Use recent stable Rust locally; CI checks the minimum version.
 
-```text
+```sh
 cargo build --workspace --release
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
+python scripts/check_docs.py
 ```
 
 ### Python environment
@@ -39,30 +33,14 @@ global Python or user site-packages.
 
 ## Continuous integration
 
-Markdown links, anchors, and fenced-code balance are checked by the
-[docs CI workflow](../.github/workflows/docs-ci.yml) using
-`python3 scripts/check_docs.py` from the repository root. This check is
-independent of Rust/Python dependencies and does not probe external URLs.
+[Docs CI](../.github/workflows/docs-ci.yml) checks local links, anchors and
+fences, not external URLs. See [Rust CI](../.github/workflows/rust-ci.yml)
+and [Python CI](../.github/workflows/python-ci.yml) for full checks, including
+the [separate native binding](../online/README.md#build-and-verify).
 
-[The Python CI workflow](../.github/workflows/python-ci.yml) runs policy
-checkpoint tests and builds the native wheel for
-[online verification](../online/README.md#build-and-verify) and
-[RL tests](../rl/README.md#recovery-and-diagnostics).
-
-[The Rust CI workflow](../.github/workflows/rust-ci.yml) runs on pull requests
-targeting `main`, pushes to `main`, and manual dispatch. Its stable job checks
-formatting, warning-denied Clippy, Debug and Release tests across all workspace
-targets, doctests, and warning-denied rustdoc. The separate MSRV job checks all
-workspace targets with Rust 1.75.0, the minimum declared by both packages. Builds
-and tests use the committed root lockfile.
-
-[The Linux prebuilt workflow](../.github/workflows/linux-prebuilt.yml) builds
-and smoke-tests Linux x86_64 `mahjong_bc`, `mahjong_eval` (`cp312-abi3`), and
-`mahjong_rl` wheels using a read-only token. A separate publish job obtains
-write permission only after the verified bundle is uploaded. Pushes to `main`
-and manual dispatch from `main` create **commit-specific**, non-overwritten
-`prebuilt-<12-character-commit-SHA>` prereleases. Pushing a `vMAJOR.MINOR.PATCH`
-tag creates a versioned Release without replacing an existing Release or tag.
+[Linux prebuilts](../.github/workflows/linux-prebuilt.yml) bundle the three
+tested x86-64 wheels without overwriting releases. Use a version tag or
+`prebuilt-<12-character-commit-SHA>` for [Colab](../colab/README.md).
 
 Run the relevant checks locally before submitting changes. For game changes,
 verify legality, information isolation, tile conservation, zero-sum settlement

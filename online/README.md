@@ -53,8 +53,8 @@ without `ID=` (or objects with `kind` and `checkpoint`). Checkpoint and
 
 `finalize DIR` republishes `summary.json` from the saved plan and records of a
 cleanly closed run. `analyze` loads Arena runs as `LABEL=DIR[@POLICY]` (and
-`analysis.load_blocks_csv` loads exported CSV tables including
-`rl/reference/baseline-v1` and `baseline-v2`). Older `lockstep` Arena runs
+`analysis.load_blocks_csv` loads exported tables such as the
+[RL Test blocks](../rl/README.md#reference-policies-and-evidence)). Older `lockstep` Arena runs
 remain readable but cannot be executed. Paired analysis always requires matching
 deal seeds and checks seating design, scheduler, and runtime provenance unless
 `--allow-runtime-mismatch` is supplied. Use the original evaluator to read
@@ -64,7 +64,6 @@ legacy `compare` directories, or load their exported block CSVs.
 
 ```python
 from mahjong_eval import Env, TeacherCache, Terminal
-from mahjong_eval.execution import Choice, GameSpec, NativeTeacher, execute_games
 
 env = Env(decision_limit=10000)
 cache = TeacherCache(budget_bytes=0)

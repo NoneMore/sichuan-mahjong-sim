@@ -12,95 +12,118 @@ colab upload -s mahjong artifacts/rl-baseline-v2/models/bc.pt content/bc-run-res
 colab exec -s mahjong --timeout 1800 -f colab/rl_train_arena.py
 ```
 
-`rl_train_arena.py` trains or resumes PPO from the uploaded checkpoint, exports
-the committed policy, and runs a 2v2 Arena matchup against the initial
-checkpoint on validation deals. See the
-[RL CLI](../rl/README.md#train-resume-and-export) and
-[Arena documentation](../online/README.md) for full-size runs and options.
-Stop the runtime with `colab stop -s mahjong` after saving anything you need.
+`rl_train_arena.py` trains or resumes [PPO](../rl/README.md), exports the
+committed policy and plays the initial checkpoint in 2v2 validation Arena.
+Save state before `colab stop -s mahjong`.
 
 ## Runtime selection
 
-Bootstrap installs the three wheels from a
-[Linux prebuilt release](../docs/development.md#continuous-integration)
-without replacing Colab's PyTorch or NumPy. In `auto` mode it checks for the
-newest commit-addressed or versioned release, reusing its Drive cache entry
-when present (if mounted). A missing or unusable release falls back to a usable
-Drive entry, then to a source build from a clean checkout.
+Bootstrap uses [Linux wheels](../docs/development.md#continuous-integration)
+without replacing PyTorch or NumPy. Auto tries the latest release (reusing
+cached wheels), a usable Drive entry, then a clean source build.
+Pass overrides with `colab exec --env KEY=VALUE`:
 
-Use `colab exec --env KEY=VALUE` to override a recipe setting:
-
-| Variable | Use |
-| --- | --- |
-| `MAHJONG_PREBUILT_TAG` | Pin a release by its full tag; do not substitute a source build if unavailable. Defaults to `auto`. |
-| `MAHJONG_PREBUILT` | Use a local archive in preference to Drive or GitHub. |
-| `MAHJONG_OFFLINE=1` | Use a local archive or Drive cache only; do not download or build. |
-| `MAHJONG_DRIVE_DIR` | Override `/content/drive/MyDrive/mahjong-colab`. |
-| `MAHJONG_DRIVE_PREFER_CACHE=1` | Try Drive before contacting GitHub. |
-| `MAHJONG_FORCE_BUILD=1` | With `auto`, bypass prebuilt lookup and build from a clean checkout or `/content/repo.bundle`. |
+- Pin `MAHJONG_PREBUILT_TAG=prebuilt-<12-char-sha>` to prevent source fallback,
+  or supply a local archive via `MAHJONG_PREBUILT`. `MAHJONG_OFFLINE=1` permits
+  only local or Drive bundles.
+- `MAHJONG_DRIVE_DIR` defaults to `/content/drive/MyDrive/mahjong-colab`.
+  `MAHJONG_DRIVE_PREFER_CACHE=1` checks Drive before GitHub.
+- With auto, `MAHJONG_FORCE_BUILD=1` builds from a clean checkout or
+  `/content/repo.bundle`.
 
 ## Save, restore and resume
 
-Save the runtime and experiment directories before switching VMs:
+For ordinary runs, stop writers and snapshot the runtime and
+[recognized experiment paths](bootstrap.py). Mount Drive on both VMs to
+mirror and restore the archive, or transfer `/content/mahjong-state.tar.gz`
+yourself. Restore checks local storage before Drive and refuses overwrites.
 
 ```sh
 colab exec -s mahjong --timeout 600 -f colab/bootstrap.py --env MAHJONG_ACTION=snapshot
-```
-
-Restore on a fresh VM and resume RL with the saved wheels. Older PPO bundles
-can still supply those wheels; their offline collector and preparer are not
-installed.
-
-```sh
+# On a fresh VM with the same Drive mounted:
 colab exec -s new --timeout 900 -f colab/bootstrap.py --env MAHJONG_ACTION=restore
 colab exec -s new --timeout 1800 -f colab/rl_train_arena.py \
   --env MAHJONG_RL_RESUME=1 --env MAHJONG_ARENA_OUT=/content/arena-rl-resumed
 ```
 
-For longer Drive-persisted PPO scaling runs and milestone evaluations, see the
-[RL scaling workflow](scaling/README.md).
+## Chunked PPO scaling
 
-## Encoding v2 Transformer GPU smoke test
+Mount Drive and bootstrap a pinned release as above. Use one writer per
+experiment across VMs. Upload the initial checkpoint only for a new run:
 
-Run an end-to-end Encoding v2 Mahjong Transformer PPO smoke test (random init
-or uploaded checkpoint, Critic warmup, PPO resume, profiling, export, and 2v2
-Arena vs Teacher) on a bootstrapped Colab T4 VM:
+```sh
+colab upload -s mahjong artifacts/rl-baseline-v1/models/bc.pt content/checkpoints/bc.pt
+colab exec -s mahjong --timeout 3600 -f colab/scaling.py \
+  --env MAHJONG_EXP_ID=seed7 --env MAHJONG_RL_MAX_MINUTES=45
+```
+
+Repeat the last command to resume. `MAHJONG_RL_PPO_ITERS=512` extends the
+**total** budget. For new runs, `MAHJONG_BC_CHECKPOINT` overrides the input
+path and `MAHJONG_RL_CONFIG_JSON` points to a [config file](../rl/README.md#configuration)
+using RL defaults instead of the [scaling preset](scaling.py).
+Time limits apply **between** chunks; allow time for the last chunk and copy.
+For a timed trial set `MAHJONG_RL_CHUNK_ITERS=4`, `MAHJONG_RL_MAX_CHUNKS=1`
+and `MAHJONG_RL_PROFILE=1`. Profiling advances training and counts toward time.
+
+### Publication and recovery
+
+Training runs in `/content/runs/<exp_id>`. With `MAHJONG_REQUIRE_DRIVE=0`
+you must save it yourself. Otherwise `MAHJONG_DRIVE_DIR/scaling/<exp_id>`
+holds the pinned `runtime.tar.gz` and published state:
+
+- Immutable `snapshots/` and `games/` shards copy incrementally **before**
+  replacing `recovery.tar`. Only that archive publishes a commit: it contains
+  `rl_last.pt`, the committed diagnostics prefix and `report.json`. Inspect
+  timing with `tar -xOf recovery.tar report.json`.
+- Between chunks, [RL resume](../rl/README.md#recovery-and-diagnostics)
+  checks the latest diagnostics and shard plus active snapshots. Fresh restore
+  ignores unpublished files and verifies all published game shards.
+- A failed copy leaves the previous publication usable. Retry on the same VM
+  to publish newer local commits even after budget exhaustion. Losing the VM
+  loses unpublished work. Move stale or unrelated local runs aside; the
+  recipe will not overwrite them.
+
+On a fresh VM mount Drive, use the same GPU model and a compatible image
+(the bundle excludes CUDA, PyTorch and NumPy), then reinstall the pinned
+runtime and repeat the training command with the same experiment ID:
+
+```sh
+colab exec -s mahjong --timeout 900 -f colab/bootstrap.py \
+  --env MAHJONG_PREBUILT=/content/drive/MyDrive/mahjong-colab/scaling/seed7/runtime.tar.gz \
+  --env MAHJONG_OFFLINE=1
+```
+
+Older archives may embed diagnostics in `report.json`; use their pinned runtime.
+For a loose legacy `rl_last.pt`, leave Drive intact and copy it and `snapshots/`
+locally for direct `mahjong-rl resume` with the original runtime.
+
+### Evaluate milestones
+
+```sh
+colab exec -s mahjong --timeout 3600 -f colab/scaling.py \
+  --env MAHJONG_SCALING_ACTION=eval --env MAHJONG_EXP_ID=seed7
+```
+
+With Drive, only published snapshots qualify. Defaults compare P0, every
+32nd PPO milestone and the latest snapshot against Teacher on 512 validation
+deals, plus selected direct pairs. Override with `MAHJONG_EVAL_MILESTONES`,
+`MAHJONG_EVAL_ARENA_PAIRS` or `MAHJONG_EVAL_SEEDS_FILE`. Tune on validation,
+not Test. Under `eval/`, only completed runs matching cohort, checkpoints and
+settings are reused. In `scaling_summary.{json,csv}`, GPU hours interpolate
+child wall time within chunks, not kernel time; gaps omit estimates.
+
+## GPU smoke tests
 
 ```sh
 colab exec -s mahjong --timeout 900 -f colab/v2_gpu_smoke.py
+colab exec -s mahjong --timeout 900 -f colab/distill_gpu_smoke.py --env MAHJONG_SYNTHETIC_TEACHER=1
 ```
 
-Override defaults with `--env` variables such as `MAHJONG_V2_CHECKPOINT`,
-`MAHJONG_V1_OPPONENT`, `MAHJONG_RL_GAMES_PER_ITER`, `MAHJONG_RL_MAX_HISTORY_LEN`,
-`MAHJONG_RL_HISTORY_BATCH_CAPACITY`, or `MAHJONG_RL_CANDIDATE_BATCH_CAPACITY`.
-For production AAC/execution-stack validation set
-`MAHJONG_RL_CRITIC_ARCHITECTURE=privileged`, `MAHJONG_RL_AMP=1`,
-`MAHJONG_RL_LENGTH_BUCKETING=1`, `MAHJONG_RL_CUDA_GRAPHS=1`,
-`MAHJONG_RL_PACKED_ATTENTION=1`, `MAHJONG_RL_TORCH_COMPILE=1` and optionally
-`MAHJONG_RL_GRADIENT_PROBE_INTERVAL`; the smoke script checks every warmup and PPO
-iteration for the required Critic and Actor execution paths. See the
-[AAC validation protocol](../docs/aac-validation-protocol.md).
-
-## Policy distillation GPU smoke and small-scale run
-
-Distill an uploaded Encoding v1 ResNet RL checkpoint into a Small Encoding v2
-Mahjong Transformer on a bootstrapped Colab GPU VM (with resume, budget
-extension, v3 export, 3-way Arena comparison against the source ResNet and
-Native Teacher, and Encoding v2 PPO startup check):
-
-```sh
-colab upload -s mahjong artifacts/rl-baseline-v2/models/seed-7.pt content/teacher.pt
-colab exec -s mahjong --timeout 900 -f colab/distill_gpu_smoke.py \
-  --env MAHJONG_DISTILL_TEACHER=/content/teacher.pt
-```
-
-Set `MAHJONG_DISTILL_MODE=small` for a small-scale distillation preset, or set
-`MAHJONG_SYNTHETIC_TEACHER=1` for a zero-upload smoke test. Override budgets
-with `MAHJONG_DISTILL_ITERATIONS`, `MAHJONG_DISTILL_GAMES_PER_ITER`,
-`MAHJONG_DISTILL_VAL_GAMES`, `MAHJONG_DISTILL_LR`,
-`MAHJONG_DISTILL_MAX_HISTORY_LEN`, `MAHJONG_ARENA_SEEDS`, or
-`MAHJONG_RUN_PPO_SMOKE=0`.
-
-For a local run, set `MAHJONG_SMOKE_DIR` to a fresh directory and run
-`python colab/distill_gpu_smoke.py` with the same Teacher settings. Set
-`MAHJONG_ALLOW_CPU=1` to allow a CPU fallback when CUDA is unavailable.
+For [AAC validation](../rl/README.md#experimental-critic-validation) set
+`MAHJONG_RL_CRITIC_ARCHITECTURE=privileged` and enable `MAHJONG_RL_AMP`,
+`MAHJONG_RL_LENGTH_BUCKETING`, `MAHJONG_RL_CUDA_GRAPHS`,
+`MAHJONG_RL_PACKED_ATTENTION` and `MAHJONG_RL_TORCH_COMPILE` with `1`.
+For real distillation replace the synthetic flag with
+`MAHJONG_DISTILL_TEACHER=/content/teacher.pt` after upload. Use
+`MAHJONG_DISTILL_MODE=small` for a larger trial. Locally set a fresh
+`MAHJONG_SMOKE_DIR` and optionally `MAHJONG_ALLOW_CPU=1`.
