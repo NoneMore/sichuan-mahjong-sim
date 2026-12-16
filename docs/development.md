@@ -10,6 +10,11 @@ documentation that materially helps understanding, development or verification;
 remove repetition, unnecessary defensive caveats and stale details. Keep shared
 conventions discoverable from the [project README](../README.md).
 
+Keep maintained documentation focused on the current system. Use issues,
+pull requests and immutable source references for working materials and
+historical findings; remove superseded explanations when their supporting
+work is complete.
+
 ## Running
 
 Use recent stable Rust locally; CI checks the minimum version.

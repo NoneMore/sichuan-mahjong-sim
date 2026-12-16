@@ -113,6 +113,10 @@ inconclusive. Verify a local bundle with
 
 ### Experimental Critic validation
 
+For new full-history Transformer PPO experiments, start from the Full-tuned
+control configuration in the AAC manifest rather than the historical
+Baseline v3 training settings.
+
 The [AAC manifest](reference/aac-validation-protocol/manifest.json) fixes
 controls, budgets, cohorts and gates. Full-tuned λ=0.95 remains the control,
 not a replacement for frozen v3. In the [seed-7 ablation](https://github.com/NoneMore/sichuan-mahjong-sim/blob/cc9e11fa1e7804afbe9261f80cd4dc8f83678cbe/docs/asymmetric-critic.md#L109-L157),
