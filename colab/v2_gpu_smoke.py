@@ -7,8 +7,6 @@ Or locally on any CUDA machine:
     MAHJONG_SMOKE_DIR=./runs/v2-gpu-smoke python colab/v2_gpu_smoke.py
 """
 
-from __future__ import annotations
-
 import json
 import os
 import subprocess
@@ -17,40 +15,25 @@ from itertools import count, islice
 from pathlib import Path
 
 
-def _env_int(name: str, default: int | None = None) -> int | None:
-    raw = os.environ.get(name, "").strip()
-    return default if not raw else int(raw)
-
-
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return default
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    raise SystemExit(f"invalid boolean value for {name}: {raw!r}")
-
-
-def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> str:
+def _run(work: Path, module: str, *args) -> str:
+    cmd = [sys.executable, "-m", module, *map(str, args)]
     print("\n$ " + " ".join(cmd), flush=True)
-    completed = subprocess.run(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+    result = subprocess.run(
+        cmd, cwd=work, env=dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"),
+        stdout=subprocess.PIPE, text=True, encoding="utf-8", check=True,
     )
-    if completed.stdout:
-        print(completed.stdout.rstrip("\n"), flush=True)
-    if completed.returncode != 0:
-        raise SystemExit(completed.returncode)
-    return completed.stdout
+    print(result.stdout.rstrip(), flush=True)
+    return result.stdout
+
+
+def smoke_config(device: str):
+    from mahjong_rl.config import TrainConfig
+
+    settings = {"device": device, "concurrent_games": 16, "batch_size": 32,
+                "minibatch_size": 64, "history_capacity": 2}
+    if path := os.environ.get("MAHJONG_RL_CONFIG_JSON"):
+        settings = {**settings, **json.loads(Path(path).read_text(encoding="utf-8"))}
+    return TrainConfig.from_dict(settings)
 
 
 def main() -> int:
@@ -59,13 +42,11 @@ def main() -> int:
     from mahjong_bc import TransformerConfig
     from mahjong_eval.inference import FrozenPolicy
 
-    allow_cpu = os.environ.get("MAHJONG_ALLOW_CPU") == "1"
-    if not torch.cuda.is_available() and not allow_cpu:
-        raise SystemExit(
-            "CUDA GPU is required for v2_gpu_smoke.py (set MAHJONG_ALLOW_CPU=1 to run on CPU)"
-        )
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    gpu_name = torch.cuda.get_device_name(0) if device.startswith("cuda") else "cpu"
+    cfg = smoke_config("cuda:0" if torch.cuda.is_available() else "cpu")
+    device = cfg.device
+    if device == "cpu" and os.environ.get("MAHJONG_ALLOW_CPU") != "1":
+        raise SystemExit("CUDA GPU is required (set MAHJONG_ALLOW_CPU=1 to run on CPU)")
+    gpu_name = torch.cuda.get_device_name(device) if device.startswith("cuda") else "cpu"
     print(f"Device: {device} ({gpu_name}) | PyTorch {torch.__version__}", flush=True)
 
     work = Path(os.environ.get("MAHJONG_SMOKE_DIR", "/content/v2-gpu-smoke")).resolve()
@@ -80,185 +61,54 @@ def main() -> int:
     export_path = work / "v2-policy.pt"
     arena_dir = work / "arena-vs-teacher"
     config_path = work / "rl-config.json"
-    model_config_path = work / "model-config.json"
-
-    warmup = _env_int("MAHJONG_RL_WARMUP", 1)
-    ppo_iters = _env_int("MAHJONG_RL_PPO_ITERS", 2)
-    games_per_iter = _env_int("MAHJONG_RL_GAMES_PER_ITER", 8)
-    concurrent_games = _env_int("MAHJONG_RL_CONCURRENT_GAMES", 16)
-    batch_size = _env_int("MAHJONG_RL_BATCH_SIZE", 32)
-    minibatch_size = _env_int("MAHJONG_RL_MINIBATCH_SIZE", 64)
-    epochs = _env_int("MAHJONG_RL_EPOCHS", 2)
-    max_history_len = _env_int("MAHJONG_RL_MAX_HISTORY_LEN", None)
-    history_cap = _env_int("MAHJONG_RL_HISTORY_BATCH_CAPACITY", None)
-    candidate_cap = _env_int("MAHJONG_RL_CANDIDATE_BATCH_CAPACITY", None)
-    arena_seeds = _env_int("MAHJONG_ARENA_SEEDS", 2)
-    critic_architecture = os.environ.get("MAHJONG_RL_CRITIC_ARCHITECTURE", "").strip()
-    amp = _env_bool("MAHJONG_RL_AMP", False)
-    length_bucketing = _env_bool("MAHJONG_RL_LENGTH_BUCKETING", False)
-    cuda_graphs = _env_bool("MAHJONG_RL_CUDA_GRAPHS", False)
-    packed_attention = _env_bool("MAHJONG_RL_PACKED_ATTENTION", True)
-    torch_compile = _env_bool("MAHJONG_RL_TORCH_COMPILE", False)
-    gradient_probe = _env_int("MAHJONG_RL_GRADIENT_PROBE_INTERVAL", None)
-
-    rl_config: dict = {
-        "device": device,
-        "games_per_iteration": games_per_iter,
-        "mode_weights": [50, 25, 25],
-        "concurrent_games": concurrent_games,
-        "batch_size": batch_size,
-        "warmup_iterations": warmup,
-        "ppo_iterations": ppo_iters,
-        "epochs": epochs,
-        "minibatch_size": minibatch_size,
-        "history_capacity": 2,
-        "publication_interval": 1,
-        "amp": amp,
-        "length_bucketing": length_bucketing,
-        "cuda_graphs": cuda_graphs,
-        "packed_attention": packed_attention,
-        "torch_compile": torch_compile,
-    }
-    if critic_architecture:
-        rl_config["critic_architecture"] = critic_architecture
-    if gradient_probe is not None:
-        rl_config["actor_gradient_probe_interval"] = gradient_probe
-    for key in ("critic_d_model", "critic_layers", "critic_heads", "critic_ffn_hidden"):
-        value = _env_int(f"MAHJONG_RL_{key.upper()}")
-        if value is not None:
-            rl_config[key] = value
-    if max_history_len is not None:
-        rl_config["max_history_len"] = max_history_len
-    if history_cap is not None:
-        rl_config["history_batch_capacity"] = history_cap
-    if candidate_cap is not None:
-        rl_config["candidate_batch_capacity"] = candidate_cap
-    if frozen_v1 := os.environ.get("MAHJONG_V1_OPPONENT", "").strip():
-        rl_config["frozen_opponents"] = [str(Path(frozen_v1).resolve())]
-    config_path.write_text(json.dumps(rl_config, indent=2) + "\n", encoding="utf-8")
-
-    env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
-    rl_cmd = [sys.executable, "-m", "mahjong_rl"]
-
-    init_checkpoint = os.environ.get("MAHJONG_V2_CHECKPOINT", "").strip()
-    if init_checkpoint:
-        init_args = ["--checkpoint", str(Path(init_checkpoint).resolve())]
+    config_path.write_text(json.dumps(cfg.to_dict(), indent=2) + "\n", encoding="utf-8")
+    checkpoint = os.environ.get("MAHJONG_V2_CHECKPOINT")
+    model = os.environ.get("MAHJONG_MODEL_CONFIG_JSON")
+    if checkpoint and model:
+        raise SystemExit("choose MAHJONG_V2_CHECKPOINT or MAHJONG_MODEL_CONFIG_JSON, not both")
+    if checkpoint:
+        init_args = ["--checkpoint", Path(checkpoint).resolve()]
     else:
-        model_cfg = TransformerConfig(
-            d_model=_env_int("MAHJONG_V2_D_MODEL", 96),
-            layers=_env_int("MAHJONG_V2_LAYERS", 6),
-            heads=_env_int("MAHJONG_V2_HEADS", 4),
-            ffn_hidden=_env_int("MAHJONG_V2_FFN_HIDDEN", 256),
-            decoder_layers=_env_int("MAHJONG_V2_DECODER_LAYERS", 1),
-            dropout=0.0,
-        )
-        model_config_path.write_text(
-            json.dumps(model_cfg.to_dict(), indent=2) + "\n", encoding="utf-8"
-        )
-        init_args = ["--model-config", str(model_config_path)]
+        model_path = Path(model).resolve() if model else work / "model-config.json"
+        if not model:
+            model_path.write_text(json.dumps(TransformerConfig().to_dict()), encoding="utf-8")
+        init_args = ["--model-config", model_path]
 
-    # 1) Warmup commit.
-    _run(
-        [
-            *rl_cmd,
-            "train",
-            *init_args,
-            "--config",
-            str(config_path),
-            "--run-dir",
-            str(run_dir),
-            "--iteration-limit",
-            "1",
-        ],
-        cwd=work,
-        env=env,
-    )
-
-    # 2) Resume through PPO with iteration profiling.
-    _run(
-        [
-            *rl_cmd,
-            "resume",
-            "--run-dir",
-            str(run_dir),
-            "--profile-out",
-            str(profile_dir),
-            "--profile-skip",
-            "0",
-            "--profile-iterations",
-            str(warmup + ppo_iters - 1),
-        ],
-        cwd=work,
-        env=env,
-    )
-
-    # 3) Verify committed history and export standalone v3 policy checkpoint.
-    _run([*rl_cmd, "verify-history", "--run-dir", str(run_dir)], cwd=work, env=env)
+    total = cfg.warmup_iterations + cfg.ppo_iterations
+    _run(work, "mahjong_rl", "train", *init_args, "--config", config_path,
+         "--run-dir", run_dir, "--iteration-limit", 1)
+    _run(work, "mahjong_rl", "resume", "--run-dir", run_dir, "--profile-out", profile_dir,
+         "--profile-skip", 0, "--profile-iterations", total - 1)
+    _run(work, "mahjong_rl", "verify-history", "--run-dir", run_dir)
     from mahjong_rl.recovery import read_commit
 
     commit = read_commit(run_dir)
     last_diagnostics = commit["last_diagnostics"]
     compile_execution = last_diagnostics.get("compile_execution")
-    if torch_compile:
+    if cfg.torch_compile:
         from mahjong_rl.history import read_committed_entries
         from mahjong_rl.validation import validate_compile_execution
 
         for entry in read_committed_entries(run_dir, commit):
             validate_compile_execution(
                 entry["diagnostics"], commit["config"]["critic_architecture"],
-                require_stack=cuda_graphs and packed_attention,
+                require_stack=cfg.cuda_graphs and cfg.packed_attention,
             )
-    _run(
-        [*rl_cmd, "export", "--run-dir", str(run_dir), "--out", str(export_path)],
-        cwd=work,
-        env=env,
-    )
+    _run(work, "mahjong_rl", "export", "--run-dir", run_dir, "--out", export_path)
 
     policy = FrozenPolicy(export_path)
     assert policy.encoding_version == 2, f"expected v2 export, got {policy.encoding_version}"
     assert policy.model_config.dropout == 0.0, f"expected dropout=0.0, got {policy.model_config.dropout}"
-    assert policy.max_history_len == max_history_len
+    assert policy.max_history_len == cfg.max_history_len
 
-    # 4) Run short 2v2 Arena evaluation against native Teacher.
-    seeds = ",".join(
-        map(
-            str,
-            islice(
-                (seed for seed in count() if mahjong_eval.seed_split(seed) == "validation"),
-                arena_seeds,
-            ),
-        )
-    )
-    _run(
-        [
-            sys.executable,
-            "-m",
-            "mahjong_eval",
-            "arena",
-            "--policy",
-            f"v2=checkpoint:{export_path}",
-            "--policy",
-            "teacher=native_teacher",
-            "--matchup",
-            "2v2",
-            "--split",
-            "validation",
-            "--seeds",
-            seeds,
-            "--out",
-            str(arena_dir),
-            "--batch-size",
-            str(batch_size),
-            "--concurrent-games",
-            str(min(concurrent_games, 6)),
-            "--device",
-            device,
-        ],
-        cwd=work,
-        env=env,
-    )
+    validation = (seed for seed in count() if mahjong_eval.seed_split(seed) == "validation")
+    seeds = islice(validation, int(os.environ.get("MAHJONG_ARENA_SEEDS", "2")))
+    _run(work, "mahjong_eval", "arena", "--policy", f"v2=checkpoint:{export_path}",
+         "--policy", "teacher=native_teacher", "--matchup", "2v2", "--split", "validation",
+         "--seeds", ",".join(map(str, seeds)), "--out", arena_dir, "--batch-size", cfg.batch_size,
+         "--concurrent-games", min(cfg.concurrent_games, 6), "--device", device)
 
-    last_profile = profile_dir / f"iteration-{warmup + ppo_iters:06d}.json"
+    last_profile = profile_dir / f"iteration-{total:06d}.json"
     prof = json.loads(last_profile.read_text(encoding="utf-8"))
     gpu_mem = prof["gpu_memory"]
     if device.startswith("cuda"):

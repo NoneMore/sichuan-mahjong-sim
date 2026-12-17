@@ -1,7 +1,5 @@
 """Run policy distillation, Arena and optional PPO handoff (see colab/README.md)."""
 
-from __future__ import annotations
-
 import json
 import os
 import subprocess
@@ -9,34 +7,28 @@ import sys
 from pathlib import Path
 
 
-def _env_int(name: str, default: int | None = None) -> int | None:
-    raw = os.environ.get(name, "").strip()
-    return default if not raw else int(raw)
-
-
-def _env_float(name: str, default: float) -> float:
-    raw = os.environ.get(name, "").strip()
-    return default if not raw else float(raw)
-
-
-def _run(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> str:
+def _run(work: Path, module: str, *args) -> str:
+    cmd = [sys.executable, "-m", module, *map(str, args)]
     print("\n$ " + " ".join(cmd), flush=True)
-    completed = subprocess.run(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+    result = subprocess.run(
+        cmd, cwd=work, env=dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"),
+        stdout=subprocess.PIPE, text=True, encoding="utf-8", check=True,
     )
-    if completed.stdout:
-        print(completed.stdout.rstrip("\n"), flush=True)
-    if completed.returncode != 0:
-        raise SystemExit(completed.returncode)
-    return completed.stdout
+    print(result.stdout.rstrip(), flush=True)
+    return result.stdout
+
+
+def smoke_config(device: str):
+    from mahjong_rl.distill_config import DistillConfig
+
+    settings = {
+        "device": device, "iterations": 2, "games_per_iteration": 8, "val_games": 4,
+        "concurrent_games": 16, "batch_size": 32, "minibatch_size": 64,
+        "verify_candidate_alignment": True,
+    }
+    if path := os.environ.get("MAHJONG_DISTILL_CONFIG_JSON"):
+        settings = {**settings, **json.loads(Path(path).read_text(encoding="utf-8"))}
+    return DistillConfig.from_dict(settings)
 
 
 def _resolve_teacher(work: Path) -> Path:
@@ -71,26 +63,16 @@ def _resolve_teacher(work: Path) -> Path:
 
 def main() -> int:
     import torch
-    from mahjong_bc import TransformerConfig
     from mahjong_eval.inference import FrozenPolicy
 
-    allow_cpu = os.environ.get("MAHJONG_ALLOW_CPU") == "1"
-    if not torch.cuda.is_available() and not allow_cpu:
-        raise SystemExit(
-            "CUDA GPU is required for distill_gpu_smoke.py "
-            "(set MAHJONG_ALLOW_CPU=1 to run on CPU)"
-        )
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
-    gpu_name = torch.cuda.get_device_name(0) if device.startswith("cuda") else "cpu"
+    cfg = smoke_config("cuda:0" if torch.cuda.is_available() else "cpu")
+    device = cfg.device
+    if device == "cpu" and os.environ.get("MAHJONG_ALLOW_CPU") != "1":
+        raise SystemExit("CUDA GPU is required (set MAHJONG_ALLOW_CPU=1 to run on CPU)")
+    gpu_name = torch.cuda.get_device_name(device) if device.startswith("cuda") else "cpu"
     print(f"Device: {device} ({gpu_name}) | PyTorch {torch.__version__}", flush=True)
 
-    mode = os.environ.get("MAHJONG_DISTILL_MODE", "smoke").strip().lower()
-    if mode not in ("smoke", "small"):
-        raise SystemExit(f"MAHJONG_DISTILL_MODE must be 'smoke' or 'small', got {mode!r}")
-
-    work = Path(
-        os.environ.get("MAHJONG_SMOKE_DIR", f"/content/distill-{mode}")
-    ).resolve()
+    work = Path(os.environ.get("MAHJONG_SMOKE_DIR", "/content/distill-smoke")).resolve()
     if work.exists() and any(work.iterdir()):
         raise SystemExit(
             f"output directory is not empty: {work}; remove it or set MAHJONG_SMOKE_DIR"
@@ -103,164 +85,42 @@ def main() -> int:
     arena_dir = work / "arena-compare"
     ppo_dir = work / "ppo-handoff"
     config_path = work / "distill-config.json"
-    student_config_path = work / "student-config.json"
-
-    is_small = mode == "small"
-    iterations = _env_int("MAHJONG_DISTILL_ITERATIONS", 8 if is_small else 2)
-    games_per_iter = _env_int("MAHJONG_DISTILL_GAMES_PER_ITER", 32 if is_small else 8)
-    val_games = _env_int("MAHJONG_DISTILL_VAL_GAMES", 16 if is_small else 4)
-    concurrent_games = _env_int("MAHJONG_DISTILL_CONCURRENT_GAMES", 32 if is_small else 16)
-    batch_size = _env_int("MAHJONG_DISTILL_BATCH_SIZE", 64 if is_small else 32)
-    minibatch_size = _env_int("MAHJONG_DISTILL_MINIBATCH_SIZE", 128 if is_small else 64)
-    epochs = _env_int("MAHJONG_DISTILL_EPOCHS", 2)
-    lr = _env_float("MAHJONG_DISTILL_LR", 3e-4)
-    max_history_len = _env_int("MAHJONG_DISTILL_MAX_HISTORY_LEN", None)
-    verify_alignment = os.environ.get(
-        "MAHJONG_DISTILL_VERIFY_ALIGNMENT", "0" if is_small else "1"
-    ) == "1"
-    arena_seeds = _env_int("MAHJONG_ARENA_SEEDS", 4 if is_small else 2)
-    run_ppo_smoke = os.environ.get("MAHJONG_RUN_PPO_SMOKE", "1") == "1"
-
-    distill_config: dict = {
-        "device": device,
-        "iterations": iterations,
-        "games_per_iteration": games_per_iter,
-        "val_games": val_games,
-        "concurrent_games": concurrent_games,
-        "batch_size": batch_size,
-        "epochs": epochs,
-        "minibatch_size": minibatch_size,
-        "optimizer": {"lr": lr},
-        "verify_candidate_alignment": verify_alignment,
-        "max_history_len": max_history_len,
-        "history_batch_capacity": _env_int("MAHJONG_DISTILL_HISTORY_BATCH_CAPACITY"),
-        "candidate_batch_capacity": _env_int("MAHJONG_DISTILL_CANDIDATE_BATCH_CAPACITY"),
-    }
-    config_path.write_text(json.dumps(distill_config, indent=2) + "\n", encoding="utf-8")
-
-    student_cfg = TransformerConfig(**{
-        name: value
-        for name in ("d_model", "layers", "heads", "ffn_hidden", "decoder_layers")
-        if (value := _env_int(f"MAHJONG_V2_{name.upper()}")) is not None
-    })
-    student_config_path.write_text(
-        json.dumps(student_cfg.to_dict(), indent=2) + "\n", encoding="utf-8"
-    )
-
-    env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
-    rl_cmd = [sys.executable, "-m", "mahjong_rl"]
-
-    _run(
-        [
-            *rl_cmd,
-            "distill-train",
-            "--teacher",
-            str(teacher_path),
-            "--config",
-            str(config_path),
-            "--student-config",
-            str(student_config_path),
-            "--run-dir",
-            str(run_dir),
-            "--iteration-limit",
-            "1",
-        ],
-        cwd=work,
-        env=env,
-    )
-
-    resume_cmd = [*rl_cmd, "distill-resume", "--run-dir", str(run_dir)]
-    if not is_small:
-        resume_cmd.extend(["--iterations", str(iterations + 1)])
-    _run(resume_cmd, cwd=work, env=env)
-
-    status_raw = _run(
-        [*rl_cmd, "distill-status", "--run-dir", str(run_dir)],
-        cwd=work,
-        env=env,
-    )
-    status_doc = json.loads(status_raw)
-    _run(
-        [
-            *rl_cmd,
-            "distill-export",
-            "--run-dir",
-            str(run_dir),
-            "--out",
-            str(export_path),
-            "--which",
-            "best",
-        ],
-        cwd=work,
-        env=env,
-    )
+    config_path.write_text(json.dumps(cfg.to_dict(), indent=2) + "\n", encoding="utf-8")
+    model = os.environ.get("MAHJONG_MODEL_CONFIG_JSON")
+    student = ["--student-config", Path(model).resolve()] if model else []
+    _run(work, "mahjong_rl", "distill-train", "--teacher", teacher_path, *student,
+         "--config", config_path, "--run-dir", run_dir, "--iteration-limit", 1)
+    # Exercise extension by default, but never add iterations to an explicit workload.
+    extension = [] if os.environ.get("MAHJONG_DISTILL_CONFIG_JSON") else ["--iterations", cfg.iterations + 1]
+    _run(work, "mahjong_rl", "distill-resume", "--run-dir", run_dir, *extension)
+    status_doc = json.loads(_run(work, "mahjong_rl", "distill-status", "--run-dir", run_dir))
+    _run(work, "mahjong_rl", "distill-export", "--run-dir", run_dir,
+         "--out", export_path, "--which", "best")
 
     policy = FrozenPolicy(export_path)
     assert policy.encoding_version == 2, f"expected v2 export, got {policy.encoding_version}"
-    assert policy.max_history_len == max_history_len
+    assert policy.max_history_len == cfg.max_history_len
     assert policy.metrics is not None and "source_teacher" in policy.metrics
 
-    _run(
-        [
-            *rl_cmd,
-            "distill-arena",
-            "--student",
-            str(export_path),
-            "--teacher",
-            str(run_dir / "teacher.pt"),
-            "--out",
-            str(arena_dir),
-            "--split",
-            "validation",
-            "--num-seeds",
-            str(arena_seeds),
-            "--matchup",
-            "round_robin",
-            "--device",
-            device,
-            "--batch-size",
-            str(batch_size),
-            "--concurrent-games",
-            str(min(concurrent_games, 6)),
-        ],
-        cwd=work,
-        env=env,
-    )
+    _run(work, "mahjong_rl", "distill-arena", "--student", export_path,
+         "--teacher", run_dir / "teacher.pt", "--out", arena_dir, "--split", "validation",
+         "--num-seeds", os.environ.get("MAHJONG_ARENA_SEEDS", "2"), "--matchup", "round_robin",
+         "--device", device, "--batch-size", cfg.batch_size, "--concurrent-games", min(cfg.concurrent_games, 6))
 
-    ppo_verified = False
-    if run_ppo_smoke:
-        ppo_cfg: dict = {
-            "device": device,
-            "games_per_iteration": 4,
-            "mode_weights": [50, 25, 25],
-            "concurrent_games": min(concurrent_games, 8),
-            "batch_size": min(batch_size, 32),
-            "warmup_iterations": 1,
-            "ppo_iterations": 1,
-            "epochs": 1,
-            "minibatch_size": min(minibatch_size, 64),
-            "history_capacity": 2,
-            "publication_interval": 1,
+    ppo_verified = os.environ.get("MAHJONG_RUN_PPO_SMOKE", "1") == "1"
+    if ppo_verified:
+        ppo = {
+            "device": device, "games_per_iteration": 4, "concurrent_games": min(cfg.concurrent_games, 8),
+            "batch_size": min(cfg.batch_size, 32), "ppo_iterations": 1, "epochs": 1,
+            "minibatch_size": min(cfg.minibatch_size, 64), "history_capacity": 2,
+            "max_history_len": cfg.max_history_len,
         }
-        if max_history_len is not None:
-            ppo_cfg["max_history_len"] = max_history_len
-        ppo_cfg_path = work / "ppo-smoke-config.json"
-        ppo_cfg_path.write_text(json.dumps(ppo_cfg, indent=2) + "\n", encoding="utf-8")
-        _run(
-            [
-                *rl_cmd,
-                "train",
-                "--checkpoint",
-                str(export_path),
-                "--config",
-                str(ppo_cfg_path),
-                "--run-dir",
-                str(ppo_dir),
-            ],
-            cwd=work,
-            env=env,
-        )
-        ppo_verified = True
+        if path := os.environ.get("MAHJONG_RL_CONFIG_JSON"):
+            ppo = {**ppo, **json.loads(Path(path).read_text(encoding="utf-8"))}
+        ppo_config = work / "ppo-smoke-config.json"
+        ppo_config.write_text(json.dumps(ppo, indent=2) + "\n", encoding="utf-8")
+        _run(work, "mahjong_rl", "train", "--checkpoint", export_path, "--config", ppo_config,
+             "--run-dir", ppo_dir)
 
     last_diag = status_doc["last_diagnostics"]
     gpu_mem = last_diag["gpu_memory"]
@@ -268,7 +128,6 @@ def main() -> int:
         assert gpu_mem is not None and gpu_mem["max_allocated_bytes"] > 0
 
     summary = {
-        "mode": mode,
         "device": device,
         "gpu_name": gpu_name,
         "teacher_sha256": status_doc["teacher_checkpoint"]["sha256"],

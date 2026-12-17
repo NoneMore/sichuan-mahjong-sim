@@ -1,13 +1,14 @@
-"""Publication and reuse contracts independent of Colab and the native runtime."""
+"""Scaling, publication and reuse contracts without a Colab session."""
 
 import hashlib
+import io
 import json
 import os
 import shutil
-import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,7 +19,6 @@ class ScalingPublicationTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(scaling, "CONTENT", root))
-        self.enterContext(patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "rl"), *sys.path]))
         self.enterContext(patch.dict(os.environ, {}, clear=True))
         (root / "drive/MyDrive").mkdir(parents=True)
         self.exp_id, self.run, self.drive = scaling.settings()
@@ -300,19 +300,77 @@ class ScalingPublicationTest(unittest.TestCase):
         self.assertEqual(json.loads(local_summary.read_text())["milestones"],
                          json.loads(summaries[0].read_text())["milestones"])
 
-    def test_restores_and_reads_original_v1_archive(self):
-        state = self.commit(0)
-        del state["schema_version"], state["history"], state["last_diagnostics"]
-        state["iterations"] = [{"diagnostics": {"iteration": 1, "actor_loss": 0.33}}]
-        scaling.publish_run(self.run, self.drive, state, [], None)
-        with tarfile.open(self.drive / scaling.RECOVERY) as archive:
-            self.assertNotIn(scaling.DIAGNOSTICS, archive.getnames())
-        read = scaling.read_recovery(self.drive, include_diagnostics=True)
-        self.assertEqual(read["iterations"], state["iterations"])
-        restored = self.run.with_name("fresh-vm")
-        scaling.restore_run(restored, self.drive)
-        self.assertEqual((restored / scaling.COMMIT).read_bytes(), b"commit 0 a")
-        self.assertFalse((restored / scaling.GAMES).exists())
+    def test_legacy_recovery_is_never_consumed_or_overwritten(self):
+        recovery = self.drive / scaling.RECOVERY
+        fresh = self.run.with_name("fresh-vm")
+        for state in ({"iterations": []}, {"schema_version": 1}, {"schema_version": 3}):
+            with self.subTest(state=state):
+                data = json.dumps({"status": state}).encode()
+                with tarfile.open(recovery, "w:") as archive:
+                    member = tarfile.TarInfo("report.json")
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+                original = recovery.read_bytes()
+                for op in (
+                    lambda: scaling.read_recovery(self.drive),
+                    lambda: scaling.train(fresh, self.drive),
+                    lambda: scaling.evaluate(self.exp_id, fresh, self.drive),
+                    lambda: scaling.publish_run(self.run, self.drive, state, [], None),
+                ):
+                    with self.assertRaisesRegex(ValueError, "historical .*pinned runtime"):
+                        op()
+                with patch.object(scaling, "cli", return_value=json.dumps(state)):
+                    with self.assertRaisesRegex(ValueError, "historical .*pinned runtime"):
+                        scaling.status(self.run)
+                self.assertFalse(fresh.exists())
+                self.assertEqual(recovery.read_bytes(), original)
+
+    def test_new_run_requires_config_and_preserves_orphaned_files(self):
+        fresh = self.run.with_name("fresh")
+        with self.assertRaisesRegex(ValueError, "MAHJONG_RL_CONFIG_JSON"):
+            scaling.train(fresh, self.drive)
+        self.assertEqual((self.drive / "runtime.tar.gz").read_bytes(), b"pinned bundle")
+        fresh.mkdir()
+        orphan = fresh / "opponent.pt"
+        orphan.touch()
+        with self.assertRaisesRegex(ValueError, "move .* aside"):
+            scaling.train(fresh, None)
+        self.assertTrue(orphan.exists())
+
+    def test_explicit_config_then_restore_resume_and_extend_without_inputs(self):
+        from mahjong_bc import ModelConfig
+        from mahjong_rl import cli
+
+        # Exercise real CPU commits without starting a new interpreter for each status.
+        def invoke(module, *args, output=None):
+            self.assertEqual(module, "mahjong_rl")
+            with redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(cli.main(list(map(str, args))), 0)
+            return stdout.getvalue()
+
+        model = scaling.CONTENT / "model.json"
+        model.write_text(json.dumps(ModelConfig(state_hidden=(16,), scorer_hidden=(8,)).to_dict()))
+        config = scaling.CONTENT / "training.json"
+        config.write_text('{"run_seed": 17, "ppo_iterations": 1, "games_per_iteration": 1, "epochs": 1}')
+        os.environ.update(MAHJONG_RL_CONFIG_JSON=str(config), MAHJONG_MODEL_CONFIG_JSON=str(model),
+                          MAHJONG_RL_CHUNK_ITERS="1", MAHJONG_RL_MAX_CHUNKS="1")
+        (scaling.CONTENT / ".mahjong-runtime.tar.gz").write_bytes(b"pinned bundle")
+        shutil.rmtree(self.run)
+        with patch.object(scaling, "cli", invoke):
+            scaling.train(self.run, self.drive)
+            config.unlink()
+            model.unlink()
+            shutil.rmtree(self.run)
+            scaling.train(self.run, self.drive)
+            os.environ["MAHJONG_RL_PPO_ITERS"] = "2"
+            scaling.train(self.run, self.drive)
+            scaling.train(self.run, self.drive)
+            state = scaling.status(self.run)
+        self.assertEqual(state, scaling.read_recovery(self.drive)["status"])
+        self.assertEqual(state["config"]["run_seed"], 17)
+        self.assertEqual(state["progress"]["ppo"], 2)
+        self.assertEqual([e["new_total"] for e in state["budget_extensions"]], [2])
+        self.assertEqual([row["to_version"] for row in scaling.read_timing(self.run)], [1, 2, 3])
 
 
 class ScalingTimingTest(unittest.TestCase):

@@ -31,8 +31,6 @@ jobs:
           .venv/bin/python -m pip install -e './python[dev]'
       - name: Run policy and checkpoint tests
         run: .venv/bin/python -m pytest python/tests
-      - name: Check Colab deployment and recovery contracts
-        run: .venv/bin/python -m unittest discover -s colab
 
   online:
     name: Native environment / Arena and PPO / CPU tests
@@ -70,6 +68,8 @@ jobs:
           ../.venv/bin/python -m pip install --no-deps ../target/online-wheels/*.whl
       - name: Install self-play training package
         run: .venv/bin/python -m pip install -e './rl[dev]'
+      - name: Check Colab deployment and recovery contracts
+        run: .venv/bin/python -m unittest discover -s colab
       - name: Run online tests
         env:
           OMP_NUM_THREADS: "1"
