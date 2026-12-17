@@ -209,6 +209,13 @@ class ScalingPublicationTest(unittest.TestCase):
             scaling.restore_run(restored, self.drive)
         self.assertFalse(restored.exists())
 
+    def test_default_eval_seeds_without_seed_file(self):
+        import mahjong_eval
+
+        seeds = scaling.eval_seeds("validation")
+        self.assertEqual(len(seeds), 512)
+        self.assertEqual(seeds, [s for s in range(seeds[-1] + 1) if mahjong_eval.seed_split(s) == "validation"])
+
     def test_eval_reuses_completed_runs_and_reads_committed_diagnostics(self):
         state0 = self.commit(0)
         pub0 = scaling.publish_run(self.run, self.drive, state0, [], None)

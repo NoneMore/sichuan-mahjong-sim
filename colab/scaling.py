@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 import time
 from datetime import datetime, timezone
-from itertools import islice
+from itertools import count, islice
 from pathlib import Path
 
 CONTENT = Path("/content")
