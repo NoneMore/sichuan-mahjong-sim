@@ -21,7 +21,7 @@ from .distill import (
 )
 from .distill_config import DistillConfig
 from .profiling import ProfileOptions
-from .run import export_policy, resume, status, train, verify_history
+from .run import PostCommit, export_policy, resume, status, train, verify_history
 
 
 def _profile_options(args: argparse.Namespace) -> ProfileOptions | None:
@@ -41,7 +41,7 @@ def _profile_options(args: argparse.Namespace) -> ProfileOptions | None:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, post_commit: PostCommit | None = None) -> int:
     parser = argparse.ArgumentParser(prog="mahjong-rl")
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser(
@@ -232,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
                 model_config=model_cfg,
                 iteration_limit=args.iteration_limit,
                 profiling=_profile_options(args),
+                post_commit=post_commit,
             )
         elif args.command == "resume":
             result = resume(
@@ -239,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
                 ppo_iterations=args.ppo_iterations,
                 iteration_limit=args.iteration_limit,
                 profiling=_profile_options(args),
+                post_commit=post_commit,
             )
         elif args.command == "export":
             result = export_policy(args.run_dir, args.out)

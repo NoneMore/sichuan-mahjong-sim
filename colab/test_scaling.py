@@ -337,25 +337,29 @@ class ScalingPublicationTest(unittest.TestCase):
             scaling.train(fresh, None)
         self.assertTrue(orphan.exists())
 
-    def test_explicit_config_then_restore_resume_and_extend_without_inputs(self):
+    def setup_cpu_run(self, ppo):
         from mahjong_bc import ModelConfig
+
+        model = scaling.CONTENT / "model.json"
+        model.write_text(json.dumps(ModelConfig(state_hidden=(16,), scorer_hidden=(8,)).to_dict()))
+        config = scaling.CONTENT / "training.json"
+        config.write_text(json.dumps(dict(run_seed=17, ppo_iterations=ppo, games_per_iteration=1, epochs=1)))
+        os.environ.update(MAHJONG_RL_CONFIG_JSON=str(config), MAHJONG_MODEL_CONFIG_JSON=str(model))
+        (scaling.CONTENT / ".mahjong-runtime.tar.gz").write_bytes(b"pinned bundle")
+        shutil.rmtree(self.run)
+        return config, model
+
+    def test_explicit_config_then_restore_resume_and_extend_without_inputs(self):
         from mahjong_rl import cli
 
-        # Exercise real CPU commits without starting a new interpreter for each status.
         def invoke(module, *args, output=None):
             self.assertEqual(module, "mahjong_rl")
             with redirect_stdout(io.StringIO()) as stdout:
                 self.assertEqual(cli.main(list(map(str, args))), 0)
             return stdout.getvalue()
 
-        model = scaling.CONTENT / "model.json"
-        model.write_text(json.dumps(ModelConfig(state_hidden=(16,), scorer_hidden=(8,)).to_dict()))
-        config = scaling.CONTENT / "training.json"
-        config.write_text('{"run_seed": 17, "ppo_iterations": 1, "games_per_iteration": 1, "epochs": 1}')
-        os.environ.update(MAHJONG_RL_CONFIG_JSON=str(config), MAHJONG_MODEL_CONFIG_JSON=str(model),
-                          MAHJONG_RL_CHUNK_ITERS="1", MAHJONG_RL_MAX_CHUNKS="1")
-        (scaling.CONTENT / ".mahjong-runtime.tar.gz").write_bytes(b"pinned bundle")
-        shutil.rmtree(self.run)
+        config, model = self.setup_cpu_run(1)
+        os.environ.update(MAHJONG_RL_CHUNK_ITERS="1", MAHJONG_RL_MAX_CHUNKS="1")
         with patch.object(scaling, "cli", invoke):
             scaling.train(self.run, self.drive)
             config.unlink()
@@ -372,8 +376,63 @@ class ScalingPublicationTest(unittest.TestCase):
         self.assertEqual([e["new_total"] for e in state["budget_extensions"]], [2])
         self.assertEqual([row["to_version"] for row in scaling.read_timing(self.run)], [1, 2, 3])
 
+    def test_time_limit_and_profile_across_publications(self):
+        from mahjong_rl.run import status
+
+        self.setup_cpu_run(4)
+        os.environ.update(MAHJONG_RL_CHUNK_ITERS="1", MAHJONG_RL_PROFILE="1",
+                          MAHJONG_RL_PROFILE_SKIP="1", MAHJONG_RL_PROFILE_ITERS="2",
+                          MAHJONG_RL_MAX_CHUNKS="3")
+        scaling.train(self.run, self.drive)
+        saved = scaling.read_recovery(self.drive)
+        self.assertEqual([r["profiled"] for r in saved["timing"]], [False, True, True])
+        self.assertEqual(len(list((self.drive / "profiles").rglob("iteration-*.json"))), 2)
+        self.assertEqual(saved["timing"], scaling.read_timing(self.run))
+        self.assertIsNotNone(scaling.gpu_hours(2, 1, saved["timing"]))
+        (self.drive / "publication.json").write_text("corrupt")
+        self.assertIsNone(scaling.gpu_hours(2, 1, scaling.read_recovery(self.drive)["timing"]))
+        os.environ.update(MAHJONG_RL_PROFILE="0", MAHJONG_RL_MAX_MINUTES="0.000001")
+        with patch.object(scaling, "status", status):
+            scaling.train(self.run, self.drive)
+        self.assertEqual(status(self.run)["progress"]["version"], 4)
+
+    def test_one_invocation_publishes_periodically_and_stops_on_failure(self):
+        from mahjong_rl import cli
+        from mahjong_rl.run import status
+
+        self.setup_cpu_run(4)
+        os.environ["MAHJONG_RL_CHUNK_ITERS"] = "2"
+        publish = scaling.publish_run
+
+        def fail_second(run, drive, state, timing, previous):
+            if state["progress"]["version"] == 4:
+                raise OSError("Drive unavailable")
+            return publish(run, drive, state, timing, previous)
+
+        with patch.object(cli, "main", wraps=cli.main) as main, patch.object(scaling, "publish_run", fail_second):
+            with self.assertRaisesRegex(RuntimeError, "training failed"):
+                scaling.train(self.run, self.drive)
+            main.assert_called_once()
+        saved = scaling.read_recovery(self.drive)
+        self.assertEqual(saved["status"]["progress"]["version"], 2)
+        self.assertGreater(saved["timing"][-1]["publication_seconds"], 0)
+        self.assertEqual(status(self.run)["progress"]["version"], 4)
+        with patch.object(scaling, "status", status):
+            scaling.train(self.run, self.drive)
+        saved = scaling.read_recovery(self.drive)
+        self.assertEqual(saved["status"]["progress"]["version"], 5)
+        self.assertIsNone(scaling.gpu_hours(4, 1, saved["timing"]))
+
 
 class ScalingTimingTest(unittest.TestCase):
+    def test_gpu_hours_include_startup_once_and_publication_at_its_boundary(self):
+        timing = [
+            dict(from_version=0, to_version=1, elapsed_seconds=100, iteration_seconds=10, publication_seconds=0),
+            dict(from_version=1, to_version=2, elapsed_seconds=20, iteration_seconds=20, publication_seconds=6),
+        ]
+        self.assertEqual(scaling.gpu_hours(1, 0, timing), 100 / 3600)
+        self.assertEqual(scaling.gpu_hours(2, 0, timing), 126 / 3600)
+
     def test_gpu_hours_do_not_discount_an_unmeasured_chunk(self):
         timing = [
             {"from_version": 0, "to_version": 4, "elapsed_seconds": 3600},

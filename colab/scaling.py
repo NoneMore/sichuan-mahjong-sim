@@ -1,4 +1,4 @@
-"""Run chunked PPO or evaluate its published milestones (see colab/README.md)."""
+"""Run PPO with periodic publication or evaluate its published milestones (see colab/README.md)."""
 
 import csv
 import hashlib
@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 import time
 from datetime import datetime, timezone
-from itertools import count, islice
+from itertools import islice
 from pathlib import Path
 
 CONTENT = Path("/content")
@@ -175,6 +175,26 @@ def write_timing(run: Path, timing: list[dict]) -> None:
     atomic_text(run / "timing.jsonl", "".join(json.dumps(row) + "\n" for row in timing))
 
 
+def apply_publication_time(drive: Path, report: dict) -> None:
+    # The archive cannot contain the duration of its own atomic replacement.
+    # A stale or unreadable receipt must never prevent recovery.
+    if not report["timing"]:
+        return
+    last = report["timing"][-1]
+    if last.get("publication_seconds", 0) is not None:
+        return
+    try:
+        saved = json.loads((drive / "publication.json").read_text(encoding="utf-8"))
+        seconds = saved["seconds"]
+        if (saved["run_id"] == report["status"]["run_id"]
+                and saved["utc_start"] == last["utc_start"]
+                and saved["version"] == last["to_version"]
+                and math.isfinite(seconds) and seconds >= 0):
+            last["publication_seconds"] = seconds
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return
+
+
 def read_recovery(
     drive: Path, restore_to: Path | None = None, *, include_diagnostics: bool = False
 ) -> dict:
@@ -183,6 +203,7 @@ def read_recovery(
             report = json.load(stream)
         state = report["status"]
         require_v2(state)
+        apply_publication_time(drive, report)
         if restore_to is None and not include_diagnostics:
             return report
 
@@ -350,75 +371,109 @@ def train(run: Path, drive: Path | None) -> None:
     max_minutes = number("MAHJONG_RL_MAX_MINUTES", 0, parse=float)
     budget = number("MAHJONG_RL_PPO_ITERS", None, 1)
     profile = os.environ.get("MAHJONG_RL_PROFILE") == "1"
+    started = time.monotonic()
+    utc_start = datetime.now(timezone.utc).isoformat()
     state, previous = coordinate_run(run, drive)
     timing = read_timing(run)
     if drive is not None and state is not None and (
         previous is None or any(state[key] != previous["status"][key] for key in ("progress", "config"))
     ):
-        # Recover a local commit that outlived a failed child or Drive copy, even at the budget limit.
+        # Retry after interruption or a failed copy, even at the budget limit.
         previous = publish_run(run, drive, state, timing, previous)
 
-    started = time.monotonic()
-    for chunk in count(1):
-        if chunk > 1 and (
-            (max_chunks and chunk > max_chunks)
-            or (max_minutes and time.monotonic() - started >= 60 * max_minutes)
-        ):
-            print("Stopped between chunks at the invocation limit", flush=True)
-            break
-        with tempfile.TemporaryDirectory() as temp:
-            if state is None:
-                if run.exists() and any(run.iterdir()):
-                    raise ValueError(f"move {run} aside before starting; it has files but no {COMMIT}")
-                args = initial_args(Path(temp), budget)
-                if drive is not None:
-                    runtime = CONTENT / ".mahjong-runtime.tar.gz"
-                    if not runtime.is_file():
-                        raise ValueError("run colab/bootstrap.py before starting a Drive-backed experiment")
-                    atomic_copy(runtime, drive / "runtime.tar.gz")
-                before = 0
-            else:
-                warmup = state["config"]["warmup_iterations"]
-                ppo = state["config"]["ppo_iterations"]
-                before = state["progress"]["version"]
-                if before == warmup + max(ppo, budget or ppo):
-                    print(f"Reached the requested budget ({ppo} PPO iterations)", flush=True)
-                    break
-                args = ["resume"]
-                if budget is not None and budget > ppo:
-                    args.extend(["--ppo-iterations", budget])
-            args.extend(["--run-dir", run, "--iteration-limit", chunk_size])
-            profile_out = None
-            if profile and chunk == 1:
-                profiles = CONTENT / "profiles"
-                profiles.mkdir(exist_ok=True)
-                profile_out = Path(tempfile.mkdtemp(prefix=f"{run.name}-", dir=profiles))
-                args.extend([
-                    "--profile-out", profile_out / "profile",
-                    "--profile-skip", number("MAHJONG_RL_PROFILE_SKIP", 1),
-                    "--profile-iterations", number("MAHJONG_RL_PROFILE_ITERS", 3, 1),
-                ])
-            utc_start = datetime.now(timezone.utc).isoformat()
-            t0 = time.monotonic()
-            cli("mahjong_rl", *args)
-            elapsed = time.monotonic() - t0
-        state = status(run)
-        after = state["progress"]["version"]
-        if after > before:
-            timing.append({
-                "utc_start": utc_start, "from_version": before, "to_version": after,
-                "elapsed_seconds": elapsed, "profiled": profile_out is not None,
-            })
+    with tempfile.TemporaryDirectory() as temp:
+        if state is None:
+            if run.exists() and any(run.iterdir()):
+                raise ValueError(f"move {run} aside before starting; it has files but no {COMMIT}")
+            args = initial_args(Path(temp), budget)
+            if drive is not None:
+                runtime = CONTENT / ".mahjong-runtime.tar.gz"
+                if not runtime.is_file():
+                    raise ValueError("run colab/bootstrap.py before starting a Drive-backed experiment")
+                atomic_copy(runtime, drive / "runtime.tar.gz")
+            before = 0
+        else:
+            warmup = state["config"]["warmup_iterations"]
+            ppo = state["config"]["ppo_iterations"]
+            before = state["progress"]["version"]
+            if before == warmup + max(ppo, budget or ppo):
+                print(f"Reached the requested budget ({ppo} PPO iterations)", flush=True)
+                return
+            args = ["resume"]
+            if budget is not None and budget > ppo:
+                args.extend(["--ppo-iterations", budget])
+        args.extend(["--run-dir", run])
+        profile_out = None
+        profile_window = range(0)
+        if profile:
+            profile_skip = number("MAHJONG_RL_PROFILE_SKIP", 1)
+            profile_count = number("MAHJONG_RL_PROFILE_ITERS", 3, 1)
+            profile_window = range(profile_skip + 1, profile_skip + profile_count + 1)
+            profiles = CONTENT / "profiles"
+            profiles.mkdir(exist_ok=True)
+            profile_out = Path(tempfile.mkdtemp(prefix=f"{run.name}-", dir=profiles))
+            args.extend([
+                "--profile-out", profile_out / "profile",
+                "--profile-skip", profile_skip,
+                "--profile-iterations", profile_count,
+            ])
+
+        from mahjong_rl import cli as rl_cli
+
+        chunk = 0
+        tick = started
+
+        def publish(state: dict, seconds: float) -> bool:
+            nonlocal previous, chunk, tick, utc_start, profile_out
+            now = time.monotonic()
+            version = state["progress"]["version"]
+            config = state["config"]
+            completed = version - before
+            final = version == config["warmup_iterations"] + config["ppo_iterations"]
+            row = {
+                "utc_start": utc_start, "from_version": version - 1, "to_version": version,
+                "elapsed_seconds": now - tick, "iteration_seconds": seconds,
+                "profiled": completed in profile_window,
+                "publication_seconds": 0.0,
+            }
+            if completed == 1:
+                row["startup_and_overhead_seconds"] = now - tick - seconds
+            timing.append(row)
+            if completed % chunk_size and not final:
+                tick = now
+                utc_start = datetime.now(timezone.utc).isoformat()
+                return False
+
+            chunk += 1
+            if drive is not None:
+                row["publication_seconds"] = None
+                write_timing(run, timing)
+                previous = publish_run(run, drive, state, timing, previous)
+                row["publication_seconds"] = time.monotonic() - now
+                try:
+                    atomic_text(drive / "publication.json", document({
+                        "run_id": state["run_id"], "utc_start": row["utc_start"],
+                        "version": version, "seconds": row["publication_seconds"],
+                    }))
+                except OSError as exc:
+                    # Recovery is already published. Only its timing is incomplete.
+                    print(f"Could not save publication time: {exc}", file=sys.stderr)
             write_timing(run, timing)
-        if drive is not None:
-            previous = publish_run(run, drive, state, timing, previous)
-            if profile_out is not None:
-                publish_directory(profile_out, drive / "profiles" / profile_out.name)
-        print(f"Chunk {chunk}: +{after - before} iterations in {elapsed:.1f}s; "
-              f"PPO {state['progress']['ppo']}/{state['config']['ppo_iterations']}"
-              + (f"; saved to {drive / RECOVERY}" if drive else ""), flush=True)
-        if after == before:
-            break
+            print(f"Chunk {chunk}: PPO {state['progress']['ppo']}/{config['ppo_iterations']}; "
+                  f"publication {row['publication_seconds']:.2f}s", flush=True)
+            tick = now + row["publication_seconds"]
+            utc_start = datetime.now(timezone.utc).isoformat()
+            stop = bool((max_chunks and chunk >= max_chunks)
+                        or (max_minutes and time.monotonic() - started >= 60 * max_minutes))
+            if drive is not None and profile_out is not None:
+                # Publish once, even when the profile spans multiple chunks.
+                if completed >= profile_window.stop - 1 or stop or final:
+                    publish_directory(profile_out, drive / "profiles" / profile_out.name)
+                    profile_out = None
+            return stop
+
+        if rl_cli.main(list(map(str, args)), post_commit=publish):
+            raise RuntimeError(f"training failed; check the local commit at {run}")
 
 
 def gpu_hours(ppo: int, warmup: int, timing: list[dict]) -> float | None:
@@ -431,6 +486,10 @@ def gpu_hours(ppo: int, warmup: int, timing: list[dict]) -> float | None:
         if start != covered or end <= start:
             break
         covered = min(end, target)
+        publication = row.get("publication_seconds", 0.0)
+        if publication is None:
+            return None
+        seconds += publication
         seconds += row["elapsed_seconds"] * (covered - start) / (end - start)
         if covered == target:
             return seconds / 3600

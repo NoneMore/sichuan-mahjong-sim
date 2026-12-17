@@ -66,7 +66,7 @@ On the restored VM use `mahjong-rl resume --run-dir runs/ppo` or
 `mahjong-rl distill-resume --run-dir runs/distill`. Both use committed settings;
 extend total budgets with `--ppo-iterations` or `--iterations`, respectively.
 
-## Chunked PPO scaling
+## PPO scaling with synchronous publication
 
 Mount Drive and bootstrap a pinned release as above. Use one writer per
 experiment across VMs. Upload the initial checkpoint only for a new run:
@@ -74,9 +74,11 @@ experiment across VMs. Upload the initial checkpoint only for a new run:
 ```sh
 colab upload -s mahjong artifacts/rl-baseline-v3/models/p0.pt content/checkpoints/bc.pt
 colab upload -s mahjong ppo.json content/ppo.json
-colab exec -s mahjong --timeout 3600 -f colab/scaling.py \
-  --env MAHJONG_EXP_ID=seed7 --env MAHJONG_RL_MAX_MINUTES=45 \
-  --env MAHJONG_RL_CONFIG_JSON=/content/ppo.json
+colab upload -s mahjong colab/scaling.py content/scaling.py
+echo 'import subprocess; subprocess.run(["python", "/content/scaling.py"], check=True)' | \
+  colab exec -s mahjong --timeout 3600 --env OMP_NUM_THREADS=1 --env MKL_NUM_THREADS=1 \
+    --env MAHJONG_EXP_ID=seed7 --env MAHJONG_RL_MAX_MINUTES=45 \
+    --env MAHJONG_RL_CONFIG_JSON=/content/ppo.json
 ```
 
 New runs require `MAHJONG_RL_CONFIG_JSON`; omitted fields use CLI defaults.
@@ -84,11 +86,14 @@ Set `MAHJONG_BC_CHECKPOINT` to change the checkpoint path, or supply
 `MAHJONG_MODEL_CONFIG_JSON` instead for random initialization.
 Repeat with the same ID to resume; the input files are no longer needed or
 read. `MAHJONG_RL_PPO_ITERS=512` sets the initial total or extends it on resume.
-Each chunk starts a new training process. With `torch_compile`, even a
-warm disk cache can leave substantial startup time. Increase
-`MAHJONG_RL_CHUNK_ITERS` (default 16) only if you can tolerate a longer
-interval between Drive publications. Time limits apply **between** chunks;
-allow time for the last chunk and copy.
+Run the script in a fresh interpreter as above to avoid stale notebook imports.
+Use a matching runtime with post-commit support; for older pinned runs use
+the matching historical scaling script. One train/resume call keeps the
+models, graphs and compiled functions alive. Every `MAHJONG_RL_CHUNK_ITERS`
+iterations (default 16, counting warmup) and at the budget boundary, training
+pauses after a local commit to publish. This is independent of the PPO
+snapshot interval. Time limits apply **between** chunks; allow time for
+the last chunk and copy.
 For a timed trial set `MAHJONG_RL_CHUNK_ITERS=4`, `MAHJONG_RL_MAX_CHUNKS=1`
 and `MAHJONG_RL_PROFILE=1`. Profiling advances training and counts toward time.
 
@@ -102,7 +107,7 @@ holds the pinned `runtime.tar.gz` and published state:
   replacing `recovery.tar`. Only that archive publishes a commit: it contains
   `rl_last.pt`, the committed diagnostics prefix and `report.json`. Inspect
   timing with `tar -xOf recovery.tar report.json`.
-- Between chunks, [RL resume](../rl/README.md#recovery-and-diagnostics)
+- Between invocations, [RL resume](../rl/README.md#recovery-and-diagnostics)
   checks the latest diagnostics and shard plus active snapshots. Fresh restore
   ignores unpublished files and verifies all published game shards.
 - A failed copy leaves the previous publication usable. Retry on the same VM
@@ -138,8 +143,15 @@ With Drive, only published snapshots qualify. Defaults compare P0, every
 deals, plus selected direct pairs. Override with `MAHJONG_EVAL_MILESTONES`,
 `MAHJONG_EVAL_ARENA_PAIRS` or `MAHJONG_EVAL_SEEDS_FILE`. Tune on validation,
 not Test. Under `eval/`, only completed runs matching cohort, checkpoints and
-settings are reused. In `scaling_summary.{json,csv}`, GPU hours interpolate
-child wall time within chunks, not kernel time; gaps omit estimates.
+settings are reused. In `scaling_summary.{json,csv}`, GPU hours are elapsed
+training-invocation time, not kernel time or total VM billing. Per-iteration
+wall times include startup on the first iteration; `iteration_seconds` covers
+the training loop including compilation and local commit. Publication time is
+added at the corresponding boundary. The last archive cannot time its own
+replacement, so a matching optional `publication.json` supplies that duration.
+Missing coverage or an unknown publication cost suppresses the estimate.
+Legacy rows retain their within-chunk interpolation. VM setup, idle time and
+post-publication bookkeeping after the last measurement are not included.
 
 ## GPU smoke tests
 

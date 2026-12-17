@@ -102,6 +102,36 @@ def fail_collection(*args, **kwargs):
     raise RuntimeError("injected collection failure")
 
 
+def test_post_commit_is_detached_and_numerically_neutral(tmp_path, bc_checkpoint, small_run, monkeypatch):
+    control, observed = tmp_path / "control", tmp_path / "observed"
+    run.train(bc_checkpoint, control, config=replace(small_run, ppo_iterations=3), iteration_limit=1)
+    shutil.copytree(control, observed)
+    run.resume(control)
+    seen = []
+
+    def observe(summary, seconds):
+        committed = read_commit(observed)
+        assert summary["history"] == committed["history"]
+        assert seconds > 0
+        seen.append(summary["progress"]["version"])
+        summary["progress"].clear()
+        summary["pool"].clear()
+        summary["config"].clear()
+        return False
+
+    def fail_commit(*args):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run, "write_commit", fail_commit)
+        with pytest.raises(OSError, match="disk full"):
+            run.resume(observed, post_commit=observe)
+    assert not seen
+    run.resume(observed, post_commit=observe)
+    assert seen == [2, 3, 4]
+    equal(logical_state(read_commit(control), control), logical_state(read_commit(observed), observed))
+
+
 def test_atomic_replay_after_optimizer_and_snapshot_publication(
     tmp_path, bc_checkpoint, small_run, monkeypatch
 ):
