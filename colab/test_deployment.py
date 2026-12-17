@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import bootstrap
 import distill_gpu_smoke
-import rl_train_arena
+import v2_gpu_smoke
 
 
 class DeploymentTest(unittest.TestCase):
@@ -126,15 +126,39 @@ class DeploymentTest(unittest.TestCase):
         install.assert_not_called()
         self.assertFalse(cache.exists())
 
-    def test_missing_recovery_commit_does_not_delete_run(self):
-        run = self.content / "rl-run-smoke"
-        run.mkdir()
-        orphan = run / "opponent.pt"
-        orphan.touch()
-        with (patch.object(rl_train_arena, "RL_RUN", run), patch.dict(os.environ, MAHJONG_RL_RESUME="1"),
-              self.assertRaisesRegex(SystemExit, "no RL recovery commit")):
-            rl_train_arena.main()
-        self.assertTrue(orphan.exists())
+    def test_smoke_json_uses_training_validators_without_a_field_allowlist(self):
+        import torch
+
+        rl = self.root / "ppo.json"
+        distill = self.root / "distill.json"
+        common = {
+            "device": "cuda:0", "amp": True, "length_bucketing": True,
+            "max_history_len": 64, "history_batch_capacity": 80, "candidate_batch_capacity": 32,
+        }
+        aac = {
+            **common, "critic_architecture": "privileged", "critic_heads": 2, "critic_layers": 3,
+            "critic_d_model": 32, "critic_ffn_hidden": 96, "actor_gradient_probe_interval": 4,
+            "cuda_graphs": True, "packed_attention": True, "torch_compile": True,
+            "frozen_opponents": ["opponent.pt"],
+        }
+        rl.write_text(json.dumps({**aac, "actor_optimizer": {"foreach": True}}))
+        distill.write_text(json.dumps({**common, "optimizer": {"lr": 0.001}}))
+        with (
+            patch.dict(os.environ, MAHJONG_RL_CONFIG_JSON=str(rl), MAHJONG_DISTILL_CONFIG_JSON=str(distill)),
+            patch("mahjong_rl.config.resolve_device", side_effect=torch.device),
+        ):
+            ppo = v2_gpu_smoke.smoke_config("cpu").to_dict()
+            student = distill_gpu_smoke.smoke_config("cpu").to_dict()
+            self.assertEqual({k: ppo[k] for k in aac}, aac)
+            self.assertTrue(ppo["actor_optimizer"]["foreach"])
+            self.assertFalse(ppo["actor_optimizer"]["fused"])
+            self.assertEqual({k: student[k] for k in common}, common)
+            self.assertEqual(student["optimizer"]["lr"], 0.001)
+            rl.write_text('{"packed_attention": false}')
+            self.assertFalse(v2_gpu_smoke.smoke_config("cpu").packed_attention)
+            distill.write_text('{"amp": 1}')
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                distill_gpu_smoke.smoke_config("cpu")
 
     def test_distill_smoke_teacher_resolution_contract(self):
         work = self.content / "distill-work"

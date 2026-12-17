@@ -36,7 +36,7 @@ def settings() -> tuple[str, Path, Path | None]:
             raise ValueError("mount Google Drive first, or set MAHJONG_REQUIRE_DRIVE=0 for local-only use")
         drive = Path(os.environ.get("MAHJONG_DRIVE_DIR", mount / "mahjong-colab")) / "scaling" / exp_id
         if (drive / COMMIT).exists():
-            raise ValueError(f"legacy scaling layout in {drive}; leave it intact and choose another MAHJONG_EXP_ID")
+            raise ValueError(f"legacy scaling layout in {drive}; use the historical script and pinned runtime")
     return exp_id, CONTENT / "runs" / exp_id, drive
 
 
@@ -91,18 +91,20 @@ def cli(module: str, *args, output=subprocess.DEVNULL):
     ).stdout
 
 
-def status(run: Path, *extra_args: str) -> dict:
-    return json.loads(
-        cli("mahjong_rl", "status", "--run-dir", run, *extra_args, output=subprocess.PIPE)
-    )
-
-
-def external_history(state: dict) -> bool:
-    # The original status command did not emit a schema version.
+def require_v2(state: dict) -> None:
+    # Original Schema v1 status reports omitted the version.
     version = state.get("schema_version", 1)
-    if version not in (1, 2):
-        raise ValueError(f"unsupported RL recovery schema: {version}")
-    return version == 2
+    if version != 2:
+        raise ValueError(
+            f"unsupported RL recovery Schema v{version}; leave the run intact and use "
+            "the historical colab/scaling.py and its pinned runtime"
+        )
+
+
+def status(run: Path) -> dict:
+    state = json.loads(cli("mahjong_rl", "status", "--run-dir", run, output=subprocess.PIPE))
+    require_v2(state)
+    return state
 
 
 def committed_diagnostics(run: Path, state: dict) -> bytes:
@@ -114,7 +116,6 @@ def committed_diagnostics(run: Path, state: dict) -> bytes:
 
 
 def diagnostics_entries(data: bytes, state: dict) -> list[dict]:
-    # Import only for v2 so the original pinned v1 runtime can still run this script.
     from mahjong_rl._history_format import verify_diagnostics
 
     return verify_diagnostics(data, state)
@@ -181,28 +182,26 @@ def read_recovery(
         with archive.extractfile("report.json") as stream:
             report = json.load(stream)
         state = report["status"]
+        require_v2(state)
         if restore_to is None and not include_diagnostics:
             return report
 
-        if external_history(state):
-            try:
-                stream = archive.extractfile(DIAGNOSTICS)
-            except KeyError as exc:
-                raise ValueError(f"missing {DIAGNOSTICS} in {drive / RECOVERY}") from exc
-            with stream:
-                data = stream.read()
-            entries = diagnostics_entries(data, state)
-            if restore_to is not None:
-                (restore_to / DIAGNOSTICS).write_bytes(data)
-                (restore_to / GAMES).mkdir()
-                for ordinal, entry in enumerate(entries, 1):
-                    name = game_shard(ordinal)
-                    copy_file(
-                        drive / GAMES / name, restore_to / GAMES / name,
-                        sha256=entry["games_sha256"],
-                    )
-        else:
-            entries = state["iterations"]
+        try:
+            stream = archive.extractfile(DIAGNOSTICS)
+        except KeyError as exc:
+            raise ValueError(f"missing {DIAGNOSTICS} in {drive / RECOVERY}") from exc
+        with stream:
+            data = stream.read()
+        entries = diagnostics_entries(data, state)
+        if restore_to is not None:
+            (restore_to / DIAGNOSTICS).write_bytes(data)
+            (restore_to / GAMES).mkdir()
+            for ordinal, entry in enumerate(entries, 1):
+                name = game_shard(ordinal)
+                copy_file(
+                    drive / GAMES / name, restore_to / GAMES / name,
+                    sha256=entry["games_sha256"],
+                )
 
         if restore_to is not None:
             with archive.extractfile(COMMIT) as stream, (restore_to / COMMIT).open("wb") as target:
@@ -236,34 +235,30 @@ def restore_run(run: Path, drive: Path) -> dict:
 
 
 def publish_run(run: Path, drive: Path, state: dict, timing: list[dict], previous: dict | None) -> dict:
-    saved = previous["status"] if previous is not None else None
-    has_history = external_history(state)
-    if saved is not None and external_history(saved) != has_history:
-        raise ValueError("local and Drive recovery formats differ")
-    diagnostics = None
-    if has_history:
-        from mahjong_rl._history_format import history_anchor, verify_boundary
+    require_v2(state)
+    if previous is not None:
+        require_v2(previous["status"])
+    from mahjong_rl._history_format import history_anchor, verify_boundary
 
-        diagnostics = committed_diagnostics(run, state)
-        entries = diagnostics_entries(diagnostics, state)
-        published_version = 0
-        if saved is not None:
-            # The verified local chain makes its matching saved boundary a prefix proof.
-            anchor = history_anchor(saved)
-            if anchor != state["history"]:
-                try:
-                    line = diagnostics[anchor["last_diagnostics_offset"]:anchor["diagnostics_bytes"]]
-                    verify_boundary(line, saved, anchor)
-                except ValueError as exc:
-                    raise ValueError(f"local and Drive diagnostics histories disagree: {run} and {drive}") from exc
-            published_version = saved["progress"]["version"]
-        for ordinal, entry in enumerate(entries, 1):
-            name = game_shard(ordinal)
-            target = drive / GAMES / name
-            if ordinal > published_version or not target.is_file():
-                atomic_copy(run / GAMES / name, target, sha256=entry["games_sha256"])
-    elif "iterations" not in state:
-        raise ValueError("publishing Schema v1 requires the original RL runtime")
+    diagnostics = committed_diagnostics(run, state)
+    entries = diagnostics_entries(diagnostics, state)
+    published_version = 0
+    if previous is not None:
+        saved = previous["status"]
+        # The verified local chain makes its matching saved boundary a prefix proof.
+        anchor = history_anchor(saved)
+        if anchor != state["history"]:
+            try:
+                line = diagnostics[anchor["last_diagnostics_offset"]:anchor["diagnostics_bytes"]]
+                verify_boundary(line, saved, anchor)
+            except ValueError as exc:
+                raise ValueError(f"local and Drive diagnostics histories disagree: {run} and {drive}") from exc
+        published_version = saved["progress"]["version"]
+    for ordinal, entry in enumerate(entries, 1):
+        name = game_shard(ordinal)
+        target = drive / GAMES / name
+        if ordinal > published_version or not target.is_file():
+            atomic_copy(run / GAMES / name, target, sha256=entry["games_sha256"])
 
     snapshots = snapshot_index(run, state, previous["snapshots"] if previous else ())
     for source in snapshots.values():
@@ -283,10 +278,9 @@ def publish_run(run: Path, drive: Path, state: dict, timing: list[dict], previou
                 ("report.json", document(report).encode("utf-8")),
                 (DIAGNOSTICS, diagnostics),
             ):
-                if data is not None:
-                    member = tarfile.TarInfo(name)
-                    member.size = len(data)
-                    archive.addfile(member, io.BytesIO(data))
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
             archive.add(run / COMMIT, arcname=COMMIT)
         staged.replace(drive / RECOVERY)
     return report
@@ -299,15 +293,10 @@ def coordinate_run(run: Path, drive: Path | None) -> tuple[dict | None, dict | N
 
     saved_runtime = drive / "runtime.tar.gz"
     published = (drive / RECOVERY).is_file()
-    if local or published:
-        if not saved_runtime.is_file():
-            raise ValueError(f"missing pinned runtime at {saved_runtime}; use the original run location")
-    else:
-        runtime = CONTENT / ".mahjong-runtime.tar.gz"
-        if not runtime.is_file():
-            raise ValueError("run colab/bootstrap.py before starting a Drive-backed experiment")
-        atomic_copy(runtime, saved_runtime)
-
+    if not local and not published:
+        return None, None
+    if not saved_runtime.is_file():
+        raise ValueError(f"missing pinned runtime at {saved_runtime}; use the original run location")
     if not local and published:
         previous = restore_run(run, drive)
         return previous["status"], previous
@@ -322,52 +311,37 @@ def coordinate_run(run: Path, drive: Path | None) -> tuple[dict | None, dict | N
             raise ValueError(f"Drive recovery is ahead of {run}; move the stale local directory aside")
         if saved["progress"]["version"] == state["progress"]["version"] and (
             saved["pool"] != state["pool"]
-            or (external_history(saved) and saved["history"] != state.get("history"))
+            or saved["history"] != state["history"]
         ):
             raise ValueError(f"different RL histories share {run} and {drive}; move the local directory aside")
     return state, previous
 
 
-def device(default_env: str | None = None) -> str:
-    if default_env and (explicit := os.environ.get(default_env, "").strip()):
+def eval_device() -> str:
+    if explicit := os.environ.get("MAHJONG_EVAL_DEVICE", "").strip():
         return explicit
     import torch
 
     return "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
-def initial_config(ppo_budget: int | None) -> dict:
-    if custom := os.environ.get("MAHJONG_RL_CONFIG_JSON"):
-        config = json.loads(Path(custom).read_text(encoding="utf-8"))
-        if not isinstance(config, dict):
-            raise ValueError(f"{custom} must contain a JSON object")
-    else:
-        config = {
-            "run_seed": number("MAHJONG_RL_SEED", 7),
-            "train_seed_start": number("MAHJONG_RL_TRAIN_SEED_START", 6000000),
-            "games_per_iteration": number("MAHJONG_RL_GAMES_PER_ITER", 64, 1),
-            "concurrent_games": number("MAHJONG_RL_CONCURRENT_GAMES", 64, 1),
-            "batch_size": number("MAHJONG_RL_BATCH_SIZE", 64, 1),
-            "warmup_iterations": number("MAHJONG_RL_WARMUP", 2, 1),
-            "ppo_iterations": 256,
-            "kl_coef": number("MAHJONG_RL_KL_COEF", 0.02, parse=float),
-            "entropy_coef": number("MAHJONG_RL_ENTROPY_COEF", 0.01, parse=float),
-            "teacher_cache_bytes": 27787264,
-            "device": device(),
-        }
-        for field in ("history_capacity", "publication_interval"):
-            if (value := number(f"MAHJONG_RL_{field.upper()}", None, 1)) is not None:
-                config[field] = value
-        for field in ("actor_lr_schedule", "critic_lr_schedule", "entropy_schedule"):
-            name = f"MAHJONG_RL_{field.upper()}"
-            if raw := os.environ.get(name, "").strip():
-                schedule = json.loads(raw)
-                if not isinstance(schedule, dict):
-                    raise ValueError(f"{name} must contain a JSON object")
-                config[field] = schedule
-    if ppo_budget is not None:
-        config["ppo_iterations"] = ppo_budget
-    return config
+def initial_args(temp: Path, budget: int | None) -> list:
+    path = os.environ.get("MAHJONG_RL_CONFIG_JSON")
+    if not path:
+        raise ValueError("new runs require MAHJONG_RL_CONFIG_JSON pointing to a TrainConfig JSON file")
+    config = Path(path).resolve(strict=True)
+    if budget is not None:
+        values = json.loads(config.read_text(encoding="utf-8"))
+        if not isinstance(values, dict):
+            raise ValueError(f"{path} must contain a JSON object")
+        config = temp / "config.json"
+        config.write_text(document({**values, "ppo_iterations": budget}), encoding="utf-8")
+    args = ["train", "--config", config]
+    if model := os.environ.get("MAHJONG_MODEL_CONFIG_JSON"):
+        if os.environ.get("MAHJONG_BC_CHECKPOINT"):
+            raise ValueError("choose MAHJONG_BC_CHECKPOINT or MAHJONG_MODEL_CONFIG_JSON, not both")
+        return [*args, "--model-config", model]
+    return [*args, "--checkpoint", os.environ.get("MAHJONG_BC_CHECKPOINT", CONTENT / "checkpoints/bc.pt")]
 
 
 def train(run: Path, drive: Path | None) -> None:
@@ -396,10 +370,12 @@ def train(run: Path, drive: Path | None) -> None:
             if state is None:
                 if run.exists() and any(run.iterdir()):
                     raise ValueError(f"move {run} aside before starting; it has files but no {COMMIT}")
-                config = Path(temp) / "config.json"
-                config.write_text(document(initial_config(budget)), encoding="utf-8")
-                bc = Path(os.environ.get("MAHJONG_BC_CHECKPOINT", CONTENT / "checkpoints/bc.pt"))
-                args = ["train", "--checkpoint", bc, "--config", config]
+                args = initial_args(Path(temp), budget)
+                if drive is not None:
+                    runtime = CONTENT / ".mahjong-runtime.tar.gz"
+                    if not runtime.is_file():
+                        raise ValueError("run colab/bootstrap.py before starting a Drive-backed experiment")
+                    atomic_copy(runtime, drive / "runtime.tar.gz")
                 before = 0
             else:
                 warmup = state["config"]["warmup_iterations"]
@@ -578,19 +554,14 @@ def evaluate(exp_id: str, run: Path, drive: Path | None) -> None:
         }
     else:
         state, timing = status(run), read_timing(run)
-        if external_history(state):
-            iterations = diagnostics_entries(committed_diagnostics(run, state), state)
-        elif "iterations" in state:
-            iterations = state["iterations"]
-        else:
-            iterations = status(run, "--include-diagnostics")["iterations"]
+        iterations = diagnostics_entries(committed_diagnostics(run, state), state)
         snapshots = snapshot_index(run, state)
     milestones, pairs = selection(set(snapshots))
     split = os.environ.get("MAHJONG_EVAL_SPLIT", "validation").strip()
     if split not in {"validation", "test"}:
         raise ValueError("MAHJONG_EVAL_SPLIT must be validation or test")
     seeds = eval_seeds(split)
-    device_name = device("MAHJONG_EVAL_DEVICE")
+    device_name = eval_device()
     options = [
         "--split", split, "--seeds", ",".join(map(str, seeds)), "--device", device_name,
         "--batch-size", str(number("MAHJONG_EVAL_BATCH_SIZE", 64, 1)),

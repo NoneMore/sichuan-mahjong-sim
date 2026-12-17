@@ -8,13 +8,31 @@ standalone script, so a repository checkout is not needed on the VM.
 colab new -s mahjong --gpu T4
 # Optional, interactive: colab drivemount -s mahjong
 colab exec -s mahjong --timeout 1200 -f colab/bootstrap.py
-colab upload -s mahjong artifacts/rl-baseline-v2/models/bc.pt content/bc-run-resnet/best.pt
-colab exec -s mahjong --timeout 1800 -f colab/rl_train_arena.py
+# Run a recipe below. Save state before releasing the VM:
+# colab stop -s mahjong
 ```
 
-`rl_train_arena.py` trains or resumes [PPO](../rl/README.md), exports the
-committed policy and plays the initial checkpoint in 2v2 validation Arena.
-Save state before `colab stop -s mahjong`.
+## Training inputs
+
+Upload JSON files, not per-field environment variables. Use the same
+[TrainConfig](../rl/README.md#configuration), [DistillConfig](../rl/mahjong_rl/distill_config.py)
+and [model configs](../python/mahjong_bc/config.py) as the CLI. Use absolute
+VM paths for checkpoints and frozen opponents. Set `"device": "cuda:0"` in
+formal training JSON for GPU runs; the CLI defaults to CPU.
+
+For ordinary runs use the installed CLI on the VM, e.g.:
+
+```sh
+mahjong-rl train --checkpoint checkpoints/bc.pt --config ppo.json --run-dir runs/ppo
+mahjong-rl export --run-dir runs/ppo --out checkpoints/policy.pt
+mahjong-eval arena --policy rl=checkpoint:checkpoints/policy.pt --policy bc=checkpoint:checkpoints/bc.pt \
+  --matchup 2v2 --split validation --seeds 2,10 --device cuda:0 --out arena-rl-vs-bc
+mahjong-rl distill-train --teacher checkpoints/teacher.pt --config distill.json \
+  --student-config transformer.json --run-dir runs/distill
+```
+
+Use fresh output paths. See [distillation](../rl/README.md#policy-distillation-encoding-v1--encoding-v2)
+for export, Arena and PPO handoff.
 
 ## Runtime selection
 
@@ -42,9 +60,11 @@ yourself. Restore checks local storage before Drive and refuses overwrites.
 colab exec -s mahjong --timeout 600 -f colab/bootstrap.py --env MAHJONG_ACTION=snapshot
 # On a fresh VM with the same Drive mounted:
 colab exec -s new --timeout 900 -f colab/bootstrap.py --env MAHJONG_ACTION=restore
-colab exec -s new --timeout 1800 -f colab/rl_train_arena.py \
-  --env MAHJONG_RL_RESUME=1 --env MAHJONG_ARENA_OUT=/content/arena-rl-resumed
 ```
+
+On the restored VM use `mahjong-rl resume --run-dir runs/ppo` or
+`mahjong-rl distill-resume --run-dir runs/distill`. Both use committed settings;
+extend total budgets with `--ppo-iterations` or `--iterations`, respectively.
 
 ## Chunked PPO scaling
 
@@ -52,16 +72,23 @@ Mount Drive and bootstrap a pinned release as above. Use one writer per
 experiment across VMs. Upload the initial checkpoint only for a new run:
 
 ```sh
-colab upload -s mahjong artifacts/rl-baseline-v1/models/bc.pt content/checkpoints/bc.pt
+colab upload -s mahjong artifacts/rl-baseline-v3/models/p0.pt content/checkpoints/bc.pt
+colab upload -s mahjong ppo.json content/ppo.json
 colab exec -s mahjong --timeout 3600 -f colab/scaling.py \
-  --env MAHJONG_EXP_ID=seed7 --env MAHJONG_RL_MAX_MINUTES=45
+  --env MAHJONG_EXP_ID=seed7 --env MAHJONG_RL_MAX_MINUTES=45 \
+  --env MAHJONG_RL_CONFIG_JSON=/content/ppo.json
 ```
 
-Repeat the last command to resume. `MAHJONG_RL_PPO_ITERS=512` extends the
-**total** budget. For new runs, `MAHJONG_BC_CHECKPOINT` overrides the input
-path and `MAHJONG_RL_CONFIG_JSON` points to a [config file](../rl/README.md#configuration)
-using RL defaults instead of the [scaling preset](scaling.py).
-Time limits apply **between** chunks; allow time for the last chunk and copy.
+New runs require `MAHJONG_RL_CONFIG_JSON`; omitted fields use CLI defaults.
+Set `MAHJONG_BC_CHECKPOINT` to change the checkpoint path, or supply
+`MAHJONG_MODEL_CONFIG_JSON` instead for random initialization.
+Repeat with the same ID to resume; the input files are no longer needed or
+read. `MAHJONG_RL_PPO_ITERS=512` sets the initial total or extends it on resume.
+Each chunk starts a new training process. With `torch_compile`, even a
+warm disk cache can leave substantial startup time. Increase
+`MAHJONG_RL_CHUNK_ITERS` (default 16) only if you can tolerate a longer
+interval between Drive publications. Time limits apply **between** chunks;
+allow time for the last chunk and copy.
 For a timed trial set `MAHJONG_RL_CHUNK_ITERS=4`, `MAHJONG_RL_MAX_CHUNKS=1`
 and `MAHJONG_RL_PROFILE=1`. Profiling advances training and counts toward time.
 
@@ -93,9 +120,11 @@ colab exec -s mahjong --timeout 900 -f colab/bootstrap.py \
   --env MAHJONG_OFFLINE=1
 ```
 
-Older archives may embed diagnostics in `report.json`; use their pinned runtime.
-For a loose legacy `rl_last.pt`, leave Drive intact and copy it and `snapshots/`
-locally for direct `mahjong-rl resume` with the original runtime.
+Only Schema v2 scaling recovery is supported. For Schema v1 (including
+unversioned status) or a loose legacy commit, leave the original untouched.
+Use the matching historical `colab/scaling.py` and pinned runtime on a copy
+(e.g. `git show 9e0a25e:colab/scaling.py` for the original archive format).
+Do not convert the archive or substitute a newer training runtime.
 
 ### Evaluate milestones
 
@@ -119,11 +148,25 @@ colab exec -s mahjong --timeout 900 -f colab/v2_gpu_smoke.py
 colab exec -s mahjong --timeout 900 -f colab/distill_gpu_smoke.py --env MAHJONG_SYNTHETIC_TEACHER=1
 ```
 
-For [AAC validation](../rl/README.md#experimental-critic-validation) set
-`MAHJONG_RL_CRITIC_ARCHITECTURE=privileged` and enable `MAHJONG_RL_AMP`,
-`MAHJONG_RL_LENGTH_BUCKETING`, `MAHJONG_RL_CUDA_GRAPHS`,
-`MAHJONG_RL_PACKED_ATTENTION` and `MAHJONG_RL_TORCH_COMPILE` with `1`.
-For real distillation replace the synthetic flag with
-`MAHJONG_DISTILL_TEACHER=/content/teacher.pt` after upload. Use
-`MAHJONG_DISTILL_MODE=small` for a larger trial. Locally set a fresh
+Both accept `MAHJONG_MODEL_CONFIG_JSON` (a complete TransformerConfig).
+For PPO, `MAHJONG_V2_CHECKPOINT` replaces model initialization.
+Use `frozen_opponents` in the training JSON for fixed opponent paths.
+`MAHJONG_RL_CONFIG_JSON` overrides the small PPO workload; for example,
+upload this JSON to check the [AAC stack](../rl/README.md#experimental-critic-validation):
+
+```json
+{
+  "critic_architecture": "privileged", "actor_gradient_probe_interval": 1,
+  "amp": true, "length_bucketing": true, "cuda_graphs": true,
+  "packed_attention": true, "torch_compile": true
+}
+```
+
+For a real teacher replace the synthetic flag with
+`MAHJONG_DISTILL_TEACHER=/content/teacher.pt`. `MAHJONG_DISTILL_CONFIG_JSON`
+overrides the small distillation workload and uses its exact iteration budget
+instead of testing an extra extension. The optional PPO handoff also reads
+`MAHJONG_RL_CONFIG_JSON`; disable it with `MAHJONG_RUN_PPO_SMOKE=0`.
+Colab retains environment variables between calls; clear unused overrides.
+Set `MAHJONG_ARENA_SEEDS` for the validation deal count. Locally set a fresh
 `MAHJONG_SMOKE_DIR` and optionally `MAHJONG_ALLOW_CPU=1`.
