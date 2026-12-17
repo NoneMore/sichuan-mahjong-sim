@@ -5,10 +5,11 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
+from functools import lru_cache
 from importlib import resources
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 import torch
@@ -348,4 +349,178 @@ def pad_decision_inputs_v2(
         history_mask=history_mask,
         candidates=actions,
         candidate_mask=candidate_mask,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Suit permutation symmetry (S3 over Wan / Tong / Tiao)
+
+SUIT_PERMUTATIONS: tuple[tuple[int, int, int], ...] = (
+    (0, 1, 2),
+    (1, 2, 0),
+    (2, 0, 1),
+    (0, 2, 1),
+    (2, 1, 0),
+    (1, 0, 2),
+)
+SUIT_TTA_MODES: tuple[int, ...] = (1, 3, 6)
+SUIT_TTA_PERMUTATIONS: Mapping[int, tuple[tuple[int, int, int], ...]] = MappingProxyType(
+    {
+        1: SUIT_PERMUTATIONS[:1],
+        3: SUIT_PERMUTATIONS[:3],
+        6: SUIT_PERMUTATIONS,
+    }
+)
+
+_TILE_ID_COL = TILE_FIELDS["tile_id"]
+_TILE_SUIT_COL = TILE_FIELDS["suit"]
+_PLAYER_SUIT_COL = PLAYER_FIELDS["missing_suit"]
+_PLAYER_TILE_COLS = tuple(
+    PLAYER_FIELDS[f"meld_{i}_tile"] for i in range(MELD_SLOT_COUNT)
+)
+_GLOBAL_TILE_COLS = (
+    GLOBAL_FIELDS["drawn_tile"],
+    GLOBAL_FIELDS["response_tile"],
+    *(GLOBAL_FIELDS[f"own_exchange_given_{i}"] for i in range(MAX_ACTION_TILES)),
+    *(GLOBAL_FIELDS[f"own_exchange_received_{i}"] for i in range(MAX_ACTION_TILES)),
+)
+_HISTORY_TILE_COLS = (
+    HISTORY_FIELDS["tile"],
+    *(HISTORY_FIELDS[f"exchange_given_{i}"] for i in range(MAX_ACTION_TILES)),
+    *(HISTORY_FIELDS[f"exchange_received_{i}"] for i in range(MAX_ACTION_TILES)),
+)
+_HISTORY_SUIT_COLS = tuple(
+    HISTORY_FIELDS[f"missing_suit_seat_{i}"] for i in range(PLAYER_TOKEN_COUNT)
+)
+_CANDIDATE_TILE_COLS = tuple(
+    CANDIDATE_FIELDS[f"tile_{i}"] for i in range(MAX_ACTION_TILES)
+)
+_CANDIDATE_SUIT_COL = CANDIDATE_FIELDS["suit"]
+
+_InputsV2T = TypeVar("_InputsV2T")
+
+
+def _normalize_suit_perm(perm: Sequence[int]) -> tuple[int, int, int]:
+    if isinstance(perm, (str, bytes)) or len(perm) != 3:
+        raise DataError(f"suit permutation must be a permutation of (0, 1, 2), got {perm!r}")
+    items = tuple(perm)
+    if any(type(x) is not int for x in items) or sorted(items) != [0, 1, 2]:
+        raise DataError(f"suit permutation must be a permutation of (0, 1, 2), got {perm!r}")
+    return (items[0], items[1], items[2])
+
+
+@lru_cache(maxsize=64)
+def _cached_suit_tables(
+    device_str: str, perm: tuple[int, int, int]
+) -> tuple[Tensor, Tensor, Tensor]:
+    device = torch.device(device_str)
+    suit_vocab = VOCABS["suit"].size
+    tile_vocab = VOCABS["tile"].size
+
+    suit_lut = list(range(suit_vocab))
+    for old_s, new_s in enumerate(perm):
+        suit_lut[old_s] = new_s
+
+    tile_lut = list(range(tile_vocab))
+    inv_perm = [0, 0, 0]
+    for old_s, new_s in enumerate(perm):
+        inv_perm[new_s] = old_s
+        for rank in range(RANK_COUNT):
+            tile_lut[old_s * RANK_COUNT + rank] = new_s * RANK_COUNT + rank
+
+    inv_tile_idx = [
+        inv_perm[new_s] * RANK_COUNT + rank
+        for new_s in range(3)
+        for rank in range(RANK_COUNT)
+    ]
+    return (
+        torch.tensor(suit_lut, dtype=torch.uint8, device=device),
+        torch.tensor(tile_lut, dtype=torch.uint8, device=device),
+        torch.tensor(inv_tile_idx, dtype=torch.int64, device=device),
+    )
+
+
+def suit_permutation_tables(
+    perm: Sequence[int], device: torch.device | str
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return ``(suit_lut, tile_lut, inv_tile_idx)`` on ``device`` for ``perm``.
+
+    ``perm[old_suit] == new_suit`` maps real suits ``0..2`` while preserving all
+    sentinel codes (``NotApplicable``, ``Unknown``, ``Padding``).
+    """
+
+    normalized = _normalize_suit_perm(perm)
+    return _cached_suit_tables(str(torch.device(device)), normalized)
+
+
+def permute_suits_v2(inputs: _InputsV2T, perm: Sequence[int]) -> _InputsV2T:
+    """Apply an exact S3 suit permutation to ``DecisionInputsV2`` or ``PackedDecisionInputsV2``.
+
+    Candidate row slots are preserved in place so candidate indices and
+    per-candidate log-probabilities stay aligned with the unpermuted decision.
+    """
+
+    normalized = _normalize_suit_perm(perm)
+    if normalized == (0, 1, 2):
+        return inputs
+
+    device = inputs.tiles.device
+    suit_lut, tile_lut, inv_tile_idx = _cached_suit_tables(str(device), normalized)
+
+    tiles = inputs.tiles.index_select(1, inv_tile_idx)
+    tiles[:, :, _TILE_ID_COL] = tile_lut[tiles[:, :, _TILE_ID_COL].long()]
+    tiles[:, :, _TILE_SUIT_COL] = suit_lut[tiles[:, :, _TILE_SUIT_COL].long()]
+
+    players = inputs.players.clone()
+    players[:, :, _PLAYER_SUIT_COL] = suit_lut[players[:, :, _PLAYER_SUIT_COL].long()]
+    players[:, :, _PLAYER_TILE_COLS] = tile_lut[players[:, :, _PLAYER_TILE_COLS].long()]
+
+    global_features = inputs.global_features.clone()
+    global_features[:, _GLOBAL_TILE_COLS] = tile_lut[
+        global_features[:, _GLOBAL_TILE_COLS].long()
+    ]
+
+    history = inputs.history.clone()
+    if history.numel():
+        history[..., _HISTORY_TILE_COLS] = tile_lut[
+            history[..., _HISTORY_TILE_COLS].long()
+        ]
+        history[..., _HISTORY_SUIT_COLS] = suit_lut[
+            history[..., _HISTORY_SUIT_COLS].long()
+        ]
+
+    candidates = inputs.candidates.clone()
+    if candidates.numel():
+        candidates[..., _CANDIDATE_TILE_COLS] = tile_lut[
+            candidates[..., _CANDIDATE_TILE_COLS].long()
+        ]
+        candidates[..., _CANDIDATE_SUIT_COL] = suit_lut[
+            candidates[..., _CANDIDATE_SUIT_COL].long()
+        ]
+
+    return replace(
+        inputs,
+        tiles=tiles,
+        players=players,
+        global_features=global_features,
+        history=history,
+        candidates=candidates,
+    )
+
+
+def stack_suit_permutations_v2(
+    inputs: DecisionInputsV2, perms: Sequence[Sequence[int]]
+) -> DecisionInputsV2:
+    """Concatenate suit-permuted copies of ``inputs`` along batch dimension 0."""
+
+    if not perms:
+        raise DataError("perms must be nonempty")
+    views = [permute_suits_v2(inputs, perm) for perm in perms]
+    if len(views) == 1:
+        return views[0]
+    return DecisionInputsV2(
+        **{
+            f.name: torch.cat([getattr(view, f.name) for view in views], dim=0)
+            for f in fields(inputs)
+        }
     )

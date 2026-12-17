@@ -13,6 +13,7 @@ from mahjong_eval.execution import DecisionRequest
 from ._cuda_graphs import CUDAGraphV2Runner, PendingSample
 from .encoding import adapter_for_encoding
 from .model import FiniteChecks, frozen, legal_log_probs
+from .planning import select_eviction_index
 
 if TYPE_CHECKING:
     from .planning import FrozenOpponent, PlannedGame, Snapshot
@@ -104,11 +105,13 @@ class RolloutRuntime:
         amp: bool = False,
         cuda_graphs: bool = False,
         packed_attention: bool = True,
+        history_retention: str = "fifo",
     ) -> None:
         self.actor = actor
         self.device = device
         self.generator = generator
         self._capacity = history_capacity
+        self._history_retention = history_retention
         self._max_history_len = max_history_len
         self._history_batch_capacity = history_batch_capacity
         self._candidate_batch_capacity = candidate_batch_capacity
@@ -160,7 +163,17 @@ class RolloutRuntime:
     def adopt(self, snapshot: Snapshot, source: PolicyModel) -> None:
         """Only learner snapshots rotate; all share its architecture and window."""
         if len(self.history) == self._capacity:
-            selector = self.history.pop(next(iter(self.history)))
+            active = tuple(self.history)
+            evict_index = select_eviction_index(
+                [entry.publication_index for entry in active],
+                snapshot.publication_index,
+                self._capacity,
+                self._history_retention,
+            )
+            victim = next(
+                entry for entry in active if entry.publication_index == evict_index
+            )
+            selector = self.history.pop(victim)
             selector.actor.load_state_dict(source.state_dict())
         else:
             selector = self._make_selector(

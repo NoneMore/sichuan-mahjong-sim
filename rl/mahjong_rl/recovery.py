@@ -54,7 +54,13 @@ from .model import (
     make_optimizer,
     rl_model_config,
 )
-from .planning import MIXED_MODES, PAIRS, FrozenOpponent, Snapshot
+from .planning import (
+    MIXED_MODES,
+    PAIRS,
+    FrozenOpponent,
+    Snapshot,
+    expected_pool_indices,
+)
 from .training import finite_state, make_grad_scaler
 
 COMMIT_NAME = "rl_last.pt"
@@ -397,6 +403,10 @@ def validate_encoding_config(
             )
         if config.critic_architecture == "privileged":
             raise ValueError("privileged Critic requires Encoding v2")
+        if config.suit_augmentation:
+            raise ValueError("suit_augmentation requires Encoding v2")
+        if config.reward_mode == "immediate":
+            raise ValueError("reward_mode='immediate' requires Encoding v2")
         return
     if checkpoint_window is not None and config.max_history_len != checkpoint_window:
         raise ValueError(
@@ -613,9 +623,13 @@ def read_commit(directory: Path) -> dict:
     # verification and export available without weakening new manifest checks.
     if isinstance(commit.get("config"), dict) and "frozen_opponents" not in commit["config"]:
         commit.setdefault("frozen_opponents", [])
-    expected_fields = COMMIT_FIELDS
-    if isinstance(commit.get("config"), dict) and commit["config"].get("amp"):
-        expected_fields = COMMIT_FIELDS | {"grad_scalers"}
+    expected_fields = set(COMMIT_FIELDS)
+    cfg = commit.get("config")
+    if isinstance(cfg, dict):
+        if cfg.get("amp"):
+            expected_fields.add("grad_scalers")
+        if cfg.get("opponent_sampling") == "pfsp":
+            expected_fields.add("opponent_stats")
     require_keys(commit, expected_fields, "commit")
     if not isinstance(commit["budget_extensions"], list):
         raise TypeError("invalid PPO budget extension history")
@@ -670,7 +684,9 @@ def validate_commit(
         ):
             raise ValueError("inconsistent RL last_diagnostics metadata")
     last_pub = ppo // config.publication_interval
-    indices = range(max(0, last_pub + 1 - config.history_capacity), last_pub + 1)
+    indices = expected_pool_indices(
+        last_pub, config.history_capacity, config.history_retention
+    )
     if not isinstance(commit["pool"], list) or len(commit["pool"]) != len(indices):
         raise ValueError("invalid RL active pool size")
     pool = tuple(Snapshot(**entry) for entry in commit["pool"])
@@ -692,6 +708,16 @@ def validate_commit(
             or entry.encoding_version not in SUPPORTED_ENCODING_VERSIONS
         ):
             raise ValueError("invalid frozen opponent identity")
+    if config.opponent_sampling == "pfsp":
+        active_ids = {op.policy_id for op in (*pool, *frozen_opponents)}
+        raw_stats = commit["opponent_stats"]
+        require_keys(raw_stats, active_ids, "opponent_stats")
+        for pid, entry in raw_stats.items():
+            require_keys(entry, {"games", "ema_score"}, f"opponent_stats[{pid}]")
+            integer(entry["games"], f"opponent_stats[{pid}].games", 0)
+            ema = entry["ema_score"]
+            if type(ema) not in (int, float) or not float("-inf") < float(ema) < float("inf"):
+                raise ValueError(f"invalid opponent_stats[{pid}].ema_score")
     return pool, frozen_opponents
 
 

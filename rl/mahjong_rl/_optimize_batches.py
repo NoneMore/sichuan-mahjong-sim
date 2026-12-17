@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 import torch
 from mahjong_bc.data import DecisionInputs
-from mahjong_bc.encoding_v2 import DecisionInputsV2
+from mahjong_bc.encoding_v2 import DecisionInputsV2, permute_suits_v2
 from mahjong_bc.transformer import PackedDecisionInputsV2
 from torch import Tensor
+
+from .asymmetric import PrivilegedInputs, permute_privileged_suits
 
 from .encoding import (
     BatchInputs,
@@ -42,6 +45,34 @@ class OptimizeBatch:
     critic_inputs: CriticInputs
     critic_targets: Tensor | None
     policy: PolicyBatch | None
+
+
+def permute_optimize_batch(
+    batch: OptimizeBatch, perm: Sequence[int]
+) -> OptimizeBatch:
+    """Apply one S3 suit permutation consistently across policy and Critic inputs."""
+    if tuple(perm) == (0, 1, 2):
+        return batch
+    policy = batch.policy
+    if policy is not None:
+        if not isinstance(policy.inputs, (DecisionInputsV2, PackedDecisionInputsV2)):
+            raise ValueError("suit_augmentation requires Encoding v2 inputs")
+        permuted_policy_inputs = permute_suits_v2(policy.inputs, perm)
+        policy = replace(policy, inputs=permuted_policy_inputs)
+        if isinstance(batch.critic_inputs, PrivilegedInputs):
+            critic_inputs: CriticInputs = permute_privileged_suits(
+                batch.critic_inputs, perm, public=permuted_policy_inputs
+            )
+        else:
+            critic_inputs = permuted_policy_inputs
+    else:
+        if isinstance(batch.critic_inputs, PrivilegedInputs):
+            critic_inputs = permute_privileged_suits(batch.critic_inputs, perm)
+        elif isinstance(batch.critic_inputs, (DecisionInputsV2, PackedDecisionInputsV2)):
+            critic_inputs = permute_suits_v2(batch.critic_inputs, perm)
+        else:
+            raise ValueError("suit_augmentation requires Encoding v2 inputs")
+    return OptimizeBatch(critic_inputs, batch.critic_targets, policy)
 
 
 class OptimizeBatches:

@@ -33,6 +33,7 @@ COSTS_FILENAME = records.COSTS_FILENAME
 POLICY_KIND_TEACHER = "native_teacher"
 POLICY_KIND_CHECKPOINT = "checkpoint"
 POLICY_KINDS = (POLICY_KIND_TEACHER, POLICY_KIND_CHECKPOINT)
+SUIT_TTA_MODES = (1, 3, 6)
 
 MATCHUP_MODES = (
     "1v3",
@@ -185,6 +186,7 @@ class PolicySpec:
     policy_id: str
     kind: str
     checkpoint: Path | None = None
+    suit_tta: int = 1
 
     def __post_init__(self) -> None:
         try:
@@ -196,10 +198,19 @@ class PolicySpec:
                 f"policy {self.policy_id!r} has unsupported kind {self.kind!r}; "
                 f"expected one of {list(POLICY_KINDS)}"
             )
+        if type(self.suit_tta) is not int or self.suit_tta not in SUIT_TTA_MODES:
+            raise ArenaError(
+                f"policy {self.policy_id!r} has invalid suit_tta {self.suit_tta!r}; "
+                f"expected one of {list(SUIT_TTA_MODES)}"
+            )
         if self.kind == POLICY_KIND_TEACHER:
             if self.checkpoint is not None:
                 raise ArenaError(
                     f"native_teacher policy {self.policy_id!r} cannot specify a checkpoint"
+                )
+            if self.suit_tta != 1:
+                raise ArenaError(
+                    f"native_teacher policy {self.policy_id!r} cannot specify suit_tta"
                 )
         else:
             if self.checkpoint is None:
@@ -210,11 +221,12 @@ class PolicySpec:
 
 
 def parse_policy_spec(text: str) -> PolicySpec:
-    """Parse ``ID=native_teacher`` or ``ID=checkpoint:PATH``."""
+    """Parse ``ID=native_teacher`` or ``ID=checkpoint[+tta3|+tta6]:PATH``."""
 
     if not isinstance(text, str) or "=" not in text:
         raise ArenaError(
-            f"invalid --policy {text!r}; expected ID=native_teacher or ID=checkpoint:PATH"
+            f"invalid --policy {text!r}; expected ID=native_teacher or "
+            "ID=checkpoint[+tta3|+tta6]:PATH"
         )
     policy_id, source = text.split("=", 1)
     return parse_policy_source(policy_id.strip(), source)
@@ -224,8 +236,27 @@ def parse_policy_source(policy_id: str, source: str, *, base_dir: Path | None = 
     raw_spec = source.strip()
     if raw_spec == POLICY_KIND_TEACHER:
         return PolicySpec(policy_id=policy_id, kind=POLICY_KIND_TEACHER)
+    suit_tta = 1
+    prefix = None
     if raw_spec.startswith(f"{POLICY_KIND_CHECKPOINT}:"):
-        path_text = raw_spec[len(POLICY_KIND_CHECKPOINT) + 1 :].strip()
+        prefix = f"{POLICY_KIND_CHECKPOINT}:"
+    elif raw_spec.startswith(f"{POLICY_KIND_CHECKPOINT}+"):
+        colon = raw_spec.find(":")
+        if colon != -1:
+            modifier = raw_spec[len(POLICY_KIND_CHECKPOINT) + 1 : colon]
+            if modifier == "tta3":
+                suit_tta = 3
+                prefix = raw_spec[: colon + 1]
+            elif modifier == "tta6":
+                suit_tta = 6
+                prefix = raw_spec[: colon + 1]
+            else:
+                raise ArenaError(
+                    f"invalid policy modifier '+{modifier}' for {policy_id!r}; "
+                    "expected '+tta3' or '+tta6'"
+                )
+    if prefix is not None:
+        path_text = raw_spec[len(prefix) :].strip()
         if not path_text:
             raise ArenaError(
                 f"policy {policy_id!r} has an empty checkpoint path"
@@ -233,10 +264,10 @@ def parse_policy_source(policy_id: str, source: str, *, base_dir: Path | None = 
         path = Path(path_text)
         if base_dir is not None and not path.is_absolute():
             path = base_dir / path
-        return PolicySpec(policy_id, POLICY_KIND_CHECKPOINT, path)
+        return PolicySpec(policy_id, POLICY_KIND_CHECKPOINT, path, suit_tta=suit_tta)
     raise ArenaError(
         f"invalid policy spec for {policy_id!r}: {raw_spec!r}; "
-        "expected 'native_teacher' or 'checkpoint:PATH'"
+        "expected 'native_teacher' or 'checkpoint[+tta3|+tta6]:PATH'"
     )
 
 
@@ -301,15 +332,20 @@ def load_arena_policies(
                 f"{loaded.encoding_version} is not supported by native "
                 f"runtime versions {list(supported_encodings)}"
             )
-        policy = frozen_policy_cls.from_loaded(loaded, device=device)
+        policy = frozen_policy_cls.from_loaded(
+            loaded, device=device, suit_tta=spec.suit_tta
+        )
         if resolved_device is None:
             resolved_device = str(policy.device)
         registry[spec.policy_id] = policy
-        metadata[spec.policy_id] = {
+        entry: dict[str, Any] = {
             "kind": POLICY_KIND_CHECKPOINT,
             "checkpoint": identity,
             "training_provenance": loaded.training,
         }
+        if spec.suit_tta > 1:
+            entry["suit_tta"] = spec.suit_tta
+        metadata[spec.policy_id] = entry
 
     return registry, metadata, resolved_device
 
@@ -419,11 +455,20 @@ def _validate_policy_entry(policy_id: str, value: Any) -> Mapping[str, Any]:
         )
         return entry
     if kind == POLICY_KIND_CHECKPOINT:
+        allowed = frozenset({"kind", "checkpoint", "training_provenance"})
+        if "suit_tta" in entry:
+            allowed = allowed | {"suit_tta"}
         records._require_exact_keys(
             entry,
-            frozenset({"kind", "checkpoint", "training_provenance"}),
+            allowed,
             f"policies.{policy_id}",
         )
+        if "suit_tta" in entry:
+            tta = entry["suit_tta"]
+            if type(tta) is not int or tta not in (3, 6):
+                raise records.RecordError(
+                    f"policies.{policy_id}.suit_tta must be 3 or 6, got {tta!r}"
+                )
         records._validate_checkpoint_identity(entry["checkpoint"])
         provenance = entry["training_provenance"]
         if provenance is not None:

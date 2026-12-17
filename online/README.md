@@ -22,10 +22,11 @@ Importing `mahjong_eval` loads native symbols lazily.
 
 ## Arena evaluation and cross-run analysis
 
-`mahjong-eval arena` runs multiple frozen checkpoints (`ID=checkpoint:PATH`)
-and the native heuristic (`ID=native_teacher`) under balanced seating templates
-(`1v3`, `2v2`, `3v1`, `4way`, `4way_full`, `round_robin`) or `custom`
-placements/games via `--config`:
+`mahjong-eval arena` runs multiple frozen checkpoints (`ID=checkpoint:PATH`,
+or `ID=checkpoint+tta3:PATH` / `ID=checkpoint+tta6:PATH` for Encoding v2
+suit-permutation TTA) and the native heuristic (`ID=native_teacher`) under
+balanced seating templates (`1v3`, `2v2`, `3v1`, `4way`, `4way_full`,
+`round_robin`) or `custom` placements/games via `--config`:
 
 ```text
 mahjong-eval arena \
@@ -48,7 +49,8 @@ mahjong-eval analyze \
 The first policy takes the solo seat in `1v3` and the three-seat side in `3v1`.
 `4way` rotates seats; `4way_full` plays all permutations; `round_robin` runs
 `2v2` for each pair. In JSON config, `policies` maps IDs to policy spec strings
-without `ID=` (or objects with `kind` and `checkpoint`). Checkpoint and
+without `ID=` (or objects with `kind`, `checkpoint`, and optional `suit_tta` in
+`{1, 3, 6}` for Encoding v2). Checkpoint and
 `seeds_file` paths in config are relative to the config file.
 
 `finalize DIR` republishes `summary.json` from the saved plan and records of a

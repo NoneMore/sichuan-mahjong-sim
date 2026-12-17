@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--policy",
         action="append",
         default=None,
-        help="repeatable policy spec: ID=native_teacher or ID=checkpoint:PATH",
+        help="repeatable policy spec: ID=native_teacher or ID=checkpoint[+tta3|+tta6]:PATH",
     )
     arena_parser.add_argument(
         "--matchup",
@@ -318,9 +318,20 @@ def _parse_config_policies(
             records._require_exact_keys(entry, frozenset({"kind"}), label)
             specs.append(arena.PolicySpec(policy_id, kind))
         elif kind == arena.POLICY_KIND_CHECKPOINT:
-            records._require_exact_keys(entry, frozenset({"kind", "checkpoint"}), label)
+            allowed = frozenset({"kind", "checkpoint"})
+            if "suit_tta" in entry:
+                allowed = allowed | {"suit_tta"}
+            records._require_exact_keys(entry, allowed, label)
             checkpoint = records._require_str(entry["checkpoint"], f"{label}.checkpoint")
-            specs.append(arena.PolicySpec(policy_id, kind, _resolve_config_path(checkpoint, base_dir)))
+            suit_tta = entry.get("suit_tta", 1)
+            specs.append(
+                arena.PolicySpec(
+                    policy_id,
+                    kind,
+                    _resolve_config_path(checkpoint, base_dir),
+                    suit_tta=suit_tta,
+                )
+            )
         else:
             raise arena.ArenaError(f"{label} has unsupported kind {kind!r}")
     return specs

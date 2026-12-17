@@ -11,7 +11,9 @@ For [structured decisions](../docs/encoding-v2.md), use
 `batch = pad_decision_inputs_v2(decisions)` and `policy(batch)`. Pass
 `batch.candidate_mask` to selection or masked log-softmax; padded logits are
 not legal actions. The optional `max_history_len` keeps the most recent events
-without changing the original event count.
+without changing the original event count. `permute_suits_v2` and
+`stack_suit_permutations_v2` apply exact $S_3$ suit permutations over
+Wan/Tong/Tiao while preserving candidate indices and sentinel codes.
 
 ## Setup and verification
 

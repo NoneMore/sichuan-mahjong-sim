@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import random
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import Tensor, nn
 
+from .encoding import StepV2
 from .model import FiniteChecks, require_finite
 
 if TYPE_CHECKING:
@@ -24,20 +25,50 @@ if TYPE_CHECKING:
 
 type _Section = Callable[[str], AbstractContextManager[object]]
 
+_SCORE_SCALE = 16.0
+
 
 def trajectory_targets(
-    values: list[float], reward: float, gae_lambda: float
-) -> tuple[list, list, list]:
-    """Gamma is one, and only the final eligible row receives the terminal reward."""
-    advantages, returns = [], []
-    next_value = advantage = 0.0
+    values: list[float],
+    reward: float,
+    gae_lambda: float,
+    *,
+    immediate_rewards: Sequence[float] | None = None,
+) -> tuple[list[float], list[float], list[float]]:
+    """Gamma is one; rewards are terminal-only unless immediate_rewards is given."""
+    if immediate_rewards is not None and len(immediate_rewards) != len(values):
+        raise ValueError("immediate_rewards length must match values length")
+    advantages, returns, mc = [], [], []
+    next_value = advantage = mc_return = 0.0
     for offset, value in enumerate(reversed(values)):
-        immediate = reward if offset == 0 else 0.0
+        immediate = (
+            float(immediate_rewards[len(values) - 1 - offset])
+            if immediate_rewards is not None
+            else (reward if offset == 0 else 0.0)
+        )
+        mc_return += immediate
         advantage = immediate + next_value - value + gae_lambda * advantage
         advantages.append(advantage)
         returns.append(advantage + value)
+        mc.append(mc_return)
         next_value = value
-    return advantages[::-1], returns[::-1], [reward] * len(values)
+    return advantages[::-1], returns[::-1], mc[::-1]
+
+
+def trajectory_immediate_rewards(
+    steps: Sequence[RolloutStep], terminal_reward: float
+) -> list[float]:
+    """Decompose terminal settlement into unbiased per-step score deltas."""
+    if not steps:
+        return []
+    scores = []
+    for step in steps:
+        if not isinstance(step, StepV2):
+            raise ValueError("reward_mode='immediate' requires Encoding v2 steps")
+        scores.append(float(step.player_scores[0]) / _SCORE_SCALE)
+    rewards = [scores[i + 1] - scores[i] for i in range(len(scores) - 1)]
+    rewards.append(terminal_reward - scores[-1])
+    return rewards
 
 
 def normalize(advantages: Tensor) -> Tensor:
@@ -86,12 +117,19 @@ def prepare_targets(
     values_by_row = values.tolist()
     advantages, returns, mc = [], [], []
     offset = 0
+    use_immediate = config.reward_mode == "immediate"
     for trajectory in rollout.trajectories:
         count = len(trajectory.steps)
+        immediate = (
+            trajectory_immediate_rewards(trajectory.steps, trajectory.terminal_reward)
+            if use_immediate
+            else None
+        )
         a, r, m = trajectory_targets(
             values_by_row[offset : offset + count],
             trajectory.terminal_reward,
             config.gae_lambda,
+            immediate_rewards=immediate,
         )
         offset += count
         advantages.extend(a)

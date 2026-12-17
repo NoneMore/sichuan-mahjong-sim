@@ -38,7 +38,16 @@ Pass a JSON object to `train --config FILE`. See [TrainSettings and validators](
 - `run_seed` controls randomness; `train_seed_start` starts the train-split
   scan. Use disjoint ranges across replicates. `mode_weights` orders games
   as 4N, 2N2P, 2N2T. The pool includes `frozen_opponents` alongside snapshots
-  managed by `history_capacity` and `publication_interval`.
+  managed by `history_capacity`, `publication_interval`, and `history_retention`
+  (`fifo` or `anchor_fifo`, which retains `P0` and spaced anchors alongside the
+  recent window). `opponent_sampling` selects `uniform` or `pfsp`
+  (prioritized fictitious self-play controlled by `pfsp_power`,
+  `pfsp_score_scale`, and `pfsp_ema_decay`).
+- `suit_augmentation=true` (v2 only) applies random $S_3$ suit permutations per
+  training minibatch across Actor and Critic (including `privileged` inputs).
+  `reward_mode="immediate"` (v2 only) decomposes terminal settlement into
+  unbiased per-step score deltas from `player_scores[0]` for GAE and Critic
+  targets (`gamma=1`).
 - `concurrent_games` and `batch_size` limit active games and inference rows;
   `minibatch_size` controls optimization. History and candidate batch capacities
   are padding floors. Only `max_history_len` truncates events.

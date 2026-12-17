@@ -28,7 +28,15 @@ from .history import (
     restore_history,
     verify_committed_history,
 )
-from .planning import MIXED_MODES, FrozenOpponent, Snapshot, build_plan
+from .planning import (
+    MIXED_MODES,
+    FrozenOpponent,
+    Snapshot,
+    build_plan,
+    pfsp_weights,
+    sync_opponent_stats,
+    update_opponent_stats,
+)
 from .profiling import InvocationProfile, ProfileOptions, gpu_memory_snapshot
 from .recovery import (
     COMMIT_NAME,
@@ -163,6 +171,7 @@ def _run_iterations(
             amp=config.amp,
             cuda_graphs=config.cuda_graphs,
             packed_attention=config.packed_attention,
+            history_retention=config.history_retention,
         )
         learner_graph = (
             CUDAGraphV2Runner(
@@ -200,6 +209,7 @@ def _run_iterations(
                         tuple(runtime.history),
                         streams.plan,
                         frozen_opponents=tuple(runtime.frozen),
+                        opponent_stats=commit.get("opponent_stats"),
                     )
                 with stage("history"):
                     history = runtime.history_selectors(plan)
@@ -264,6 +274,28 @@ def _run_iterations(
                         commit["pool"] = [asdict(entry) for entry in runtime.history]
                 with stage("commit"):
                     diagnostics = {**rollout.diagnostics, **metrics}
+                    if config.opponent_sampling == "pfsp":
+                        active_opponents = (*runtime.history, *runtime.frozen)
+                        updated_stats = update_opponent_stats(
+                            commit.get("opponent_stats"),
+                            rollout.games,
+                            active_opponents,
+                            decay=config.pfsp_ema_decay,
+                        )
+                        commit["opponent_stats"] = updated_stats
+                        raw_weights = pfsp_weights(
+                            active_opponents,
+                            updated_stats,
+                            power=config.pfsp_power,
+                            score_scale=config.pfsp_score_scale,
+                        )
+                        total_w = sum(raw_weights)
+                        diagnostics["pfsp_weights"] = {
+                            op.policy_id.split(":", 1)[1]: weight / total_w
+                            for op, weight in zip(
+                                active_opponents, raw_weights, strict=True
+                            )
+                        }
                     commit["last_diagnostics"] = diagnostics
                     commit["history"] = history_writer.append(
                         ordinal, diagnostics, rollout.games
@@ -371,6 +403,10 @@ def train(
     models.capture(commit)
     p0 = publish_snapshot(directory, models.actor, commit, 0)
     commit["pool"] = [asdict(p0)]
+    if config.opponent_sampling == "pfsp":
+        commit["opponent_stats"] = sync_opponent_stats(
+            None, (p0, *initial_frozen)
+        )
     write_commit(directory, commit)
     return _run_iterations(
         directory,

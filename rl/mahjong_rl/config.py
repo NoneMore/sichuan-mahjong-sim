@@ -174,6 +174,13 @@ class TrainSettings:
     cuda_graphs: bool = False
     packed_attention: bool = True
     torch_compile: bool = False
+    suit_augmentation: bool = False
+    reward_mode: Literal["terminal", "immediate"] = "terminal"
+    opponent_sampling: Literal["uniform", "pfsp"] = "uniform"
+    pfsp_power: float = 2.0
+    pfsp_score_scale: float = 0.25
+    pfsp_ema_decay: float = 0.9
+    history_retention: Literal["fifo", "anchor_fifo"] = "fifo"
 
     def __post_init__(self) -> None:
         for name in ("run_seed", "train_seed_start"):
@@ -275,9 +282,24 @@ class TrainSettings:
             "cuda_graphs",
             "packed_attention",
             "torch_compile",
+            "suit_augmentation",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
+        if self.reward_mode not in ("terminal", "immediate"):
+            raise ValueError("reward_mode must be 'terminal' or 'immediate'")
+        if self.opponent_sampling not in ("uniform", "pfsp"):
+            raise ValueError("opponent_sampling must be 'uniform' or 'pfsp'")
+        for name in ("pfsp_power", "pfsp_score_scale", "pfsp_ema_decay"):
+            object.__setattr__(self, name, number(getattr(self, name), name))
+        if self.pfsp_power < 0:
+            raise ValueError("pfsp_power must be nonnegative")
+        if self.pfsp_score_scale <= 0:
+            raise ValueError("pfsp_score_scale must be positive")
+        if not 0 < self.pfsp_ema_decay < 1:
+            raise ValueError("pfsp_ema_decay must be in (0, 1)")
+        if self.history_retention not in ("fifo", "anchor_fifo"):
+            raise ValueError("history_retention must be 'fifo' or 'anchor_fifo'")
         if (
             self.amp or self.cuda_graphs or self.torch_compile
         ) and not self.device.startswith("cuda:"):
@@ -313,6 +335,23 @@ class TrainSettings:
         for name in ("actor_optimizer", "critic_optimizer"):
             result[name] = asdict(self.resolved_optimizer(name))
         result["frozen_opponents"] = list(self.frozen_opponents)
+        # Preserve legacy resolved-config dicts/hashes when opt-in features stay at defaults.
+        for name, default in (
+            ("suit_augmentation", False),
+            ("reward_mode", "terminal"),
+            ("history_retention", "fifo"),
+        ):
+            if result[name] == default:
+                del result[name]
+        if result["opponent_sampling"] == "uniform":
+            del result["opponent_sampling"]
+            for name, default in (
+                ("pfsp_power", 2.0),
+                ("pfsp_score_scale", 0.25),
+                ("pfsp_ema_decay", 0.9),
+            ):
+                if result[name] == default:
+                    del result[name]
         return result
 
     def with_overrides(self, patch: dict) -> Self:

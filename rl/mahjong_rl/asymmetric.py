@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -18,9 +19,12 @@ from mahjong_bc.encoding_v2 import (
     RANK_COUNT,
     TILE_FEATURE_WIDTH,
     TILE_TOKEN_COUNT,
+    DecisionInputsV2,
+    suit_permutation_tables,
 )
 from mahjong_bc.transformer import (
     MahjongValueHead,
+    PackedDecisionInputsV2,
     RMSNorm,
     SharedDomainEmbeddings,
     TransformerEncoderLayer,
@@ -76,6 +80,57 @@ class PrivilegedInputs:
             complete, self.exchanges >= TILE_TOKEN_COUNT, self.exchanges != TILE_TOKEN_COUNT
         ).any():
             raise ValueError("exchange tiles must match exchange completion")
+
+
+def permute_privileged_suits(
+    inputs: PrivilegedInputs,
+    perm: Sequence[int],
+    *,
+    public: DecisionInputsV2 | PackedDecisionInputsV2 | None = None,
+) -> PrivilegedInputs:
+    """Apply an exact S3 suit permutation to privileged Critic inputs."""
+    if tuple(perm) == (0, 1, 2):
+        return inputs
+    suit_lut, tile_lut, inv_tile_idx = suit_permutation_tables(perm, inputs.tiles.device)
+    if public is not None:
+        tiles = public.tiles
+        players = public.players
+        player_scores = public.player_scores
+        global_features = public.global_features
+    else:
+        from mahjong_bc.encoding_v2 import (
+            _GLOBAL_TILE_COLS,
+            _PLAYER_SUIT_COL,
+            _PLAYER_TILE_COLS,
+            _TILE_ID_COL,
+            _TILE_SUIT_COL,
+        )
+
+        tiles = inputs.tiles.index_select(1, inv_tile_idx)
+        tiles[:, :, _TILE_ID_COL] = tile_lut[tiles[:, :, _TILE_ID_COL].long()]
+        tiles[:, :, _TILE_SUIT_COL] = suit_lut[tiles[:, :, _TILE_SUIT_COL].long()]
+        players = inputs.players.clone()
+        players[:, :, _PLAYER_SUIT_COL] = suit_lut[
+            players[:, :, _PLAYER_SUIT_COL].long()
+        ]
+        players[:, :, _PLAYER_TILE_COLS] = tile_lut[
+            players[:, :, _PLAYER_TILE_COLS].long()
+        ]
+        player_scores = inputs.player_scores
+        global_features = inputs.global_features.clone()
+        global_features[:, _GLOBAL_TILE_COLS] = tile_lut[
+            global_features[:, _GLOBAL_TILE_COLS].long()
+        ]
+    return PrivilegedInputs(
+        tiles=tiles,
+        players=players,
+        player_scores=player_scores,
+        global_features=global_features,
+        hand_counts=inputs.hand_counts.index_select(-1, inv_tile_idx),
+        pass_locks=inputs.pass_locks,
+        exchanges=tile_lut[inputs.exchanges.long()],
+        exchange_complete=inputs.exchange_complete,
+    )
 
 
 class PrivilegedCritic(nn.Module):

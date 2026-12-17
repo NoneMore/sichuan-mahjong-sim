@@ -25,9 +25,15 @@ from mahjong_bc.constants import (
     ROLE_POLICY,
 )
 from mahjong_bc.data import DecisionInputs, pad_decision_inputs
-from mahjong_bc.encoding_v2 import DecisionInputsV2, pad_decision_inputs_v2
+from mahjong_bc.encoding_v2 import (
+    SUIT_TTA_MODES,
+    SUIT_TTA_PERMUTATIONS,
+    DecisionInputsV2,
+    pad_decision_inputs_v2,
+    stack_suit_permutations_v2,
+)
 from mahjong_bc.errors import CheckpointError, ConfigurationError, DataError
-from mahjong_bc.policy import greedy_indices, sample_indices, score_policy
+from mahjong_bc.policy import greedy_indices, masked_log_probs, sample_indices, score_policy
 from torch import Tensor
 
 from .execution import DecisionRequest
@@ -53,11 +59,16 @@ class FrozenPolicy:
         device: str | torch.device = "cpu",
         *,
         max_history_len: int | None = None,
+        suit_tta: int = 1,
     ) -> None:
         target = resolve_device(device)
         loaded = load_policy_checkpoint(checkpoint, device=target)
         self._adopt(
-            loaded, target, clone_model=False, max_history_len=max_history_len
+            loaded,
+            target,
+            clone_model=False,
+            max_history_len=max_history_len,
+            suit_tta=suit_tta,
         )
 
     @classmethod
@@ -67,6 +78,7 @@ class FrozenPolicy:
         device: str | torch.device = "cpu",
         *,
         max_history_len: int | None = None,
+        suit_tta: int = 1,
     ) -> FrozenPolicy:
         """Build a frozen policy from an already loaded checkpoint.
 
@@ -81,7 +93,11 @@ class FrozenPolicy:
         target = resolve_device(device)
         policy = cls.__new__(cls)
         policy._adopt(
-            loaded, target, clone_model=True, max_history_len=max_history_len
+            loaded,
+            target,
+            clone_model=True,
+            max_history_len=max_history_len,
+            suit_tta=suit_tta,
         )
         return policy
 
@@ -92,11 +108,20 @@ class FrozenPolicy:
         *,
         clone_model: bool,
         max_history_len: int | None = None,
+        suit_tta: int = 1,
     ) -> None:
         if loaded.role not in _SUPPORTED_ROLES:
             raise CheckpointError(
                 f"{loaded.path} has checkpoint role {loaded.role!r}. Frozen "
                 "inference requires a 'best' or 'policy' checkpoint."
+            )
+        if type(suit_tta) is not int or suit_tta not in SUIT_TTA_MODES:
+            raise ConfigurationError(
+                f"suit_tta must be one of {list(SUIT_TTA_MODES)}, got {suit_tta!r}"
+            )
+        if suit_tta > 1 and loaded.encoding_version != ENCODING_V2_VERSION:
+            raise ConfigurationError(
+                "suit_tta > 1 is only supported for Encoding v2 checkpoints"
             )
         recorded_window = loaded.max_history_len
         if max_history_len is not None:
@@ -143,6 +168,7 @@ class FrozenPolicy:
         self._loaded = replace(loaded, model=model) if clone_model else loaded
         self._model = model
         self._max_history_len = resolved_window
+        self._suit_tta = suit_tta
 
     @property
     def checkpoint(self) -> Path:
@@ -163,6 +189,10 @@ class FrozenPolicy:
     @property
     def max_history_len(self) -> int | None:
         return self._max_history_len
+
+    @property
+    def suit_tta(self) -> int:
+        return self._suit_tta
 
     @property
     def model_config(self) -> AnyModelConfig:
@@ -239,7 +269,19 @@ class FrozenPolicy:
         """Score one batch already placed on the policy device."""
 
         with torch.no_grad():
-            return score_policy(self._model, inputs, validate=False)
+            if self._suit_tta == 1:
+                return score_policy(self._model, inputs, validate=False)
+            assert isinstance(inputs, DecisionInputsV2)
+            perms = SUIT_TTA_PERMUTATIONS[self._suit_tta]
+            stacked = stack_suit_permutations_v2(inputs, perms)
+            raw_logits = score_policy(self._model, stacked, validate=False)
+            log_probs = masked_log_probs(raw_logits, stacked.mask)
+            valid = inputs.mask
+            views = log_probs.view(
+                len(perms), inputs.batch_size, inputs.candidate_count
+            )
+            mean_logs = views.masked_fill(~valid.unsqueeze(0), 0.0).mean(dim=0)
+            return torch.where(valid, mean_logs, float("-inf"))
 
     def _select(
         self,

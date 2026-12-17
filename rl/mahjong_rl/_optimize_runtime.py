@@ -11,7 +11,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
-from mahjong_bc.encoding_v2 import DecisionInputsV2
+from mahjong_bc.encoding_v2 import SUIT_PERMUTATIONS, DecisionInputsV2
 from mahjong_bc.transformer import (
     _INITIAL_TEMPORAL_CACHE,
     PackedDecisionInputsV2,
@@ -21,7 +21,7 @@ from torch import Tensor
 from torch.nn import functional as F
 
 from . import training
-from ._optimize_batches import OptimizeBatches, PolicyBatch
+from ._optimize_batches import OptimizeBatches, PolicyBatch, permute_optimize_batch
 from .encoding import (
     CriticInputs,
     V2Adapter,
@@ -327,9 +327,18 @@ class OptimizeRuntime:
         entropy_coef: float,
         section,
     ) -> Tensor:
-        if self.compiled and (
-            policy.reference_logs is not None or self.config.kl_coef == 0.0
+        reference = policy.reference_logs
+        if (
+            self.compiled
+            and reference is None
+            and self.config.kl_coef > 0.0
+            and isinstance(policy.inputs, (DecisionInputsV2, PackedDecisionInputsV2))
         ):
+            with section("reference"), torch.no_grad():
+                reference = self._eval_policy_logs(
+                    self.models.reference, policy.inputs, checks
+                )
+        if self.compiled and (reference is not None or self.config.kl_coef == 0.0):
             with section("forward"):
                 loss = self._try_compiled(
                     self._actor_train_fn,
@@ -338,7 +347,7 @@ class OptimizeRuntime:
                     policy.selected,
                     policy.old_logs,
                     policy.advantages,
-                    policy.reference_logs,
+                    reference,
                     self._entropy_tensor(entropy_coef),
                     kind="actor_train",
                 )
@@ -361,7 +370,6 @@ class OptimizeRuntime:
                 validate=False,
                 amp=amp,
             )
-        reference = policy.reference_logs
         if reference is None and self.config.kl_coef > 0.0:
             with section("reference"), torch.no_grad():
                 reference = legal_log_probs(
@@ -620,7 +628,12 @@ class OptimizeRuntime:
         )
         out_of_sample_ev = training.explained_variance(values, targets.mc)
         rows = len(targets.rows)
-        if ppo and config.kl_coef > 0.0 and batches.table is not None:
+        if (
+            ppo
+            and config.kl_coef > 0.0
+            and not config.suit_augmentation
+            and batches.table is not None
+        ):
             with actor_section("reference"):
                 self._precompute_reference_logs(batches)
         if profiler is not None:
@@ -654,6 +667,15 @@ class OptimizeRuntime:
                     size = len(positions)
                     with section("collate"):
                         batch = batches.batch(positions, training=True)
+                        if config.suit_augmentation:
+                            perm_idx = int(
+                                torch.randint(
+                                    len(SUIT_PERMUTATIONS), (), generator=shuffle
+                                ).item()
+                            )
+                            batch = permute_optimize_batch(
+                                batch, SUIT_PERMUTATIONS[perm_idx]
+                            )
                     if profiler is not None:
                         profile_inputs = (
                             batch.policy.inputs
