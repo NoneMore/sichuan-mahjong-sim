@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
@@ -55,6 +57,10 @@ from .recovery import (
 )
 from .rollout import LearnerSelector, collect
 from .training import finite_state
+
+
+# Detached public summary and iteration duration; return True to stop.
+PostCommit = Callable[[dict, float], bool]
 
 
 def _iteration_limit(value: int | None) -> None:
@@ -124,6 +130,7 @@ def _run_iterations(
     initial_history: dict[Snapshot, PolicyModel],
     initial_frozen: dict[FrozenOpponent, tuple[PolicyModel, int | None]],
     history_writer: HistoryWriter,
+    post_commit: PostCommit | None,
 ) -> dict:
     if profiler is not None:
         profiler.write_plan(commit, iteration_limit)
@@ -281,6 +288,8 @@ def _run_iterations(
                 assert execution is not None
                 measured.publish(diagnostics, execution, performance[-1]["gpu_memory"])
             completed += 1
+            if post_commit is not None and post_commit(deepcopy(report(commit)), iteration_seconds):
+                break
             phase = _phase(progress, config)
     return {**report(commit), "performance": performance}
 
@@ -294,6 +303,7 @@ def train(
     model_config: AnyModelConfig | None = None,
     iteration_limit: int | None = None,
     profiling: ProfileOptions | None = None,
+    post_commit: PostCommit | None = None,
 ) -> dict:
     """Publish the initial commit and execute an optional bounded invocation."""
     _iteration_limit(iteration_limit)
@@ -373,6 +383,7 @@ def train(
         {p0: models.actor},
         initial_frozen,
         history_writer,
+        post_commit,
     )
 
 
@@ -383,6 +394,7 @@ def resume(
     ppo_iterations: int | None = None,
     iteration_limit: int | None = None,
     profiling: ProfileOptions | None = None,
+    post_commit: PostCommit | None = None,
 ) -> dict:
     """Restore a run, optionally extending its PPO budget."""
     _iteration_limit(iteration_limit)
@@ -442,6 +454,7 @@ def resume(
         initial_history,
         initial_frozen,
         history_writer,
+        post_commit,
     )
 
 
