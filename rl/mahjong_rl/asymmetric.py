@@ -147,6 +147,7 @@ class PrivilegedCritic(nn.Module):
         heads: int = 4,
         ffn_hidden: int = 128,
         norm_eps: float = 1e-6,
+        value_head: nn.Module | None = None,
     ) -> None:
         super().__init__()
         config = TransformerConfig(
@@ -200,7 +201,9 @@ class PrivilegedCritic(nn.Module):
             [TransformerEncoderLayer(config) for _ in range(layers)]
         )
         self.final_norm = RMSNorm(d_model, eps=norm_eps)
-        self.value_head = MahjongValueHead(config)
+        self.value_head = (
+            MahjongValueHead(config) if value_head is None else value_head
+        )
         _init_transformer_module(self, residual_scale=1.0 / math.sqrt(2 * layers))
         # Keep public features dominant initially without cutting off hidden gradients.
         with torch.no_grad():

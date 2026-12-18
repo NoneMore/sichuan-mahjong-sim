@@ -1154,12 +1154,12 @@ class MahjongValueHead(nn.Module):
 
 
 class MahjongValueNetwork(nn.Module):
-    """Value network pairing a reusable :class:`MahjongStateEncoder` and :class:`MahjongValueHead`."""
+    """Value network pairing a reusable :class:`MahjongStateEncoder` and value head."""
 
     def __init__(
         self,
         state_encoder: MahjongStateEncoder,
-        value_head: MahjongValueHead | None = None,
+        value_head: nn.Module | None = None,
     ) -> None:
         super().__init__()
         self.config = state_encoder.config
@@ -1183,6 +1183,7 @@ class MahjongValueNetwork(nn.Module):
         policy: MahjongTransformerPolicy,
         *,
         share_encoder: bool = False,
+        value_head: nn.Module | None = None,
     ) -> MahjongValueNetwork:
         """Create a value network reusing or cloning ``policy.state_encoder``."""
 
@@ -1191,7 +1192,7 @@ class MahjongValueNetwork(nn.Module):
             if share_encoder
             else copy.deepcopy(policy.state_encoder)
         )
-        return cls(encoder)
+        return cls(encoder, value_head=value_head)
 
     @property
     def encoding_version(self) -> int:

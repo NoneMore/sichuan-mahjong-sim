@@ -114,6 +114,7 @@ class OptimizeBatches:
         self.table: PrepackedV2Table | None = None
         self._use_packed = packed
         self.reference_logs: Tensor | None = None
+        self.eval_pre_logits: Tensor | None = None
         self.history_lengths = None
         size = config.minibatch_size
         if isinstance(adapter, V2Adapter):
@@ -157,11 +158,13 @@ class OptimizeBatches:
     def bind_targets(self, targets: Targets) -> None:
         """Attach fixed training targets after the pre-update value pass."""
         self.eval_mc = targets.mc.index_select(0, self.eval_order)
+        critic_targets = targets.returns if self._ppo else targets.mc
+        self.eval_critic_targets = critic_targets.index_select(0, self.eval_order)
 
         def store(tensor: Tensor) -> Tensor:
             return tensor.to(self._device, non_blocking=True) if self.table else tensor
 
-        self._critic_targets = store(targets.returns if self._ppo else targets.mc)
+        self._critic_targets = store(critic_targets)
         if self._ppo:
             self._selected = store(targets.indices)
             self._old_logs = store(targets.old_logs)

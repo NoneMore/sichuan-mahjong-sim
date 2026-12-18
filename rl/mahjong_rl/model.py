@@ -26,6 +26,7 @@ from torch import Tensor, nn
 
 from .asymmetric import PrivilegedCritic, PrivilegedInputs
 from .config import AdamWConfig, TrainConfig
+from .distributional import HLGaussValueHead
 from .encoding import BatchInputs, CriticInputs
 
 
@@ -91,6 +92,28 @@ def rl_model_config(config: AnyModelConfig) -> AnyModelConfig:
 CriticModel = Critic | MahjongValueNetwork | PrivilegedCritic
 
 
+def hl_gauss_head(critic: nn.Module) -> HLGaussValueHead | None:
+    """Return the HL-Gauss value head when ``critic`` is distributional."""
+    head = getattr(critic, "value_head", None)
+    return head if isinstance(head, HLGaussValueHead) else None
+
+
+def is_distributional_critic(critic: nn.Module) -> bool:
+    return hl_gauss_head(critic) is not None
+
+
+def _build_hl_gauss_head(
+    model_config: TransformerConfig, config: TrainConfig
+) -> HLGaussValueHead:
+    return HLGaussValueHead(
+        model_config,
+        num_bins=config.critic_hl_gauss_bins,
+        v_min=config.critic_hl_gauss_v_min,
+        v_max=config.critic_hl_gauss_v_max,
+        sigma=config.critic_hl_gauss_sigma,
+    )
+
+
 def build_critic(actor: PolicyModel, config: TrainConfig) -> CriticModel:
     """Build the configured independent value network for this actor."""
     if config.critic_architecture == "privileged":
@@ -98,16 +121,40 @@ def build_critic(actor: PolicyModel, config: TrainConfig) -> CriticModel:
             raise ValueError(
                 "privileged Critic requires an Encoding v2 Transformer actor"
             )
+        value_head = None
+        if config.distributional_critic:
+            critic_config = TransformerConfig(
+                d_model=config.critic_d_model,
+                layers=config.critic_layers,
+                heads=config.critic_heads,
+                ffn_hidden=config.critic_ffn_hidden,
+                decoder_layers=1,
+                dropout=0.0,
+                norm_eps=actor.config.norm_eps,
+            )
+            value_head = _build_hl_gauss_head(critic_config, config)
         return PrivilegedCritic(
             d_model=config.critic_d_model,
             layers=config.critic_layers,
             heads=config.critic_heads,
             ffn_hidden=config.critic_ffn_hidden,
             norm_eps=actor.config.norm_eps,
+            value_head=value_head,
         )
     if isinstance(actor, MahjongTransformerPolicy):
+        if config.distributional_critic:
+            value_head = _build_hl_gauss_head(actor.config, config).to(
+                device=next(actor.parameters()).device
+            )
+            return MahjongValueNetwork.from_policy(
+                actor, share_encoder=False, value_head=value_head
+            )
         return MahjongValueNetwork.from_policy(actor, share_encoder=False)
     if isinstance(actor, CandidatePolicy):
+        if config.distributional_critic:
+            raise ValueError(
+                "HL-Gauss distributional Critic requires an Encoding v2 Transformer actor"
+            )
         return Critic(actor)
     raise TypeError(f"unsupported actor model type {type(actor).__name__}")
 
@@ -182,6 +229,30 @@ def actor_static_tokens(
         return actor.encode_static_tokens(inputs, validate=validate)
 
 
+def critic_logits(
+    critic: nn.Module,
+    inputs: CriticInputs,
+    *,
+    checks: FiniteChecks | None = None,
+    validate: bool = True,
+    amp: bool = False,
+) -> Tensor:
+    """Evaluate distributional Critic bin logits in FP32 and register/enforce finiteness."""
+    if hl_gauss_head(critic) is None:
+        raise TypeError("critic_logits requires a distributional HL-Gauss Critic")
+    assert isinstance(critic, (MahjongValueNetwork, PrivilegedCritic))
+    assert isinstance(
+        inputs, (DecisionInputsV2, PackedDecisionInputsV2, PrivilegedInputs)
+    )
+    with amp_context(inputs.tiles.device, amp):
+        logits = critic(inputs, validate=validate).float()
+    if checks is None:
+        require_finite(logits, "Critic logits")
+    else:
+        checks.add(logits, "Critic logits must be finite")
+    return logits
+
+
 def critic_values(
     critic: nn.Module,
     inputs: CriticInputs | DecisionInputs,
@@ -191,6 +262,20 @@ def critic_values(
     amp: bool = False,
 ) -> Tensor:
     """Evaluate any supported critic values and register/enforce finiteness."""
+    head = hl_gauss_head(critic)
+    if head is not None:
+        assert isinstance(
+            inputs, (DecisionInputsV2, PackedDecisionInputsV2, PrivilegedInputs)
+        )
+        logits = critic_logits(
+            critic, inputs, checks=checks, validate=validate, amp=amp
+        )
+        values = head.expected_value(logits)
+        if checks is None:
+            require_finite(values, "Critic values")
+        else:
+            checks.add(values, "Critic values must be finite")
+        return values
     if isinstance(critic, (MahjongValueNetwork, PrivilegedCritic)):
         assert isinstance(
             inputs, (DecisionInputsV2, PackedDecisionInputsV2, PrivilegedInputs)

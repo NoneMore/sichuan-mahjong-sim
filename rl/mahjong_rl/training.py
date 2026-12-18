@@ -373,10 +373,15 @@ def explained_variance(values: Tensor, mc: Tensor) -> float | None:
     )
 
 
+def value_mae(values: Tensor, mc: Tensor) -> float:
+    return (values.double() - mc.double()).abs().mean().item()
+
+
 def evaluation_summary(metrics: Tensor, mc: Tensor) -> dict:
     ppo = metrics.ndim == 2
     values = metrics[0] if ppo else metrics
     ev = explained_variance(values, mc)
+    mae = value_mae(values, mc)
     policy_metrics = metrics[1:].mean(dim=1).tolist() if ppo else [None] * 4
     diagnostics = dict(
         zip(
@@ -386,6 +391,7 @@ def evaluation_summary(metrics: Tensor, mc: Tensor) -> dict:
         )
     )
     diagnostics["explained_variance"] = ev
+    diagnostics["value_mae"] = mae
     return diagnostics
 
 

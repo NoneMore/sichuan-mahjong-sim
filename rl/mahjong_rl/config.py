@@ -12,6 +12,13 @@ import mahjong_eval
 import torch
 from mahjong_bc import resolve_device
 
+from .distributional import (
+    DEFAULT_HL_GAUSS_BINS,
+    DEFAULT_HL_GAUSS_V_MAX,
+    DEFAULT_HL_GAUSS_V_MIN,
+    default_hl_gauss_sigma,
+)
+
 U64_MAX = 2**64 - 1
 MODES = ("4N", "2N2P", "2N2T")
 
@@ -148,6 +155,11 @@ class TrainSettings:
     actor_optimizer: AdamWConfig = field(default_factory=lambda: AdamWConfig(lr=1e-4))
     critic_optimizer: AdamWConfig = field(default_factory=lambda: AdamWConfig(lr=3e-4))
     critic_architecture: str = "full"
+    critic_value_head: Literal["scalar", "hl_gauss"] = "scalar"
+    critic_hl_gauss_bins: int = DEFAULT_HL_GAUSS_BINS
+    critic_hl_gauss_v_min: float = DEFAULT_HL_GAUSS_V_MIN
+    critic_hl_gauss_v_max: float = DEFAULT_HL_GAUSS_V_MAX
+    critic_hl_gauss_sigma: float | None = None
     critic_d_model: int = 64
     critic_layers: int = 2
     critic_heads: int = 4
@@ -216,6 +228,28 @@ class TrainSettings:
         if self.critic_architecture not in ("full", "privileged"):
             raise ValueError(
                 "critic_architecture must be 'full' or 'privileged'"
+            )
+        if self.critic_value_head not in ("scalar", "hl_gauss"):
+            raise ValueError("critic_value_head must be 'scalar' or 'hl_gauss'")
+        integer(self.critic_hl_gauss_bins, "critic_hl_gauss_bins", 2)
+        v_min = number(self.critic_hl_gauss_v_min, "critic_hl_gauss_v_min")
+        v_max = number(self.critic_hl_gauss_v_max, "critic_hl_gauss_v_max")
+        if v_min >= v_max:
+            raise ValueError(
+                "critic_hl_gauss_v_min must be strictly less than critic_hl_gauss_v_max"
+            )
+        object.__setattr__(self, "critic_hl_gauss_v_min", v_min)
+        object.__setattr__(self, "critic_hl_gauss_v_max", v_max)
+        if self.critic_hl_gauss_sigma is not None:
+            sigma = number(self.critic_hl_gauss_sigma, "critic_hl_gauss_sigma")
+            if sigma <= 0.0:
+                raise ValueError("critic_hl_gauss_sigma must be positive")
+            object.__setattr__(self, "critic_hl_gauss_sigma", sigma)
+        elif self.critic_value_head == "hl_gauss":
+            object.__setattr__(
+                self,
+                "critic_hl_gauss_sigma",
+                default_hl_gauss_sigma(v_min, v_max, self.critic_hl_gauss_bins),
             )
         if self.critic_d_model % self.critic_heads:
             raise ValueError("critic_d_model must be divisible by critic_heads")
@@ -352,6 +386,10 @@ class TrainSettings:
             self.resolved_optimizer("belief_aux_optimizer")
 
     @property
+    def distributional_critic(self) -> bool:
+        return self.critic_value_head == "hl_gauss"
+
+    @property
     def belief_aux_enabled(self) -> bool:
         return (
             self.belief_aux_hand_coef > 0.0
@@ -419,6 +457,12 @@ class TrainSettings:
             del result["belief_aux_tenpai_coef"]
             del result["belief_aux_danger_coef"]
             del result["belief_aux_optimizer"]
+        if not self.distributional_critic:
+            del result["critic_value_head"]
+            del result["critic_hl_gauss_bins"]
+            del result["critic_hl_gauss_v_min"]
+            del result["critic_hl_gauss_v_max"]
+            del result["critic_hl_gauss_sigma"]
         for name, default in (
             ("reward_mode", "terminal"),
             ("history_retention", "fifo"),

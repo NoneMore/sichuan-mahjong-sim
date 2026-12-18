@@ -30,6 +30,10 @@ from .belief_aux import (
     belief_aux_outputs,
     belief_aux_task_losses,
 )
+from .distributional import (
+    hl_gauss_cross_entropy,
+    support_coverage_stats,
+)
 from .encoding import (
     CriticInputs,
     V2Adapter,
@@ -39,7 +43,9 @@ from .encoding import (
 from .model import (
     FiniteChecks,
     actor_static_tokens,
+    critic_logits,
     critic_values,
+    hl_gauss_head,
     legal_log_probs,
     legal_log_probs_with_static_tokens,
 )
@@ -209,8 +215,17 @@ class OptimizeRuntime:
             )
             return outputs, torch.compiler.is_compiling()
 
+        dist_head = hl_gauss_head(critic)
+
         def critic_forward(inputs, max_h_tok, checks, targets):
             inputs = restore_packed(inputs, max_h_tok)
+            if dist_head is not None:
+                logits = critic_logits(
+                    critic, inputs, checks=checks, validate=False, amp=amp
+                )
+                if targets is not None:
+                    return dist_head.loss(logits, targets), torch.compiler.is_compiling()
+                return logits, torch.compiler.is_compiling()
             values = critic_values(critic, inputs, checks=checks, validate=False, amp=amp)
             if targets is not None:
                 values = F.huber_loss(values, targets, delta=config.huber_delta)
@@ -550,6 +565,16 @@ class OptimizeRuntime:
         )
         if loss is not None:
             return loss
+        dist_head = hl_gauss_head(self.models.critic)
+        if dist_head is not None:
+            logits = critic_logits(
+                self.models.critic,
+                critic_inputs,
+                checks=checks,
+                validate=False,
+                amp=self.config.amp,
+            )
+            return dist_head.loss(logits, targets)
         return F.huber_loss(
             critic_values(
                 self.models.critic,
@@ -733,11 +758,40 @@ class OptimizeRuntime:
         training.finite_state(stats, "shared encoder gradient probe")
         return stats
 
+    def _eval_critic_logits(
+        self,
+        inputs: CriticInputs,
+        checks: FiniteChecks,
+    ) -> Tensor:
+        logits = self._try_compiled(
+            self._critic_fn,
+            inputs,
+            checks,
+            None,
+            critic=True,
+            kind="critic_eval",
+        )
+        if logits is not None:
+            return logits
+        return critic_logits(
+            self.models.critic,
+            inputs,
+            checks=checks,
+            validate=False,
+            amp=self.config.amp,
+        )
+
     def _eval_critic_values(
         self,
         inputs: CriticInputs,
         checks: FiniteChecks,
     ) -> Tensor:
+        dist_head = hl_gauss_head(self.models.critic)
+        if dist_head is not None:
+            logits = self._eval_critic_logits(inputs, checks)
+            values = dist_head.expected_value(logits)
+            checks.add(values, "Critic values must be finite")
+            return values
         values = self._try_compiled(
             self._critic_fn,
             inputs,
@@ -759,6 +813,20 @@ class OptimizeRuntime:
     @torch.no_grad()
     def _rollout_values(self, batches: OptimizeBatches) -> Tensor:
         checks = FiniteChecks()
+        dist_head = hl_gauss_head(self.models.critic)
+        if dist_head is not None:
+            logits_chunks: list[Tensor] = []
+            values_chunks: list[Tensor] = []
+            for pos in batches.eval_positions:
+                logits = self._eval_critic_logits(batches.valuation_inputs(pos), checks)
+                values = dist_head.expected_value(logits)
+                checks.add(values, "Critic values must be finite")
+                logits_chunks.append(logits.float().cpu())
+                values_chunks.append(values)
+            checks.validate()
+            batches.eval_pre_logits = torch.cat(logits_chunks)
+            ordered = torch.cat(values_chunks).float().cpu()
+            return torch.empty_like(ordered).index_copy_(0, batches.eval_order, ordered)
         values = [
             self._eval_critic_values(batches.valuation_inputs(pos), checks)
             for pos in batches.eval_positions
@@ -855,10 +923,33 @@ class OptimizeRuntime:
     @torch.no_grad()
     def _evaluate(self, batches: OptimizeBatches) -> dict:
         checks = FiniteChecks()
+        dist_head = hl_gauss_head(self.models.critic)
         metrics = []
+        post_mc_ce_sums: list[Tensor] = []
+        post_target_ce_sums: list[Tensor] = []
+        offset = 0
         for positions in batches.eval_positions:
             batch = batches.batch(positions, training=False)
-            values = self._eval_critic_values(batch.critic_inputs, checks)
+            if dist_head is not None:
+                logits = self._eval_critic_logits(batch.critic_inputs, checks)
+                values = dist_head.expected_value(logits)
+                checks.add(values, "Critic values must be finite")
+                chunk_len = len(positions)
+                mc_slice = batches.eval_mc[offset : offset + chunk_len].to(
+                    logits.device
+                )
+                tgt_slice = batches.eval_critic_targets[offset : offset + chunk_len].to(
+                    logits.device
+                )
+                post_mc_ce_sums.append(
+                    dist_head.loss(logits, mc_slice, reduction="sum").double()
+                )
+                post_target_ce_sums.append(
+                    dist_head.loss(logits, tgt_slice, reduction="sum").double()
+                )
+                offset += chunk_len
+            else:
+                values = self._eval_critic_values(batch.critic_inputs, checks)
             if batch.policy is not None:
                 policy = batch.policy
                 reference_logs = (
@@ -881,9 +972,18 @@ class OptimizeRuntime:
                 )
             metrics.append(values.double())
         checks.validate()
-        return training.evaluation_summary(
+        summary = training.evaluation_summary(
             torch.cat(metrics, dim=-1).cpu(), batches.eval_mc
         )
+        if dist_head is not None:
+            mc_total, tgt_total = torch.stack(
+                (torch.stack(post_mc_ce_sums).sum(), torch.stack(post_target_ce_sums).sum())
+            ).tolist()
+            summary["distributional_critic"] = {
+                "post_mc_ce": mc_total / offset,
+                "post_target_ce": tgt_total / offset,
+            }
+        return summary
 
     def _validate_models(self) -> None:
         models = self.models
@@ -934,6 +1034,60 @@ class OptimizeRuntime:
             rollout, version, ppo=ppo, section=section
         )
         out_of_sample_ev = training.explained_variance(values, targets.mc)
+        out_of_sample_mae = training.value_mae(values, targets.mc)
+        dist_head = hl_gauss_head(self.models.critic)
+        dist_oos: dict[str, object] | None = None
+        if dist_head is not None:
+            pre_logits = batches.eval_pre_logits
+            batches.eval_pre_logits = None
+            assert pre_logits is not None
+            edges_cpu = dist_head.bin_edges.cpu()
+            oos_mc_ce = float(
+                hl_gauss_cross_entropy(
+                    pre_logits,
+                    batches.eval_mc,
+                    edges_cpu,
+                    v_min=dist_head.v_min,
+                    v_max=dist_head.v_max,
+                    sigma=dist_head.sigma,
+                    reduction="mean",
+                )
+                .double()
+                .item()
+            )
+            oos_target_ce = float(
+                hl_gauss_cross_entropy(
+                    pre_logits,
+                    batches.eval_critic_targets,
+                    edges_cpu,
+                    v_min=dist_head.v_min,
+                    v_max=dist_head.v_max,
+                    sigma=dist_head.sigma,
+                    reduction="mean",
+                )
+                .double()
+                .item()
+            )
+            del pre_logits
+            dist_oos = {
+                "kind": "hl_gauss",
+                "num_bins": dist_head.num_bins,
+                "v_min": dist_head.v_min,
+                "v_max": dist_head.v_max,
+                "sigma": dist_head.sigma,
+                "oos_target_ce": oos_target_ce,
+                "oos_mc_ce": oos_mc_ce,
+                "target_support": support_coverage_stats(
+                    batches.eval_critic_targets,
+                    v_min=dist_head.v_min,
+                    v_max=dist_head.v_max,
+                ),
+                "mc_support": support_coverage_stats(
+                    batches.eval_mc,
+                    v_min=dist_head.v_min,
+                    v_max=dist_head.v_max,
+                ),
+            }
         rows = len(targets.rows)
         if (
             ppo
@@ -1078,8 +1232,15 @@ class OptimizeRuntime:
                 critic_lr=critic_lr,
                 entropy_coef=entropy_coef,
                 out_of_sample_explained_variance=out_of_sample_ev,
+                out_of_sample_value_mae=out_of_sample_mae,
                 **probe,
             )
+            if dist_oos is not None:
+                post_dist = diagnostics.get("distributional_critic", {})
+                diagnostics["distributional_critic"] = {
+                    **dist_oos,
+                    **post_dist,
+                }
             if ppo and models.belief_aux is not None:
                 belief_aux_post, _ = self._eval_belief_aux_rollout(
                     batches, record_baselines=False

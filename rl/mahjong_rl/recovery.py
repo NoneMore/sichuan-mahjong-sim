@@ -47,6 +47,7 @@ from torch import nn
 from .asymmetric import PrivilegedCritic
 from .belief_aux import ActorBeliefAuxHeads
 from .config import U64_MAX, TrainConfig, allocate_games, integer
+from .distributional import HLGaussValueHead
 from .history import read_committed_entries, read_iteration_games
 from .model import (
     CriticModel,
@@ -422,6 +423,11 @@ def load_model_state(model: nn.Module, state: dict, label: str) -> None:
         state["privileged_spec"].cpu(), model.privileged_spec.cpu()
     ):
         raise ValueError("incompatible privileged Critic architecture or input schema")
+    value_head = getattr(model, "value_head", None)
+    if isinstance(value_head, HLGaussValueHead) and not torch.equal(
+        state["value_head.hl_gauss_spec"].cpu(), value_head.hl_gauss_spec.cpu()
+    ):
+        raise ValueError("incompatible HL-Gauss Critic support or sigma specification")
     finite_state(state, label)
     model.load_state_dict(state, strict=True)
 
@@ -449,6 +455,8 @@ def validate_encoding_config(
             )
         if config.critic_architecture == "privileged":
             raise ValueError("privileged Critic requires Encoding v2")
+        if config.distributional_critic:
+            raise ValueError("HL-Gauss distributional Critic requires Encoding v2")
         if config.actor_suit_augmentation or config.critic_suit_augmentation:
             raise ValueError(
                 "suit_augmentation, actor_suit_augmentation, and "
