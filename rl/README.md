@@ -71,6 +71,13 @@ Pass a JSON object to `train --config FILE`. See [TrainSettings and validators](
   and validity masks) synchronized with Actor $S_3$ suit augmentation without
   exposing them to inference or policy export; see
   [Phase 2B-1 belief targets](../docs/phase2b1-belief-targets.md).
+- `belief_aux_hand_coef`, `belief_aux_tenpai_coef`, and `belief_aux_danger_coef`
+  default to `0.0`. Setting any coefficient `> 0` (v2 only) attaches lightweight
+  training-only belief auxiliary heads to the Actor's final normalized static
+  tokens with an independent `belief_aux_optimizer` (default `lr=1e-3`),
+  auto-enables `collect_belief_targets`, persists heads/optimizer in `rl_last.pt`,
+  and keeps exported policies pure; see
+  [Phase 2B-2 validation](../docs/phase2b2-actor-belief-aux.md).
 
 ## Recovery and diagnostics
 
