@@ -1160,7 +1160,7 @@ mod diagnostics;
 mod hidden;
 mod settlement;
 
-pub use hidden::TrainingHiddenView;
+pub use hidden::{TrainingBeliefTargets, TrainingHiddenView, OPPONENT_COUNT};
 
 #[cfg(test)]
 mod tests;

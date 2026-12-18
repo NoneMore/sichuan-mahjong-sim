@@ -65,6 +65,12 @@ Pass a JSON object to `train --config FILE`. See [TrainSettings and validators](
   uses a [training-only snapshot](../online/README.md#environment-and-execution-api)
   without history or candidates. It stays eager and never changes Actor inputs
   or export. Both Critics compute values in batches before GAE.
+- `collect_belief_targets` defaults to `false`. When `true` (v2 only), collects
+  and batches training-only actor-relative belief supervision targets (opponent
+  hand counts, shape vs. rule-legal Hu tenpai/waits, legal deal-in danger/count,
+  and validity masks) synchronized with Actor $S_3$ suit augmentation without
+  exposing them to inference or policy export; see
+  [Phase 2B-1 belief targets](../docs/phase2b1-belief-targets.md).
 
 ## Recovery and diagnostics
 

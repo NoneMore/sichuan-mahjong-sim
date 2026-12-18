@@ -13,6 +13,7 @@ from mahjong_bc.transformer import PackedDecisionInputsV2
 from torch import Tensor
 
 from .asymmetric import PrivilegedInputs, permute_privileged_suits
+from .belief import BeliefTargets, permute_belief_targets
 
 from .encoding import (
     BatchInputs,
@@ -38,6 +39,7 @@ class PolicyBatch:
     old_logs: Tensor
     advantages: Tensor | None
     reference_logs: Tensor | None = None
+    belief_targets: BeliefTargets | None = None
 
 
 @dataclass(frozen=True)
@@ -63,7 +65,14 @@ def permute_optimize_batch(
         if not isinstance(policy.inputs, (DecisionInputsV2, PackedDecisionInputsV2)):
             raise ValueError("suit_augmentation requires Encoding v2 inputs")
         permuted_policy_inputs = permute_suits_v2(policy.inputs, perm)
-        policy = replace(policy, inputs=permuted_policy_inputs)
+        permuted_belief = (
+            permute_belief_targets(policy.belief_targets, perm)
+            if policy.belief_targets is not None
+            else None
+        )
+        policy = replace(
+            policy, inputs=permuted_policy_inputs, belief_targets=permuted_belief
+        )
     critic_inputs: CriticInputs = batch.critic_inputs
     if permute_critic:
         if isinstance(critic_inputs, PrivilegedInputs):
@@ -101,6 +110,7 @@ class OptimizeBatches:
         self._ppo = ppo
         self._adapter = adapter
         self._privileged = config.critic_architecture == "privileged"
+        self._belief_targets = config.collect_belief_targets
         self.table: PrepackedV2Table | None = None
         self._use_packed = packed
         self.reference_logs: Tensor | None = None
@@ -113,6 +123,7 @@ class OptimizeBatches:
                 self._device,
                 include_candidates=ppo,
                 privileged=self._privileged,
+                belief_targets=self._belief_targets,
             )
             if self._device.type == "cuda":
                 size = max(size, 1024 if self._use_packed else 512)
@@ -192,12 +203,18 @@ class OptimizeBatches:
 
         policy = None
         if policy_inputs is not None:
+            belief = (
+                self.table.gather_belief_targets(indices)
+                if self._belief_targets and self.table is not None
+                else None
+            )
             policy = PolicyBatch(
                 policy_inputs,
                 select(self._selected),
                 select(self._old_logs),
                 select(self._advantages) if training else None,
                 reference,
+                belief,
             )
         return OptimizeBatch(
             critic_inputs, select(self._critic_targets) if training else None, policy

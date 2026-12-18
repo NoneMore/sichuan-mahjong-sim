@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from ._terminal import SEAT_COUNT, U64_MAX, is_int, validate_settlement
 
 if TYPE_CHECKING:
-    from . import Decision, TeacherCache, TrainingHidden
+    from . import Decision, TeacherCache, TrainingBeliefTargets, TrainingHidden
 
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_CONCURRENT_GAMES = 6
@@ -417,6 +417,9 @@ def execute_games(
     training_observers: Mapping[
         str, Callable[[AcceptedDecision, TrainingHidden], None]
     ] | None = None,
+    belief_observers: Mapping[
+        str, Callable[[AcceptedDecision, TrainingBeliefTargets], None]
+    ] | None = None,
 ) -> ExecutionResult:
     """Execute one plan synchronously using fast-forward scheduling.
 
@@ -472,6 +475,11 @@ def execute_games(
         if policy not in registry or policy in teachers:
             raise ExecutionError(f"training observer requires a selector: {policy!r}")
         _require_synchronous(callback, "training observer")
+    belief_obs = {} if belief_observers is None else dict(belief_observers)
+    for policy, callback in belief_obs.items():
+        if policy not in registry or policy in teachers:
+            raise ExecutionError(f"belief observer requires a selector: {policy!r}")
+        _require_synchronous(callback, "belief observer")
     stats = _RunStats(registry) if diagnostics else None
     started = time.perf_counter() if stats is not None else 0.0
     running: list[_RunningGame] = []
@@ -507,11 +515,17 @@ def execute_games(
     def step(game: _RunningGame) -> bool:
         forced = game.count == FORCED_CANDIDATE_COUNT
         training = observers.get(game.policy_id) if observers and not forced else None
+        belief_cb = belief_obs.get(game.policy_id) if belief_obs and not forced else None
         if training is not None:
             try:
                 hidden = game.env.training_hidden_view()
             except Exception as exc:
                 raise game.error("training hidden snapshot failed", exc) from exc
+        if belief_cb is not None:
+            try:
+                belief = game.env.training_belief_targets()
+            except Exception as exc:
+                raise game.error("training belief targets snapshot failed", exc) from exc
         begin = time.perf_counter() if stats is not None else 0.0
         try:
             if native_fast_forward:
@@ -529,10 +543,12 @@ def execute_games(
         observer = on_decision
         if observer is None and not forced and game.policy_id not in teachers:
             observer = on_selector_decision
-        if observer is not None or training is not None:
+        if observer is not None or training is not None or belief_cb is not None:
             event = AcceptedDecision(game.request(), game.index, forced, game.metadata)
             if training is not None:
                 game.notify("training", training, event, hidden)
+            if belief_cb is not None:
+                game.notify("belief", belief_cb, event, belief)
             if observer is not None:
                 game.notify("accepted-decision", observer, event)
         game.metadata = None

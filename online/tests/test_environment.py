@@ -344,13 +344,27 @@ def test_observation_surface_is_isolated_and_hidden_information_free() -> None:
         "seat_encoding_versions",
         "step",
         "teacher_index",
+        "training_belief_targets",
         "training_hidden_view",
     }
 
-    # Only a separate training snapshot may reveal concealed opponent hands.
+    # Only separate training snapshots may reveal concealed opponent hands or belief targets.
     hidden = env.training_hidden_view()
     assert {name for name in dir(hidden) if not name.startswith("__")} == {
         "exchange_complete", "exchanges", "hand_counts", "pass_locks"
+    }
+    belief = env.training_belief_targets()
+    assert {name for name in dir(belief) if not name.startswith("__")} == {
+        "deal_in_danger_valid",
+        "opponent_active_mask",
+        "opponent_hand_counts",
+        "opponent_legal_hu_ready",
+        "opponent_legal_hu_waits",
+        "opponent_shape_tenpai",
+        "opponent_shape_waits",
+        "opponent_wait_mask",
+        "tile_deal_in_count",
+        "tile_deal_in_danger",
     }
 
     # The encoded state has exactly one per-tile own-hand vector; every other

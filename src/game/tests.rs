@@ -7,6 +7,7 @@
 //!
 //! Scenarios are grouped by theme, with shared builders in `fixtures`.
 
+mod belief_targets;
 mod contracts;
 mod fixtures;
 mod kongs;

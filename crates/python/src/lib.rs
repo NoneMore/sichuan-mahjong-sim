@@ -33,7 +33,7 @@ mod snapshot;
 use env::{limit_error, make_decision_id, Env};
 use snapshot::{
     action_dict, set_terminal_fields, Decision, DecisionV2, PairedDecision, Terminal,
-    TrainingHidden,
+    TrainingBeliefTargets, TrainingHidden,
 };
 
 create_exception!(mahjong_eval._native, MahjongEvalError, PyException);
@@ -279,6 +279,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Terminal>()?;
     module.add_class::<TeacherCache>()?;
     module.add_class::<TrainingHidden>()?;
+    module.add_class::<TrainingBeliefTargets>()?;
     module.add_function(wrap_pyfunction!(native_teacher_replay, module)?)?;
     module.add_function(wrap_pyfunction!(split_bucket, module)?)?;
     module.add_function(wrap_pyfunction!(seed_split, module)?)?;

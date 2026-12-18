@@ -33,6 +33,7 @@ from mahjong_bc.transformer import STATIC_TOKEN_COUNT, PackedDecisionInputsV2
 from torch import Tensor
 
 from .asymmetric import PrivilegedInputs
+from .belief import BeliefTargets, collate_belief_targets, freeze_native_belief_targets
 
 BatchInputs = DecisionInputs | DecisionInputsV2 | PackedDecisionInputsV2
 CriticInputs = Tensor | DecisionInputsV2 | PackedDecisionInputsV2 | PrivilegedInputs
@@ -152,6 +153,7 @@ class SnapshotV2:
 class StepV2(SnapshotV2):
     behavior: Behavior
     privileged: mahjong_eval.TrainingHidden | None = None
+    belief_targets: mahjong_eval.TrainingBeliefTargets | None = None
 
 
 RolloutStep = Step | StepV2
@@ -210,9 +212,12 @@ class V1Adapter:
         *,
         trusted_native: bool,
         training_hidden: mahjong_eval.TrainingHidden | None = None,
+        belief_targets: mahjong_eval.TrainingBeliefTargets | None = None,
     ) -> Step:
         if training_hidden is not None:
             raise ValueError("Encoding v1 does not support training hidden state")
+        if belief_targets is not None:
+            raise ValueError("Encoding v1 does not support belief targets")
         stage = decision.stage
         state = decision.state
         features = decision.candidate_features
@@ -359,6 +364,7 @@ class V2Adapter:
         *,
         trusted_native: bool,
         training_hidden: mahjong_eval.TrainingHidden | None = None,
+        belief_targets: mahjong_eval.TrainingBeliefTargets | None = None,
     ) -> StepV2:
         if training_hidden is not None:
             # Only the training observer receives this fresh, owned native snapshot.
@@ -370,10 +376,13 @@ class V2Adapter:
                 training_hidden.exchanges,
             ):
                 array.setflags(write=False)
+        if belief_targets is not None:
+            freeze_native_belief_targets(belief_targets)
         return StepV2(
             **self.snapshot_fields(decision, trusted_native=trusted_native),
             behavior=behavior,
             privileged=training_hidden,
+            belief_targets=belief_targets,
         )
 
     def snapshot_fields(self, decision: Any, *, trusted_native: bool) -> dict[str, Any]:
@@ -475,6 +484,7 @@ class PrepackedV2Table:
         *,
         include_candidates: bool = True,
         privileged: bool = False,
+        belief_targets: bool = False,
     ) -> None:
         if not steps:
             raise ValueError("cannot prepack an empty Encoding v2 dataset")
@@ -483,6 +493,7 @@ class PrepackedV2Table:
         self.include_candidates = include_candidates
         self.history_batch_capacity = adapter.history_batch_capacity
         self.candidate_batch_capacity = adapter.candidate_batch_capacity
+        self._belief_targets: BeliefTargets | None = None
 
         def upload(array: np.ndarray) -> Tensor:
             return torch.from_numpy(array).to(device, non_blocking=True)
@@ -493,6 +504,17 @@ class PrepackedV2Table:
         self._global_features = upload(np.stack([s.global_features for s in steps]))
         # Even fixed-size warmup keeps lengths on CPU for the same shuffle order.
         self.history_counts = np.asarray([len(s.history) for s in steps], np.int64)
+        if belief_targets:
+            collected = []
+            for step in steps:
+                if not isinstance(step, StepV2) or step.belief_targets is None:
+                    raise ValueError(
+                        "belief targets batching requires collected belief targets"
+                    )
+                collected.append(step.belief_targets)
+            self._belief_targets = collate_belief_targets(
+                collected, device=device, non_blocking=True
+            )
         if privileged:
             hidden = []
             for step in steps:
@@ -612,6 +634,13 @@ class PrepackedV2Table:
             exchanges=self._exchanges.index_select(0, idx),
             exchange_complete=self._exchange_complete.index_select(0, idx),
         )
+
+    def gather_belief_targets(self, idx: Tensor) -> BeliefTargets:
+        """Return batched actor-relative belief supervision targets."""
+        if self._belief_targets is None:
+            raise ValueError("table was built without belief targets")
+        idx = idx.to(self.device, non_blocking=True)
+        return self._belief_targets.index_select(idx)
 
     def gather_packed(
         self, positions: Tensor, *, state_only: bool = False

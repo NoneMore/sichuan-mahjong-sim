@@ -203,7 +203,10 @@ class Collector:
         self._forced_kinds = dict.fromkeys(ACTION_KIND_NAMES, 0)
 
     def accept(
-        self, event: AcceptedDecision, hidden: mahjong_eval.TrainingHidden | None = None
+        self,
+        event: AcceptedDecision,
+        hidden: mahjong_eval.TrainingHidden | None = None,
+        belief_targets: mahjong_eval.TrainingBeliefTargets | None = None,
     ) -> None:
         request = event.request
         if request.policy_id != LEARNER:
@@ -236,6 +239,7 @@ class Collector:
             old,
             trusted_native=self._trusted_native,
             training_hidden=hidden,
+            belief_targets=belief_targets,
         )
         self.steps.setdefault((request.game_id, request.seat), []).append(step)
 
@@ -409,11 +413,47 @@ def collect(
     accept = collector.accept
     if profiler is not None:
 
-        def accept(event: AcceptedDecision, hidden=None) -> None:
+        def accept(event: AcceptedDecision, hidden=None, belief_targets=None) -> None:
             with section("collector_accept"):
-                collector.accept(event, hidden)
+                collector.accept(event, hidden, belief_targets)
 
     privileged = config.critic_architecture == "privileged"
+    collect_belief = config.collect_belief_targets
+    on_selector_decision = None
+    training_observers = None
+    belief_observers = None
+    pending_hidden: dict[tuple[str, int, int], mahjong_eval.TrainingHidden] | None = None
+    if privileged and collect_belief:
+        pending_hidden = {}
+
+        def accept_hidden(
+            event: AcceptedDecision, hidden: mahjong_eval.TrainingHidden
+        ) -> None:
+            assert pending_hidden is not None
+            pending_hidden[decision_key(event.request)] = hidden
+
+        def accept_belief(
+            event: AcceptedDecision, belief: mahjong_eval.TrainingBeliefTargets
+        ) -> None:
+            assert pending_hidden is not None
+            hidden = pending_hidden.pop(decision_key(event.request))
+            accept(event, hidden, belief)
+
+        training_observers = {LEARNER: accept_hidden}
+        belief_observers = {LEARNER: accept_belief}
+    elif privileged:
+        training_observers = {LEARNER: accept}
+    elif collect_belief:
+
+        def accept_belief_only(
+            event: AcceptedDecision, belief: mahjong_eval.TrainingBeliefTargets
+        ) -> None:
+            accept(event, None, belief)
+
+        belief_observers = {LEARNER: accept_belief_only}
+    else:
+        on_selector_decision = accept
+
     result = execute_games(
         [item.spec for item in plan],
         policies={**selectors, TEACHER: NativeTeacher()},
@@ -421,10 +461,13 @@ def collect(
         batch_size=config.batch_size,
         concurrent_games=config.concurrent_games,
         decision_limit=config.decision_limit,
-        on_selector_decision=None if privileged else accept,
-        training_observers={LEARNER: accept} if privileged else None,
+        on_selector_decision=on_selector_decision,
+        training_observers=training_observers,
+        belief_observers=belief_observers,
         diagnostics=profiler is not None,
     )
+    if pending_hidden:
+        raise ValueError("unmatched training hidden snapshots after rollout")
     with section("collector_complete"):
         rollout = collector.complete(plan, result.games)
     return rollout, result.diagnostics

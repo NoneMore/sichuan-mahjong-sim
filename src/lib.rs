@@ -24,7 +24,10 @@ pub mod runner;
 pub mod seat;
 pub mod tile;
 
-pub use game::{EndReason, Game, GameError, GameResult, TrainingHiddenView};
+pub use game::{
+    EndReason, Game, GameError, GameResult, TrainingBeliefTargets, TrainingHiddenView,
+    OPPONENT_COUNT,
+};
 pub use observation::{
     Decision, DecisionObservation, DecisionStage, DiscardInfo, LegalActions, Observation, OwnDraw,
     OwnExchange, PlayerDecision, PlayerObservation, PlayerObservationView, PlayerView, PublicEvent,

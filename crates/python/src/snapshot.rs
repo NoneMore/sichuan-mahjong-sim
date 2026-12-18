@@ -13,7 +13,7 @@ use sichuan_mahjong_neural::encoding_v2::{
     PLAYER_TOKEN_COUNT, TILE_FEATURE_WIDTH, TILE_TOKEN_COUNT,
 };
 use sichuan_mahjong_sim::{
-    Action, EndReason, Game, GameResult, PlayerDecision, PlayerObservation, Seat,
+    Action, EndReason, Game, GameResult, PlayerDecision, PlayerObservation, Seat, OPPONENT_COUNT,
 };
 
 const STAGE_COUNT: usize = 5;
@@ -291,6 +291,93 @@ pub(super) fn capture_training_hidden(
         pass_locks: PyArray1::from_slice(py, &pass_locks).unbind(),
         exchanges: u8_2d_array(py, PLAYER_TOKEN_COUNT, 3, &exchanges),
         exchange_complete: exchanges_raw.is_some(),
+    };
+    Py::new(py, object)
+}
+
+/// Training-only actor-relative belief supervision targets captured from
+/// [`Game::training_belief_targets`].
+///
+/// Relative opponent axis `0..3` is ordered clockwise from the deciding actor:
+/// `0 = NextClockwise`, `1 = Opposite`, `2 = PreviousClockwise`.
+/// Inference policies never receive this object; it is delivered separately to
+/// training belief observers.
+#[pyclass(module = "mahjong_eval._native", frozen)]
+pub(super) struct TrainingBeliefTargets {
+    /// Opponents' concealed tile counts, `uint8[3, 27]`, values `0..=4`.
+    #[pyo3(get)]
+    opponent_hand_counts: Py<PyArray2<u8>>,
+    /// Active (not-yet-won) opponent mask, `bool[3]`.
+    #[pyo3(get)]
+    opponent_active_mask: Py<PyArray1<bool>>,
+    /// Wait/tenpai/Hu-target validity mask per opponent, `bool[3]`.
+    #[pyo3(get)]
+    opponent_wait_mask: Py<PyArray1<bool>>,
+    /// Pure winning-shape tenpai flags per opponent, `bool[3]`.
+    #[pyo3(get)]
+    opponent_shape_tenpai: Py<PyArray1<bool>>,
+    /// Pure winning-shape waits per opponent and tile, `bool[3, 27]`.
+    #[pyo3(get)]
+    opponent_shape_waits: Py<PyArray2<bool>>,
+    /// Rule-legal Hu-ready flags per opponent, `bool[3]`.
+    #[pyo3(get)]
+    opponent_legal_hu_ready: Py<PyArray1<bool>>,
+    /// Rule-legal Hu waits per opponent and tile, `bool[3, 27]`.
+    #[pyo3(get)]
+    opponent_legal_hu_waits: Py<PyArray2<bool>>,
+    /// Whether tile-level legal deal-in danger labels are valid (`Turn` only).
+    #[pyo3(get)]
+    deal_in_danger_valid: bool,
+    /// Per-tile binary legal deal-in danger, `bool[27]`.
+    #[pyo3(get)]
+    tile_deal_in_danger: Py<PyArray1<bool>>,
+    /// Per-tile count of opponents who can legally Hu (`0..=3`), `uint8[27]`.
+    #[pyo3(get)]
+    tile_deal_in_count: Py<PyArray1<u8>>,
+}
+
+#[pymethods]
+impl TrainingBeliefTargets {
+    fn __repr__(&self) -> String {
+        format!(
+            "TrainingBeliefTargets(deal_in_danger_valid={})",
+            self.deal_in_danger_valid
+        )
+    }
+}
+
+/// Snapshots training-only belief supervision targets for `actor` at the
+/// current pending decision.
+pub(super) fn capture_training_belief_targets(
+    py: Python<'_>,
+    game: &Game,
+    actor: Seat,
+) -> PyResult<Py<TrainingBeliefTargets>> {
+    let targets = game.training_belief_targets(actor).ok_or_else(|| {
+        crate::EnvironmentStateError::new_err("terminal game has no belief targets")
+    })?;
+    let mut hand_counts = [0u8; OPPONENT_COUNT * TILE_TOKEN_COUNT];
+    let mut shape_waits = [false; OPPONENT_COUNT * TILE_TOKEN_COUNT];
+    let mut legal_waits = [false; OPPONENT_COUNT * TILE_TOKEN_COUNT];
+    for opp in 0..OPPONENT_COUNT {
+        let start = opp * TILE_TOKEN_COUNT;
+        let end = start + TILE_TOKEN_COUNT;
+        hand_counts[start..end].copy_from_slice(&targets.opponent_hand_counts[opp]);
+        shape_waits[start..end].copy_from_slice(&targets.opponent_shape_waits[opp]);
+        legal_waits[start..end].copy_from_slice(&targets.opponent_legal_hu_waits[opp]);
+    }
+    let object = TrainingBeliefTargets {
+        opponent_hand_counts: u8_2d_array(py, OPPONENT_COUNT, TILE_TOKEN_COUNT, &hand_counts),
+        opponent_active_mask: PyArray1::from_slice(py, &targets.opponent_active_mask).unbind(),
+        opponent_wait_mask: PyArray1::from_slice(py, &targets.opponent_wait_mask).unbind(),
+        opponent_shape_tenpai: PyArray1::from_slice(py, &targets.opponent_shape_tenpai).unbind(),
+        opponent_shape_waits: bool_2d_array(py, OPPONENT_COUNT, TILE_TOKEN_COUNT, &shape_waits),
+        opponent_legal_hu_ready: PyArray1::from_slice(py, &targets.opponent_legal_hu_ready)
+            .unbind(),
+        opponent_legal_hu_waits: bool_2d_array(py, OPPONENT_COUNT, TILE_TOKEN_COUNT, &legal_waits),
+        deal_in_danger_valid: targets.deal_in_danger_valid,
+        tile_deal_in_danger: PyArray1::from_slice(py, &targets.tile_deal_in_danger).unbind(),
+        tile_deal_in_count: PyArray1::from_slice(py, &targets.tile_deal_in_count).unbind(),
     };
     Py::new(py, object)
 }
@@ -653,6 +740,19 @@ fn u8_2d_array(py: Python<'_>, rows: usize, cols: usize, data: &[u8]) -> Py<PyAr
         writable
             .as_slice_mut()
             .expect("new 2d u8 array is contiguous")
+            .copy_from_slice(data);
+    }
+    array.unbind()
+}
+
+fn bool_2d_array(py: Python<'_>, rows: usize, cols: usize, data: &[bool]) -> Py<PyArray2<bool>> {
+    debug_assert_eq!(rows * cols, data.len());
+    let array = PyArray2::<bool>::zeros(py, [rows, cols], false);
+    if !data.is_empty() {
+        let mut writable = array.readwrite();
+        writable
+            .as_slice_mut()
+            .expect("new 2d bool array is contiguous")
             .copy_from_slice(data);
     }
     array.unbind()

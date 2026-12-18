@@ -11,8 +11,8 @@ use sichuan_mahjong_sim::runner::DEFAULT_DECISION_LIMIT;
 use sichuan_mahjong_sim::{Action, Game, GameResult, PlayerObservation, Seat};
 
 use crate::snapshot::{
-    capture_training_hidden, terminal_object, EncodedSnapshot, GameCounters, PendingDecision,
-    TrainingHidden,
+    capture_training_belief_targets, capture_training_hidden, terminal_object, EncodedSnapshot,
+    GameCounters, PendingDecision, TrainingBeliefTargets, TrainingHidden,
 };
 use crate::{
     CandidateIndexError, DecisionLimitError, EnvironmentStateError, GameRuleError,
@@ -580,6 +580,23 @@ impl Env {
         let seat =
             Seat::new(usize::from(pending.actor_seat)).expect("snapshotted actor seat is in range");
         capture_training_hidden(py, game, seat)
+    }
+
+    /// Returns training-only actor-relative belief supervision targets for the
+    /// pending decision: opponents' concealed hand counts, shape tenpai/waits,
+    /// rule-legal Hu readiness/waits, legal deal-in danger/count, and validity
+    /// masks. Never pass these targets to policies, teachers, or inference.
+    fn training_belief_targets(&self, py: Python<'_>) -> PyResult<Py<TrainingBeliefTargets>> {
+        self.check_active()?;
+        let Some(pending) = self.pending.as_ref() else {
+            return Err(EnvironmentStateError::new_err(
+                "game has no pending decision",
+            ));
+        };
+        let game = self.game.as_ref().expect("checked active game");
+        let seat =
+            Seat::new(usize::from(pending.actor_seat)).expect("snapshotted actor seat is in range");
+        capture_training_belief_targets(py, game, seat)
     }
 
     fn __repr__(&self) -> String {

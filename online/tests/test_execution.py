@@ -77,6 +77,76 @@ def test_training_observer_only_receives_pre_action_state_for_its_selector():
     ]
 
 
+def test_belief_observer_receives_pre_action_targets_isolated_from_selector():
+    observed_hidden = {}
+    observed_belief = []
+    public = []
+    tensors = encoding_v2_contract()["tensors"]
+    concealed = tensors["players"]["fields"].index("concealed_count")
+    has_won = tensors["players"]["fields"].index("has_won")
+
+    class PublicSelector:
+        encoding_version = 2
+
+        def select(self, requests):
+            for request in requests:
+                assert not hasattr(request, "belief_targets")
+                assert not hasattr(request.decision, "belief_targets")
+                assert not hasattr(request.decision, "training_belief_targets")
+            return [0] * len(requests)
+
+    def capture_hidden(event, hidden):
+        observed_hidden[event.request.decision.decision_id] = hidden.hand_counts.copy()
+
+    def capture_belief(event, belief):
+        decision = event.request.decision
+        assert not event.forced and event.request.policy_id == "A"
+        observed_belief.append((decision.decision_id, decision.stage, belief.deal_in_danger_valid))
+        np.testing.assert_array_equal(
+            belief.opponent_hand_counts,
+            observed_hidden[decision.decision_id][1:],
+        )
+        np.testing.assert_array_equal(
+            belief.opponent_hand_counts.sum(axis=1),
+            decision.players[1:, concealed],
+        )
+        np.testing.assert_array_equal(
+            belief.opponent_active_mask,
+            decision.players[1:, has_won] == 0,
+        )
+        assert belief.deal_in_danger_valid == (decision.stage == 2)
+        # Mutating returned snapshot buffers must not affect subsequent decisions.
+        belief.opponent_hand_counts[:] = 255
+        belief.tile_deal_in_count[:] = 99
+
+    execute_games(
+        [GameSpec("belief", 7, ("A", "B", "A", "B"))],
+        policies={"A": PublicSelector(), "B": PublicSelector()},
+        training_observers={"A": capture_hidden},
+        belief_observers={"A": capture_belief},
+        on_decision=public.append,
+    )
+    assert [decision_id for decision_id, _, _ in observed_belief] == [
+        event.request.decision.decision_id
+        for event in public
+        if not event.forced and event.request.policy_id == "A"
+    ]
+    assert {valid for _, _, valid in observed_belief} == {False, True}
+
+    with pytest.raises(ExecutionError, match="belief observer"):
+        execute_games(
+            [GameSpec("bad-belief", 0, ("T", "T", "T", "T"))],
+            policies={"T": NativeTeacher()},
+            belief_observers={"T": capture_belief},
+        )
+    with pytest.raises(ExecutionError, match="belief observer"):
+        execute_games(
+            [GameSpec("bad-async", 0, ("A", "A", "A", "A"))],
+            policies={"A": PublicSelector()},
+            belief_observers={"A": asynchronous_observer},
+        )
+
+
 async def asynchronous_observer(event):
     pytest.fail("asynchronous observer was accepted")
 

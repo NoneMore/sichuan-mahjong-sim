@@ -177,6 +177,7 @@ class TrainSettings:
     suit_augmentation: bool = False
     actor_suit_augmentation: bool | None = None
     critic_suit_augmentation: bool | None = None
+    collect_belief_targets: bool = False
     reward_mode: Literal["terminal", "immediate"] = "terminal"
     opponent_sampling: Literal["uniform", "pfsp"] = "uniform"
     pfsp_power: float = 2.0
@@ -285,6 +286,7 @@ class TrainSettings:
             "packed_attention",
             "torch_compile",
             "suit_augmentation",
+            "collect_belief_targets",
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
@@ -364,6 +366,8 @@ class TrainSettings:
                 del result["actor_suit_augmentation"]
             if not result["critic_suit_augmentation"]:
                 del result["critic_suit_augmentation"]
+        if not result["collect_belief_targets"]:
+            del result["collect_belief_targets"]
         for name, default in (
             ("reward_mode", "terminal"),
             ("history_retention", "fifo"),

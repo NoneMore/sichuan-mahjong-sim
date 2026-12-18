@@ -86,11 +86,15 @@ choose the encoding automatically.
 
 For training-only asymmetric Critics, `Env.training_hidden_view()` returns a
 separate `TrainingHidden` snapshot (actor-relative concealed hands, passed-Hu
-locks, and completed exchanges; no wall order or future draws). It is never
-attached to decisions or selector requests. Training callers can register
-`execute_games(training_observers={policy_id: callback})` to receive
-`callback(accepted_decision, hidden)` for non-forced selector actions only.
-The snapshot is taken before the action and delivered only after acceptance.
+locks, and completed exchanges; no wall order or future draws). For training-only
+Actor auxiliary belief supervision, `Env.training_belief_targets()` returns a
+separate `TrainingBeliefTargets` snapshot (actor-relative opponent concealed
+counts, shape vs. rule-legal Hu tenpai/waits, legal deal-in danger/count, and
+validity masks; see [Phase 2B-1 belief targets](../docs/phase2b1-belief-targets.md)).
+Neither snapshot is ever attached to decisions or selector requests. Training
+callers can register `execute_games(training_observers={policy_id: callback})`
+and/or `belief_observers={policy_id: callback}` to receive pre-action snapshots
+after acceptance for non-forced selector actions only.
 
 `inference.FrozenPolicy` loads a compatible `best` or `policy` checkpoint and
 runs greedy selection in eval mode without gradients.

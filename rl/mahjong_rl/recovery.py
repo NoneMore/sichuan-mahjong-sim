@@ -408,6 +408,8 @@ def validate_encoding_config(
                 "suit_augmentation, actor_suit_augmentation, and "
                 "critic_suit_augmentation require Encoding v2"
             )
+        if config.collect_belief_targets:
+            raise ValueError("collect_belief_targets requires Encoding v2")
         if config.reward_mode == "immediate":
             raise ValueError("reward_mode='immediate' requires Encoding v2")
         return
