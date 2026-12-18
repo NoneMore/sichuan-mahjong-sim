@@ -45,6 +45,10 @@ Pass a JSON object to `train --config FILE`. See [TrainSettings and validators](
   `pfsp_score_scale`, and `pfsp_ema_decay`).
 - `suit_augmentation=true` (v2 only) applies random $S_3$ suit permutations per
   training minibatch across Actor and Critic (including `privileged` inputs).
+  `actor_suit_augmentation` and `critic_suit_augmentation` independently control
+  Actor vs Critic augmentation (both default to `false`, overriding
+  `suit_augmentation` when set); Critic-only augmentation keeps Actor inputs,
+  PPO ratios, GAE targets, and inference unchanged.
   `reward_mode="immediate"` (v2 only) decomposes terminal settlement into
   unbiased per-step score deltas from `player_scores[0]` for GAE and Critic
   targets (`gamma=1`).

@@ -175,6 +175,8 @@ class TrainSettings:
     packed_attention: bool = True
     torch_compile: bool = False
     suit_augmentation: bool = False
+    actor_suit_augmentation: bool | None = None
+    critic_suit_augmentation: bool | None = None
     reward_mode: Literal["terminal", "immediate"] = "terminal"
     opponent_sampling: Literal["uniform", "pfsp"] = "uniform"
     pfsp_power: float = 2.0
@@ -286,6 +288,23 @@ class TrainSettings:
         ):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be a boolean")
+        for name in ("actor_suit_augmentation", "critic_suit_augmentation"):
+            val = getattr(self, name)
+            if val is not None and type(val) is not bool:
+                raise ValueError(f"{name} must be a boolean or None")
+        actor_aug = (
+            self.suit_augmentation
+            if self.actor_suit_augmentation is None
+            else self.actor_suit_augmentation
+        )
+        critic_aug = (
+            self.suit_augmentation
+            if self.critic_suit_augmentation is None
+            else self.critic_suit_augmentation
+        )
+        object.__setattr__(self, "actor_suit_augmentation", actor_aug)
+        object.__setattr__(self, "critic_suit_augmentation", critic_aug)
+        object.__setattr__(self, "suit_augmentation", actor_aug and critic_aug)
         if self.reward_mode not in ("terminal", "immediate"):
             raise ValueError("reward_mode must be 'terminal' or 'immediate'")
         if self.opponent_sampling not in ("uniform", "pfsp"):
@@ -336,8 +355,16 @@ class TrainSettings:
             result[name] = asdict(self.resolved_optimizer(name))
         result["frozen_opponents"] = list(self.frozen_opponents)
         # Preserve legacy resolved-config dicts/hashes when opt-in features stay at defaults.
+        if result["suit_augmentation"]:
+            del result["actor_suit_augmentation"]
+            del result["critic_suit_augmentation"]
+        else:
+            del result["suit_augmentation"]
+            if not result["actor_suit_augmentation"]:
+                del result["actor_suit_augmentation"]
+            if not result["critic_suit_augmentation"]:
+                del result["critic_suit_augmentation"]
         for name, default in (
-            ("suit_augmentation", False),
             ("reward_mode", "terminal"),
             ("history_retention", "fifo"),
         ):

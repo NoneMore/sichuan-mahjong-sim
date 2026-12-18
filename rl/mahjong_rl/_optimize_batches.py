@@ -48,28 +48,37 @@ class OptimizeBatch:
 
 
 def permute_optimize_batch(
-    batch: OptimizeBatch, perm: Sequence[int]
+    batch: OptimizeBatch,
+    perm: Sequence[int],
+    *,
+    permute_actor: bool = True,
+    permute_critic: bool = True,
 ) -> OptimizeBatch:
-    """Apply one S3 suit permutation consistently across policy and Critic inputs."""
-    if tuple(perm) == (0, 1, 2):
+    """Apply one S3 suit permutation to Actor and/or Critic inputs."""
+    if (not permute_actor and not permute_critic) or tuple(perm) == (0, 1, 2):
         return batch
     policy = batch.policy
-    if policy is not None:
+    permuted_policy_inputs: DecisionInputsV2 | PackedDecisionInputsV2 | None = None
+    if permute_actor and policy is not None:
         if not isinstance(policy.inputs, (DecisionInputsV2, PackedDecisionInputsV2)):
             raise ValueError("suit_augmentation requires Encoding v2 inputs")
         permuted_policy_inputs = permute_suits_v2(policy.inputs, perm)
         policy = replace(policy, inputs=permuted_policy_inputs)
-        if isinstance(batch.critic_inputs, PrivilegedInputs):
-            critic_inputs: CriticInputs = permute_privileged_suits(
-                batch.critic_inputs, perm, public=permuted_policy_inputs
+    critic_inputs: CriticInputs = batch.critic_inputs
+    if permute_critic:
+        if isinstance(critic_inputs, PrivilegedInputs):
+            critic_inputs = permute_privileged_suits(
+                critic_inputs, perm, public=permuted_policy_inputs
             )
-        else:
-            critic_inputs = permuted_policy_inputs
-    else:
-        if isinstance(batch.critic_inputs, PrivilegedInputs):
-            critic_inputs = permute_privileged_suits(batch.critic_inputs, perm)
-        elif isinstance(batch.critic_inputs, (DecisionInputsV2, PackedDecisionInputsV2)):
-            critic_inputs = permute_suits_v2(batch.critic_inputs, perm)
+        elif isinstance(critic_inputs, (DecisionInputsV2, PackedDecisionInputsV2)):
+            if (
+                permuted_policy_inputs is not None
+                and batch.policy is not None
+                and critic_inputs is batch.policy.inputs
+            ):
+                critic_inputs = permuted_policy_inputs
+            else:
+                critic_inputs = permute_suits_v2(critic_inputs, perm)
         else:
             raise ValueError("suit_augmentation requires Encoding v2 inputs")
     return OptimizeBatch(critic_inputs, batch.critic_targets, policy)

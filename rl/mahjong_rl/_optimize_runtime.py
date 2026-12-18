@@ -631,7 +631,7 @@ class OptimizeRuntime:
         if (
             ppo
             and config.kl_coef > 0.0
-            and not config.suit_augmentation
+            and not config.actor_suit_augmentation
             and batches.table is not None
         ):
             with actor_section("reference"):
@@ -667,14 +667,21 @@ class OptimizeRuntime:
                     size = len(positions)
                     with section("collate"):
                         batch = batches.batch(positions, training=True)
-                        if config.suit_augmentation:
+                        permute_actor = bool(
+                            config.actor_suit_augmentation and batch.policy is not None
+                        )
+                        permute_critic = bool(config.critic_suit_augmentation)
+                        if permute_actor or permute_critic:
                             perm_idx = int(
                                 torch.randint(
                                     len(SUIT_PERMUTATIONS), (), generator=shuffle
                                 ).item()
                             )
                             batch = permute_optimize_batch(
-                                batch, SUIT_PERMUTATIONS[perm_idx]
+                                batch,
+                                SUIT_PERMUTATIONS[perm_idx],
+                                permute_actor=permute_actor,
+                                permute_critic=permute_critic,
                             )
                     if profiler is not None:
                         profile_inputs = (

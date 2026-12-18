@@ -403,8 +403,11 @@ def validate_encoding_config(
             )
         if config.critic_architecture == "privileged":
             raise ValueError("privileged Critic requires Encoding v2")
-        if config.suit_augmentation:
-            raise ValueError("suit_augmentation requires Encoding v2")
+        if config.actor_suit_augmentation or config.critic_suit_augmentation:
+            raise ValueError(
+                "suit_augmentation, actor_suit_augmentation, and "
+                "critic_suit_augmentation require Encoding v2"
+            )
         if config.reward_mode == "immediate":
             raise ValueError("reward_mode='immediate' requires Encoding v2")
         return
