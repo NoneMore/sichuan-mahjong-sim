@@ -78,6 +78,16 @@ Pass a JSON object to `train --config FILE`. See [TrainSettings and validators](
   auto-enables `collect_belief_targets`, persists heads/optimizer in `rl_last.pt`,
   and keeps exported policies pure; see
   [Phase 2B-2 validation](../docs/phase2b2-actor-belief-aux.md).
+- `critic_value_head` defaults to `scalar` (Huber loss). Setting
+  `critic_value_head="hl_gauss"` (v2 only, compatible with both `full` and
+  `privileged` Critics, Critic-only suit augmentation, and Actor belief aux)
+  replaces the scalar value head with a fixed-support HL-Gauss categorical
+  head (`critic_hl_gauss_bins=51`, `critic_hl_gauss_v_min=-2.0`,
+  `critic_hl_gauss_v_max=2.0`, default `critic_hl_gauss_sigma=0.75 * bin_width`),
+  restores expected scalar `V(s)` for unchanged GAE/PPO semantics, logs return
+  support truncation rates and OOS/post cross-entropy under
+  `distributional_critic`, and keeps exported policies pure; see
+  [Phase 2C validation](../docs/phase2c-distributional-critic.md).
 
 ## Recovery and diagnostics
 
