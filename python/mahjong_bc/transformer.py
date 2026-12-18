@@ -1259,6 +1259,66 @@ class MahjongTransformerPolicy(nn.Module):
             self.state_encoder.embeddings,
         )
 
+    def _score_packed_memory(
+        self, inputs: PackedDecisionInputsV2, memory: Tensor
+    ) -> Tensor:
+        layout = _PackedAttention(
+            inputs.cu_seqlens_c,
+            inputs.cu_seqlens_t,
+            inputs.max_seqlen_c,
+            inputs.max_seqlen_t,
+        )
+        flat_logits = self.candidate_decoder(
+            inputs.candidates, None, memory, layout, self.state_encoder.embeddings
+        )
+        batch_size = inputs.tiles.shape[0]
+        max_c = inputs.candidate_mask.shape[1]
+        slots = batch_size * max_c
+        # Graph tails get distinct scratch slots, never duplicate writes.
+        out = torch.zeros(
+            (slots + flat_logits.numel(),),
+            device=flat_logits.device,
+            dtype=flat_logits.dtype,
+        )
+        return out.index_copy_(0, inputs.candidate_slot_indices, flat_logits)[
+            :slots
+        ].view(batch_size, max_c)
+
+    def encode_static_tokens(
+        self,
+        inputs: DecisionInputsV2 | PackedDecisionInputsV2,
+        *,
+        validate: bool = True,
+    ) -> Tensor:
+        """Return final normalized static tokens ``[B, 32, d_model]`` without scoring candidates."""
+
+        if isinstance(inputs, PackedDecisionInputsV2):
+            memory = self.state_encoder.forward_packed(inputs)
+            return memory.index_select(0, inputs.static_indices).view(
+                inputs.tiles.shape[0], STATIC_TOKEN_COUNT, -1
+            )
+        encoded = self.encode_state(inputs, validate=validate)
+        return encoded.tokens[:, :STATIC_TOKEN_COUNT, :]
+
+    def score_with_static_tokens(
+        self,
+        inputs: DecisionInputsV2 | PackedDecisionInputsV2,
+        *,
+        validate: bool = True,
+    ) -> tuple[Tensor, Tensor]:
+        """Return candidate logits ``[B, C]`` and final normalized static tokens ``[B, 32, d_model]``."""
+
+        if isinstance(inputs, PackedDecisionInputsV2):
+            memory = self.state_encoder.forward_packed(inputs)
+            logits = self._score_packed_memory(inputs, memory)
+            static_tokens = memory.index_select(0, inputs.static_indices).view(
+                inputs.tiles.shape[0], STATIC_TOKEN_COUNT, -1
+            )
+            return logits, static_tokens
+        encoded = self.encode_state(inputs, validate=validate)
+        logits = self.score_encoded(encoded, inputs.candidates, inputs.candidate_mask)
+        return logits, encoded.tokens[:, :STATIC_TOKEN_COUNT, :]
+
     def score(
         self,
         inputs: DecisionInputsV2 | PackedDecisionInputsV2,
@@ -1269,27 +1329,7 @@ class MahjongTransformerPolicy(nn.Module):
 
         if isinstance(inputs, PackedDecisionInputsV2):
             memory = self.state_encoder.forward_packed(inputs)
-            layout = _PackedAttention(
-                inputs.cu_seqlens_c,
-                inputs.cu_seqlens_t,
-                inputs.max_seqlen_c,
-                inputs.max_seqlen_t,
-            )
-            flat_logits = self.candidate_decoder(
-                inputs.candidates, None, memory, layout, self.state_encoder.embeddings
-            )
-            batch_size = inputs.tiles.shape[0]
-            max_c = inputs.candidate_mask.shape[1]
-            slots = batch_size * max_c
-            # Graph tails get distinct scratch slots, never duplicate writes.
-            out = torch.zeros(
-                (slots + flat_logits.numel(),),
-                device=flat_logits.device,
-                dtype=flat_logits.dtype,
-            )
-            return out.index_copy_(0, inputs.candidate_slot_indices, flat_logits)[
-                :slots
-            ].view(batch_size, max_c)
+            return self._score_packed_memory(inputs, memory)
         encoded = self.encode_state(inputs, validate=validate)
         return self.score_encoded(encoded, inputs.candidates, inputs.candidate_mask)
 

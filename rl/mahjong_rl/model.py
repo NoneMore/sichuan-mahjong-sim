@@ -147,6 +147,41 @@ def legal_log_probs(
     return logs
 
 
+def legal_log_probs_with_static_tokens(
+    actor: MahjongTransformerPolicy,
+    inputs: DecisionInputsV2 | PackedDecisionInputsV2,
+    *,
+    checks: FiniteChecks | None = None,
+    validate: bool = True,
+    amp: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Compute legal log probabilities and final normalized static tokens in one pass."""
+    with amp_context(inputs.mask.device, amp):
+        raw_logits, static_tokens = actor.score_with_static_tokens(
+            inputs, validate=validate
+        )
+    logits = raw_logits.float()
+    if checks is None:
+        logs = masked_log_probs(logits, inputs.mask)
+        require_finite(logs.masked_fill(~inputs.mask, 0), "legal log probabilities")
+        return logs, static_tokens
+    logs = _masked_log_softmax(logits, inputs.mask)
+    checks.add(logs, "legal log probabilities must be finite", mask=inputs.mask)
+    return logs, static_tokens
+
+
+def actor_static_tokens(
+    actor: MahjongTransformerPolicy,
+    inputs: DecisionInputsV2 | PackedDecisionInputsV2,
+    *,
+    validate: bool = True,
+    amp: bool = False,
+) -> Tensor:
+    """Compute final normalized static tokens without running the candidate decoder."""
+    with amp_context(inputs.tiles.device, amp):
+        return actor.encode_static_tokens(inputs, validate=validate)
+
+
 def critic_values(
     critic: nn.Module,
     inputs: CriticInputs | DecisionInputs,

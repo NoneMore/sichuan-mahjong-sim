@@ -8,12 +8,13 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from mahjong_bc.encoding_v2 import SUIT_PERMUTATIONS, DecisionInputsV2
 from mahjong_bc.transformer import (
     _INITIAL_TEMPORAL_CACHE,
+    MahjongTransformerPolicy,
     PackedDecisionInputsV2,
     can_use_packed_attention,
 )
@@ -22,13 +23,26 @@ from torch.nn import functional as F
 
 from . import training
 from ._optimize_batches import OptimizeBatches, PolicyBatch, permute_optimize_batch
+from .belief_aux import (
+    BeliefAuxEvalAccumulator,
+    BeliefAuxOutputs,
+    belief_aux_loss,
+    belief_aux_outputs,
+    belief_aux_task_losses,
+)
 from .encoding import (
     CriticInputs,
     V2Adapter,
     adapter_for_encoding,
     shuffled_minibatches,
 )
-from .model import FiniteChecks, critic_values, legal_log_probs
+from .model import (
+    FiniteChecks,
+    actor_static_tokens,
+    critic_values,
+    legal_log_probs,
+    legal_log_probs_with_static_tokens,
+)
 
 if TYPE_CHECKING:
     from .config import TrainConfig
@@ -83,6 +97,7 @@ class OptimizeRuntime:
             )
         )
         self._actor_train_fn = self._policy_fn = self._critic_fn = None
+        self._belief_aux_eval_fn = None
         self._entropy_buf: Tensor | None = None
         self._last_entropy_value: float | None = None
         self._dummy_c_packed: tuple[Tensor, Tensor, Tensor, Tensor] | None = None
@@ -104,6 +119,7 @@ class OptimizeRuntime:
         amp = config.amp
         actor = self.models.actor
         critic = self.models.critic
+        belief_aux = self.models.belief_aux
         compile_kwargs = {"backend": "inductor", "dynamic": True}
 
         def restore_packed(
@@ -136,6 +152,63 @@ class OptimizeRuntime:
             )
             return loss, compiled
 
+        def actor_train_with_aux(
+            inputs,
+            max_h_tok,
+            checks,
+            selected,
+            old_logs,
+            advantages,
+            reference,
+            entropy_coef,
+            hand_counts,
+            active_mask,
+            wait_mask,
+            shape_tenpai,
+            legal_hu_ready,
+            danger_mask,
+            tile_danger,
+        ):
+            inputs = restore_packed(inputs, max_h_tok)
+            assert isinstance(actor, MahjongTransformerPolicy)
+            assert belief_aux is not None
+            logs, static_tokens = legal_log_probs_with_static_tokens(
+                actor, inputs, checks=checks, validate=False, amp=amp
+            )
+            ratio, _, kl, entropy = training.policy_terms(
+                logs, reference, inputs.mask, selected, old_logs, checks=checks
+            )
+            ppo_loss = training.actor_loss(
+                ratio, advantages, kl, entropy, config, entropy_coef
+            )
+            aux_loss = belief_aux_loss(
+                belief_aux,
+                static_tokens,
+                opponent_hand_counts=hand_counts,
+                opponent_active_mask=active_mask,
+                opponent_wait_mask=wait_mask,
+                opponent_shape_tenpai=shape_tenpai,
+                opponent_legal_hu_ready=legal_hu_ready,
+                deal_in_danger_mask=danger_mask,
+                tile_deal_in_danger=tile_danger,
+                hand_coef=config.belief_aux_hand_coef,
+                tenpai_coef=config.belief_aux_tenpai_coef,
+                danger_coef=config.belief_aux_danger_coef,
+                checks=checks,
+                amp=amp,
+            )
+            return ppo_loss + aux_loss, torch.compiler.is_compiling()
+
+        def belief_aux_eval(inputs, max_h_tok, checks):
+            inputs = restore_packed(inputs, max_h_tok)
+            assert isinstance(actor, MahjongTransformerPolicy)
+            assert belief_aux is not None
+            static_tokens = actor_static_tokens(actor, inputs, validate=False, amp=amp)
+            outputs = belief_aux_outputs(
+                belief_aux, static_tokens, checks=checks, amp=amp
+            )
+            return outputs, torch.compiler.is_compiling()
+
         def critic_forward(inputs, max_h_tok, checks, targets):
             inputs = restore_packed(inputs, max_h_tok)
             values = critic_values(critic, inputs, checks=checks, validate=False, amp=amp)
@@ -144,24 +217,35 @@ class OptimizeRuntime:
             return values, torch.compiler.is_compiling()
 
         try:
-            self._actor_train_fn = torch.compile(actor_train, **compile_kwargs)
+            self._actor_train_fn = torch.compile(
+                actor_train_with_aux if belief_aux is not None else actor_train,
+                **compile_kwargs,
+            )
             self._policy_fn = torch.compile(policy_logs, **compile_kwargs)
             self._entropy_buf = torch.zeros((), dtype=torch.float32, device=device)
+            if belief_aux is not None:
+                self._belief_aux_eval_fn = torch.compile(
+                    belief_aux_eval, **compile_kwargs
+                )
+            need_dummy_candidates = (
+                config.critic_architecture != "privileged" or belief_aux is not None
+            )
+            if need_dummy_candidates:
+                # Constant dummy candidate tensors keep state-only input shapes
+                # identical between Critic warmup, PPO Critic, and belief aux eval.
+                self._dummy_c_packed = (
+                    torch.empty((0, 6), dtype=torch.uint8, device=device),
+                    torch.empty((0,), dtype=torch.int32, device=device),
+                    torch.empty((0, 0), dtype=torch.bool, device=device),
+                    torch.empty((0,), dtype=torch.int64, device=device),
+                )
+                self._dummy_c_padded = (
+                    torch.empty((1, 0, 6), dtype=torch.uint8, device=device),
+                    torch.empty((1, 0), dtype=torch.bool, device=device),
+                )
             if config.critic_architecture == "privileged":
                 return
             self._critic_fn = torch.compile(critic_forward, **compile_kwargs)
-            # Constant dummy candidate tensors keep Critic input shapes identical
-            # between Critic warmup (no candidates) and PPO (populated candidates).
-            self._dummy_c_packed = (
-                torch.empty((0, 6), dtype=torch.uint8, device=device),
-                torch.empty((0,), dtype=torch.int32, device=device),
-                torch.empty((0, 0), dtype=torch.bool, device=device),
-                torch.empty((0,), dtype=torch.int64, device=device),
-            )
-            self._dummy_c_padded = (
-                torch.empty((1, 0, 6), dtype=torch.uint8, device=device),
-                torch.empty((1, 0), dtype=torch.bool, device=device),
-            )
         except torch.cuda.OutOfMemoryError:
             raise
         except _COMPILE_FALLBACK_ERRORS as error:
@@ -175,6 +259,7 @@ class OptimizeRuntime:
             stacklevel=3,
         )
         self._actor_train_fn = self._policy_fn = self._critic_fn = None
+        self._belief_aux_eval_fn = None
 
     @property
     def compiled(self) -> bool:
@@ -188,7 +273,12 @@ class OptimizeRuntime:
         """Snapshot calls since the start of the current Optimize iteration."""
         calls = {}
         reasons = {}
-        for kind in ("actor_train", "actor_eval", "critic_train", "critic_eval"):
+        kinds = (
+            ("actor_train", "actor_eval", "belief_aux_eval", "critic_train", "critic_eval")
+            if self.models.belief_aux is not None
+            else ("actor_train", "actor_eval", "critic_train", "critic_eval")
+        )
+        for kind in kinds:
             eager = {
                 reason: count
                 for (name, reason), count in self._execution.items()
@@ -219,7 +309,7 @@ class OptimizeRuntime:
         *args,
         critic: bool = False,
         kind: str,
-    ) -> Tensor | None:
+    ) -> Any:
         if fn is None:
             self._record_execution(kind, "compiled_function_unavailable")
             return None
@@ -338,8 +428,23 @@ class OptimizeRuntime:
                 reference = self._eval_policy_logs(
                     self.models.reference, policy.inputs, checks
                 )
+        belief_aux = self.models.belief_aux
         if self.compiled and (reference is not None or self.config.kl_coef == 0.0):
             with section("forward"):
+                if belief_aux is not None:
+                    bt = policy.belief_targets
+                    assert bt is not None
+                    extra_args = (
+                        bt.opponent_hand_counts,
+                        bt.opponent_active_mask,
+                        bt.opponent_wait_mask,
+                        bt.opponent_shape_tenpai,
+                        bt.opponent_legal_hu_ready,
+                        bt.deal_in_danger_mask,
+                        bt.tile_deal_in_danger,
+                    )
+                else:
+                    extra_args = ()
                 loss = self._try_compiled(
                     self._actor_train_fn,
                     policy.inputs,
@@ -349,6 +454,7 @@ class OptimizeRuntime:
                     policy.advantages,
                     reference,
                     self._entropy_tensor(entropy_coef),
+                    *extra_args,
                     kind="actor_train",
                 )
             if loss is not None:
@@ -362,14 +468,28 @@ class OptimizeRuntime:
             )
 
         amp = self.config.amp
+        static_tokens: Tensor | None = None
         with section("forward"):
-            logs = legal_log_probs(
-                self.models.actor,
-                policy.inputs,
-                checks=checks,
-                validate=False,
-                amp=amp,
-            )
+            if belief_aux is not None:
+                assert isinstance(self.models.actor, MahjongTransformerPolicy)
+                assert isinstance(
+                    policy.inputs, (DecisionInputsV2, PackedDecisionInputsV2)
+                )
+                logs, static_tokens = legal_log_probs_with_static_tokens(
+                    self.models.actor,
+                    policy.inputs,
+                    checks=checks,
+                    validate=False,
+                    amp=amp,
+                )
+            else:
+                logs = legal_log_probs(
+                    self.models.actor,
+                    policy.inputs,
+                    checks=checks,
+                    validate=False,
+                    amp=amp,
+                )
         if reference is None and self.config.kl_coef > 0.0:
             with section("reference"), torch.no_grad():
                 reference = legal_log_probs(
@@ -388,9 +508,31 @@ class OptimizeRuntime:
                 policy.old_logs,
                 checks=checks,
             )
-            return training.actor_loss(
+            ppo_loss = training.actor_loss(
                 ratio, policy.advantages, kl, entropy, self.config, entropy_coef
             )
+            if belief_aux is None:
+                return ppo_loss
+            assert static_tokens is not None
+            bt = policy.belief_targets
+            assert bt is not None
+            aux_loss = belief_aux_loss(
+                belief_aux,
+                static_tokens,
+                opponent_hand_counts=bt.opponent_hand_counts,
+                opponent_active_mask=bt.opponent_active_mask,
+                opponent_wait_mask=bt.opponent_wait_mask,
+                opponent_shape_tenpai=bt.opponent_shape_tenpai,
+                opponent_legal_hu_ready=bt.opponent_legal_hu_ready,
+                deal_in_danger_mask=bt.deal_in_danger_mask,
+                tile_deal_in_danger=bt.tile_deal_in_danger,
+                hand_coef=self.config.belief_aux_hand_coef,
+                tenpai_coef=self.config.belief_aux_tenpai_coef,
+                danger_coef=self.config.belief_aux_danger_coef,
+                checks=checks,
+                amp=amp,
+            )
+            return ppo_loss + aux_loss
 
     def _critic_loss(
         self,
@@ -434,6 +576,162 @@ class OptimizeRuntime:
         return legal_log_probs(
             model, inputs, checks=checks, validate=False, amp=self.config.amp
         )
+
+    def _eval_belief_aux(
+        self,
+        inputs: DecisionInputsV2 | PackedDecisionInputsV2,
+        checks: FiniteChecks,
+    ) -> BeliefAuxOutputs:
+        outputs = self._try_compiled(
+            self._belief_aux_eval_fn,
+            inputs,
+            checks,
+            critic=True,
+            kind="belief_aux_eval",
+        )
+        if outputs is not None:
+            return outputs
+        assert isinstance(self.models.actor, MahjongTransformerPolicy)
+        assert self.models.belief_aux is not None
+        static_tokens = actor_static_tokens(
+            self.models.actor, inputs, validate=False, amp=self.config.amp
+        )
+        return belief_aux_outputs(
+            self.models.belief_aux, static_tokens, checks=checks, amp=self.config.amp
+        )
+
+    @torch.no_grad()
+    def _eval_belief_aux_rollout(
+        self, batches: OptimizeBatches, *, record_baselines: bool
+    ) -> tuple[dict, dict | None]:
+        assert batches.table is not None
+        acc = BeliefAuxEvalAccumulator(
+            hand_coef=self.config.belief_aux_hand_coef,
+            tenpai_coef=self.config.belief_aux_tenpai_coef,
+            danger_coef=self.config.belief_aux_danger_coef,
+        )
+        checks = FiniteChecks()
+        for positions in batches.eval_positions:
+            inputs, idx, _ = batches.gather_inputs(positions, state_only=True)
+            targets = batches.table.gather_belief_targets(idx)
+            outputs = self._eval_belief_aux(inputs, checks)
+            acc.update(outputs, targets, record_baselines=record_baselines)
+        checks.validate()
+        return acc.losses_summary(), (
+            acc.baselines_summary() if record_baselines else None
+        )
+
+    def _shared_encoder_grad_probe(
+        self,
+        batches: OptimizeBatches,
+        targets: training.Targets,
+        entropy_coef: float,
+    ) -> dict:
+        """Measure pre-update PPO vs weighted auxiliary gradient scale on state_encoder."""
+        assert isinstance(self.models.actor, MahjongTransformerPolicy)
+        assert self.models.belief_aux is not None
+        assert batches.table is not None
+        rows = len(targets.rows)
+        sample_count = min(256, rows)
+        pos = torch.linspace(0, rows - 1, steps=sample_count, dtype=torch.float64).long()
+        inputs, idx, _ = batches.table.gather(pos)
+        bt = batches.table.gather_belief_targets(idx)
+        device = torch.device(self.config.device)
+        selected = targets.indices[pos].to(device)
+        old_logs = targets.old_logs[pos].to(device)
+        advantages = targets.advantages[pos].to(device)
+
+        encoder_params = tuple(
+            p for p in self.models.actor.state_encoder.parameters() if p.requires_grad
+        )
+
+        def flatten_grads(grads: tuple[Tensor | None, ...]) -> Tensor:
+            return torch.cat(
+                [
+                    (torch.zeros_like(p) if g is None else g).reshape(-1).double()
+                    for g, p in zip(grads, encoder_params, strict=True)
+                ]
+            )
+
+        with torch.enable_grad():
+            checks = FiniteChecks()
+            logs, static_tokens = legal_log_probs_with_static_tokens(
+                self.models.actor, inputs, checks=checks, validate=False, amp=False
+            )
+            reference = None
+            if self.config.kl_coef > 0.0:
+                with torch.no_grad():
+                    reference = legal_log_probs(
+                        self.models.reference,
+                        inputs,
+                        checks=checks,
+                        validate=False,
+                        amp=False,
+                    )
+            ratio, _, kl, entropy = training.policy_terms(
+                logs, reference, inputs.mask, selected, old_logs, checks=checks
+            )
+            ppo_loss = training.actor_loss(
+                ratio, advantages, kl, entropy, self.config, entropy_coef
+            )
+            task_losses = belief_aux_task_losses(
+                self.models.belief_aux,
+                static_tokens,
+                opponent_hand_counts=bt.opponent_hand_counts,
+                opponent_active_mask=bt.opponent_active_mask,
+                opponent_wait_mask=bt.opponent_wait_mask,
+                opponent_shape_tenpai=bt.opponent_shape_tenpai,
+                opponent_legal_hu_ready=bt.opponent_legal_hu_ready,
+                deal_in_danger_mask=bt.deal_in_danger_mask,
+                tile_deal_in_danger=bt.tile_deal_in_danger,
+                checks=checks,
+                amp=False,
+            )
+            checks.validate()
+            coefs = {
+                "hand": self.config.belief_aux_hand_coef,
+                "tenpai": self.config.belief_aux_tenpai_coef,
+                "danger": self.config.belief_aux_danger_coef,
+            }
+            active_tasks = [(name, coefs[name] * loss) for name, loss in task_losses.items()]
+            g_ppo = flatten_grads(
+                torch.autograd.grad(
+                    ppo_loss, encoder_params, retain_graph=True, allow_unused=True
+                )
+            )
+            g_aux = torch.zeros_like(g_ppo)
+            task_norms: dict[str, float] = {}
+            for i, (name, weighted_loss) in enumerate(active_tasks):
+                retain = i + 1 < len(active_tasks)
+                g_task = flatten_grads(
+                    torch.autograd.grad(
+                        weighted_loss,
+                        encoder_params,
+                        retain_graph=retain,
+                        allow_unused=True,
+                    )
+                )
+                g_aux = g_aux + g_task
+                task_norms[f"{name}_norm"] = float(g_task.norm().item())
+
+        ppo_norm = float(g_ppo.norm().item())
+        aux_norm = float(g_aux.norm().item())
+        ratio_val = aux_norm / ppo_norm if ppo_norm > 0.0 else None
+        cosine_val = (
+            float(torch.dot(g_ppo, g_aux).item() / (ppo_norm * aux_norm))
+            if ppo_norm > 0.0 and aux_norm > 0.0
+            else None
+        )
+        stats: dict[str, object] = {
+            "rows": sample_count,
+            "ppo_norm": ppo_norm,
+            "aux_norm": aux_norm,
+            "aux_to_ppo_ratio": ratio_val,
+            "ppo_aux_cosine": cosine_val,
+            **task_norms,
+        }
+        training.finite_state(stats, "shared encoder gradient probe")
+        return stats
 
     def _eval_critic_values(
         self,
@@ -589,12 +887,21 @@ class OptimizeRuntime:
 
     def _validate_models(self) -> None:
         models = self.models
-        training._validate_states(
+        states: list[tuple[object, str]] = [
             (models.actor_optimizer.state, "updated optimizer (Actor)"),
             (models.critic_optimizer.state, "updated optimizer (Critic)"),
             (models.actor.state_dict(), "updated model (Actor)"),
             (models.critic.state_dict(), "updated model (Critic)"),
-        )
+        ]
+        if models.belief_aux is not None:
+            assert models.belief_aux_optimizer is not None
+            states.append(
+                (models.belief_aux_optimizer.state, "updated optimizer (belief aux)")
+            )
+            states.append(
+                (models.belief_aux.state_dict(), "updated model (belief aux)")
+            )
+        training._validate_states(*states)
 
     def optimize(
         self,
@@ -654,8 +961,21 @@ class OptimizeRuntime:
             with section("actor_gradient_probe"):
                 probe = self._actor_gradient_probe(batches, targets, ppo_step)
 
-        actor_updates, critic_updates = [], []
+        belief_aux_oos = belief_aux_baselines = shared_encoder_grad = None
         models = self.models
+        if ppo and models.belief_aux is not None:
+            assert entropy_coef is not None
+            with section("belief_aux_oos"):
+                belief_aux_oos, belief_aux_baselines = self._eval_belief_aux_rollout(
+                    batches, record_baselines=True
+                )
+            with section("belief_aux_grad_probe"):
+                shared_encoder_grad = self._shared_encoder_grad_probe(
+                    batches, targets, entropy_coef
+                )
+
+        actor_updates, critic_updates = [], []
+        aux_grad_norms: list[Tensor] = []
         with self._learning_rates(critic_lr, actor_lr):
             for _ in range(config.epochs):
                 for positions in shuffled_minibatches(
@@ -708,15 +1028,30 @@ class OptimizeRuntime:
                             loss = self._actor_loss(
                                 batch.policy, checks, entropy_coef, actor_section
                             )
-                            norm = training.update(
-                                models.actor,
-                                models.actor_optimizer,
-                                loss,
-                                config.actor_max_grad_norm,
-                                checks=checks,
-                                section=actor_section,
-                                scaler=models.actor_scaler,
-                            )
+                            if models.belief_aux is not None:
+                                assert models.belief_aux_optimizer is not None
+                                norm, aux_norm = training.update_with_aux(
+                                    models.actor,
+                                    models.actor_optimizer,
+                                    models.belief_aux,
+                                    models.belief_aux_optimizer,
+                                    loss,
+                                    config.actor_max_grad_norm,
+                                    checks=checks,
+                                    section=actor_section,
+                                    scaler=models.actor_scaler,
+                                )
+                                aux_grad_norms.append(aux_norm)
+                            else:
+                                norm = training.update(
+                                    models.actor,
+                                    models.actor_optimizer,
+                                    loss,
+                                    config.actor_max_grad_norm,
+                                    checks=checks,
+                                    section=actor_section,
+                                    scaler=models.actor_scaler,
+                                )
                             actor_updates.append((norm, loss.detach(), size))
                     with critic_section("update"):
                         checks = FiniteChecks()
@@ -745,6 +1080,22 @@ class OptimizeRuntime:
                 out_of_sample_explained_variance=out_of_sample_ev,
                 **probe,
             )
+            if ppo and models.belief_aux is not None:
+                belief_aux_post, _ = self._eval_belief_aux_rollout(
+                    batches, record_baselines=False
+                )
+                aux_norms_list = (
+                    torch.stack(aux_grad_norms).tolist() if aux_grad_norms else []
+                )
+                aux_grad_mean, aux_grad_var = training._norm_statistics(aux_norms_list)
+                diagnostics["belief_aux"] = {
+                    "oos": belief_aux_oos,
+                    "post": belief_aux_post,
+                    "baselines": belief_aux_baselines,
+                    "grad_norm_mean": aux_grad_mean,
+                    "grad_norm_variance": aux_grad_var,
+                    "shared_encoder_grad": shared_encoder_grad,
+                }
             if config.torch_compile:
                 diagnostics["compile_execution"] = self.execution_stats()
             if config.amp:
@@ -754,6 +1105,10 @@ class OptimizeRuntime:
                 diagnostics["critic_optimizer_steps"] = training.optimizer_steps(
                     models.critic_optimizer
                 )
+                if models.belief_aux_optimizer is not None:
+                    diagnostics["belief_aux_optimizer_steps"] = (
+                        training.optimizer_steps(models.belief_aux_optimizer)
+                    )
             return training.update_summary(
                 diagnostics,
                 actor_updates,

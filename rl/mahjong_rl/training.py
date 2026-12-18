@@ -288,6 +288,53 @@ def update(
     return norm.detach()
 
 
+def update_with_aux(
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    aux_model: nn.Module,
+    aux_optimizer: torch.optim.Optimizer,
+    loss: Tensor,
+    maximum: float,
+    *,
+    checks: FiniteChecks,
+    section: _Section = nullcontext,
+    scaler: torch.amp.GradScaler | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Jointly update Actor and training-only auxiliary heads from one backward pass."""
+    with section("check"):
+        checks.add(loss, "training loss must be finite")
+        checks.validate()
+    if scaler is not None and not scaler.is_enabled():
+        scaler = None
+    try:
+        with section("backward"):
+            (loss if scaler is None else scaler.scale(loss)).backward()
+        with section("clip"):
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                scaler.unscale_(aux_optimizer)
+            norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), maximum, error_if_nonfinite=scaler is None
+            )
+            aux_norm = torch.nn.utils.clip_grad_norm_(
+                aux_model.parameters(), maximum, error_if_nonfinite=scaler is None
+            )
+        with section("step"):
+            if scaler is None:
+                optimizer.step()
+                aux_optimizer.step()
+            else:
+                scaler.step(optimizer)
+                scaler.step(aux_optimizer)
+                scaler.update()
+                norm = torch.where(torch.isfinite(norm), norm, 0.0)
+                aux_norm = torch.where(torch.isfinite(aux_norm), aux_norm, 0.0)
+    finally:
+        optimizer.zero_grad(set_to_none=True)
+        aux_optimizer.zero_grad(set_to_none=True)
+    return norm.detach(), aux_norm.detach()
+
+
 def evaluation_rows(
     values: Tensor,
     policy: PolicyBatch,

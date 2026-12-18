@@ -364,6 +364,8 @@ def train(
     models = Models.create(initial_actor, config)
     del initial_actor
     finite_state(models.critic.state_dict(), "initial Critic")
+    if models.belief_aux is not None:
+        finite_state(models.belief_aux.state_dict(), "initial belief auxiliary heads")
     streams = Streams.create(config)
     commit = {
         "kind": KIND,

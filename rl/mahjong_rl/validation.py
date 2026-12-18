@@ -76,6 +76,8 @@ def validate_compile_execution(
     kinds = ["critic_train", "critic_eval"]
     if diagnostics.get("phase", "ppo") == "ppo":
         kinds.extend(("actor_train", "actor_eval"))
+        if "belief_aux_eval" in report["calls"]:
+            kinds.append("belief_aux_eval")
     for kind in kinds:
         eager = architecture == "privileged" and kind.startswith("critic")
         expected, unexpected = ("eager", "compiled") if eager else ("compiled", "eager")

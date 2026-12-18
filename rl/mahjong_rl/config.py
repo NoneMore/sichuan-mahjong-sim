@@ -178,6 +178,10 @@ class TrainSettings:
     actor_suit_augmentation: bool | None = None
     critic_suit_augmentation: bool | None = None
     collect_belief_targets: bool = False
+    belief_aux_hand_coef: float = 0.0
+    belief_aux_tenpai_coef: float = 0.0
+    belief_aux_danger_coef: float = 0.0
+    belief_aux_optimizer: AdamWConfig | None = None
     reward_mode: Literal["terminal", "immediate"] = "terminal"
     opponent_sampling: Literal["uniform", "pfsp"] = "uniform"
     pfsp_power: float = 2.0
@@ -255,8 +259,21 @@ class TrainSettings:
             "kl_coef",
             "entropy_coef",
             "huber_delta",
+            "belief_aux_hand_coef",
+            "belief_aux_tenpai_coef",
+            "belief_aux_danger_coef",
         ):
             object.__setattr__(self, name, number(getattr(self, name), name))
+        if (
+            self.belief_aux_hand_coef < 0
+            or self.belief_aux_tenpai_coef < 0
+            or self.belief_aux_danger_coef < 0
+        ):
+            raise ValueError("belief auxiliary loss coefficients must be nonnegative")
+        if self.belief_aux_optimizer is not None and not isinstance(
+            self.belief_aux_optimizer, AdamWConfig
+        ):
+            raise TypeError("belief_aux_optimizer must be an AdamWConfig or None")
         if not 0 <= self.gae_lambda <= 1 or not 0 < self.clip_epsilon < 1:
             raise ValueError("gae_lambda must be in [0, 1] and clip_epsilon in (0, 1)")
         if self.kl_coef < 0 or self.entropy_coef < 0:
@@ -321,12 +338,26 @@ class TrainSettings:
             raise ValueError("pfsp_ema_decay must be in (0, 1)")
         if self.history_retention not in ("fifo", "anchor_fifo"):
             raise ValueError("history_retention must be 'fifo' or 'anchor_fifo'")
+        if self.belief_aux_enabled:
+            object.__setattr__(self, "collect_belief_targets", True)
+            if self.belief_aux_optimizer is None:
+                object.__setattr__(self, "belief_aux_optimizer", AdamWConfig(lr=1e-3))
         if (
             self.amp or self.cuda_graphs or self.torch_compile
         ) and not self.device.startswith("cuda:"):
             raise ValueError("amp, cuda_graphs, and torch_compile require CUDA")
         for name in ("actor_optimizer", "critic_optimizer"):
             self.resolved_optimizer(name)
+        if self.belief_aux_optimizer is not None:
+            self.resolved_optimizer("belief_aux_optimizer")
+
+    @property
+    def belief_aux_enabled(self) -> bool:
+        return (
+            self.belief_aux_hand_coef > 0.0
+            or self.belief_aux_tenpai_coef > 0.0
+            or self.belief_aux_danger_coef > 0.0
+        )
 
     def resolved_optimizer(self, name: str) -> AdamWConfig:
         return getattr(self, name).resolve(self.device)
@@ -337,8 +368,12 @@ class TrainSettings:
         if not isinstance(values, dict):
             raise TypeError("configuration must be a JSON object")
         values = dict(values)
-        for name, lr in (("actor_optimizer", 1e-4), ("critic_optimizer", 3e-4)):
-            if name in values:
+        for name, lr in (
+            ("actor_optimizer", 1e-4),
+            ("critic_optimizer", 3e-4),
+            ("belief_aux_optimizer", 1e-3),
+        ):
+            if name in values and values[name] is not None:
                 settings = values[name]
                 if not isinstance(settings, dict):
                     raise ValueError(f"{name} must be an object")
@@ -368,6 +403,22 @@ class TrainSettings:
                 del result["critic_suit_augmentation"]
         if not result["collect_belief_targets"]:
             del result["collect_belief_targets"]
+        if self.belief_aux_enabled:
+            result["belief_aux_optimizer"] = asdict(
+                self.resolved_optimizer("belief_aux_optimizer")
+            )
+            for name in (
+                "belief_aux_hand_coef",
+                "belief_aux_tenpai_coef",
+                "belief_aux_danger_coef",
+            ):
+                if result[name] == 0.0:
+                    del result[name]
+        else:
+            del result["belief_aux_hand_coef"]
+            del result["belief_aux_tenpai_coef"]
+            del result["belief_aux_danger_coef"]
+            del result["belief_aux_optimizer"]
         for name, default in (
             ("reward_mode", "terminal"),
             ("history_retention", "fifo"),

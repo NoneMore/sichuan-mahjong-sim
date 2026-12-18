@@ -45,6 +45,7 @@ from mahjong_eval.records import hash_source_directory, load_checkpoint_with_ide
 from torch import nn
 
 from .asymmetric import PrivilegedCritic
+from .belief_aux import ActorBeliefAuxHeads
 from .config import U64_MAX, TrainConfig, allocate_games, integer
 from .history import read_committed_entries, read_iteration_games
 from .model import (
@@ -216,15 +217,38 @@ class Models:
     critic_optimizer: torch.optim.AdamW
     actor_scaler: torch.amp.GradScaler
     critic_scaler: torch.amp.GradScaler
+    belief_aux: ActorBeliefAuxHeads | None = None
+    belief_aux_optimizer: torch.optim.AdamW | None = None
 
     @classmethod
     def create(cls, actor: PolicyModel, config: TrainConfig) -> Models:
         actor = _normalize_actor_for_rl(actor)
+        belief_aux: ActorBeliefAuxHeads | None = None
+        belief_aux_optimizer: torch.optim.AdamW | None = None
         with torch.random.fork_rng(devices=[]), torch.device("cpu"):
             torch.random.default_generator.manual_seed(config.run_seed)
             critic = build_critic(actor, config).to(config.device)
+            if config.belief_aux_enabled:
+                if not isinstance(actor, MahjongTransformerPolicy):
+                    raise ValueError(
+                        "belief auxiliary heads require an Encoding v2 Transformer actor"
+                    )
+                torch.random.default_generator.manual_seed(
+                    (config.run_seed ^ 0x517CC1B727220A95) & U64_MAX
+                )
+                belief_aux = ActorBeliefAuxHeads(
+                    actor.config,
+                    hand=config.belief_aux_hand_coef > 0.0,
+                    tenpai=config.belief_aux_tenpai_coef > 0.0,
+                    danger=config.belief_aux_danger_coef > 0.0,
+                ).to(config.device)
         actor.to(config.device).eval().requires_grad_(True)
         critic.eval().requires_grad_(True)
+        if belief_aux is not None:
+            belief_aux.eval().requires_grad_(True)
+            belief_aux_optimizer = make_optimizer(
+                belief_aux, config.resolved_optimizer("belief_aux_optimizer")
+            )
         reference = frozen(actor)
         return cls(
             actor,
@@ -234,18 +258,26 @@ class Models:
             make_optimizer(critic, config.resolved_optimizer("critic_optimizer")),
             make_grad_scaler(config.amp),
             make_grad_scaler(config.amp),
+            belief_aux,
+            belief_aux_optimizer,
         )
 
     def capture(self, commit: dict) -> None:
-        commit["models"] = {
+        models = {
             "actor": self.actor.state_dict(),
             "critic": self.critic.state_dict(),
             "reference": self.reference.state_dict(),
         }
-        commit["optimizers"] = {
+        optimizers = {
             "actor": self.actor_optimizer.state_dict(),
             "critic": self.critic_optimizer.state_dict(),
         }
+        if self.belief_aux is not None:
+            assert self.belief_aux_optimizer is not None
+            models["belief_aux"] = self.belief_aux.state_dict()
+            optimizers["belief_aux"] = self.belief_aux_optimizer.state_dict()
+        commit["models"] = models
+        commit["optimizers"] = optimizers
         if self.actor_scaler.is_enabled():
             commit["grad_scalers"] = {
                 "actor": scaler_state(self.actor_scaler),
@@ -257,20 +289,34 @@ class Models:
         actor = build_actor(commit)
         models = cls.create(actor, config)
         states = commit["models"]
-        require_keys(states, {"actor", "critic", "reference"}, "models")
+        expected_models = {"actor", "critic", "reference"}
+        expected_optimizers = {"actor", "critic"}
+        if config.belief_aux_enabled:
+            expected_models.add("belief_aux")
+            expected_optimizers.add("belief_aux")
+        require_keys(states, expected_models, "models")
         load_model_state(models.critic, states["critic"], "Critic")
         load_model_state(models.reference, states["reference"], "reference")
+        if config.belief_aux_enabled:
+            assert models.belief_aux is not None
+            load_model_state(
+                models.belief_aux, states["belief_aux"], "belief auxiliary heads"
+            )
         optimizers = commit["optimizers"]
-        require_keys(optimizers, {"actor", "critic"}, "optimizers")
+        require_keys(optimizers, expected_optimizers, "optimizers")
         if config.amp:
             scalers = commit["grad_scalers"]
             require_keys(scalers, {"actor", "critic"}, "grad_scalers")
             restore_scaler(models.actor_scaler, scalers["actor"])
             restore_scaler(models.critic_scaler, scalers["critic"])
-        for name, optimizer, counter in (
+        opt_specs: list[tuple[str, torch.optim.AdamW, str]] = [
             ("actor", models.actor_optimizer, "ppo"),
             ("critic", models.critic_optimizer, "version"),
-        ):
+        ]
+        if config.belief_aux_enabled:
+            assert models.belief_aux_optimizer is not None
+            opt_specs.append(("belief_aux", models.belief_aux_optimizer, "ppo"))
+        for name, optimizer, counter in opt_specs:
             attempted = commit["progress"][counter] > 0
             validate_optimizer(
                 optimizer,
@@ -408,6 +454,8 @@ def validate_encoding_config(
                 "suit_augmentation, actor_suit_augmentation, and "
                 "critic_suit_augmentation require Encoding v2"
             )
+        if config.belief_aux_enabled:
+            raise ValueError("belief auxiliary losses require Encoding v2")
         if config.collect_belief_targets:
             raise ValueError("collect_belief_targets requires Encoding v2")
         if config.reward_mode == "immediate":
