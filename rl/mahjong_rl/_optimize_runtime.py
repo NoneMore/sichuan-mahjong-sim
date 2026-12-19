@@ -1123,10 +1123,12 @@ class OptimizeRuntime:
                 belief_aux_oos, belief_aux_baselines = self._eval_belief_aux_rollout(
                     batches, record_baselines=True
                 )
-            with section("belief_aux_grad_probe"):
-                shared_encoder_grad = self._shared_encoder_grad_probe(
-                    batches, targets, entropy_coef
-                )
+            # Match scheduled Actor probes; interval zero retains legacy B diagnostics.
+            if not interval or (ppo_step is not None and (ppo_step + 1) % interval == 0):
+                with section("belief_aux_grad_probe"):
+                    shared_encoder_grad = self._shared_encoder_grad_probe(
+                        batches, targets, entropy_coef
+                    )
 
         actor_updates, critic_updates = [], []
         aux_grad_norms: list[Tensor] = []
