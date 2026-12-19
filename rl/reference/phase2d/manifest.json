@@ -1,0 +1,290 @@
+{
+    "algorithm_revision": "360c553217cac9f96c325cc5b3db7febd4d13610",
+    "native_revision": "6f67c033e84b84210f552cd0fb70a85dc1fcff47",
+    "wheel_sha256": "4b3b85f3b32f220de25c80018bcd8acee550a1119296d12d8d227c034c4ce43e",
+    "models": {
+        "p0": "0ca583579e0169197ddda2e6749811bb1a7a5cf23001b7817311406442084d01",
+        "v1-p704": "3f35a714d3424f873c970b76e5a53931f4297f82f15f2b7d48393f6f876f151c"
+    },
+    "train": [
+        135168,
+        169041,
+        "5a3d97852ab6fa68271bcb6946cd9db523cb811054abb8aac7b836d0ab9dfce9"
+    ],
+    "validation": [
+        1024,
+        10983,
+        "4597545a8865b5bbf6fddaaa93d835ce74ad590c04568ed53c2b6ba73836b012"
+    ],
+    "stages": [
+        48,
+        128,
+        256
+    ],
+    "arena": "validation 2v2 batch=64 concurrency=128; equal opponent weights; direct vs new Control at 256",
+    "estimand": "per-deal product signs / 4; mean +/- 1.96 sample SE; exploratory only",
+    "time": "last commit <= Control sum iteration_seconds including warmup, capped at 256; cold cache per arm; repeat panel",
+    "screen": "rank combinations with positive panel delta at both budgets and positive direct mean by smaller panel delta; no winner claim",
+    "environment": {
+        "source": {
+            "rl": "c142e68ed0ee6f953c7634f5f02938521e3e0cb18019afeb05d53a6bbfa06ce2",
+            "bc": "70dc7a92ef9b15ae24f665656a7c6f73b4b40cdbcd291163f732acaaec5a6d26",
+            "eval": "e77c3ce090d20601f628eec64dc95ad73b182711f27f73ac3c337551607d50b3",
+            "native": {
+                "format": "mahjong-eval-compiled-source-v1",
+                "scheme": "sha256-paths-bytes-v1:crates/python+src+crates/neural",
+                "scope": [
+                    "crates/python",
+                    "src",
+                    "crates/neural"
+                ],
+                "sha256": "a80c901ed581278643ee65db15413f94985c225b32612d9179aa2ab55dc9f32f"
+            }
+        },
+        "dependencies": {
+            "python": "3.13.18",
+            "torch": "2.14.1+cu130",
+            "numpy": "2.4.6",
+            "cuda_build": "13.0",
+            "mahjong-rl": "0.1.0",
+            "mahjong-bc": "0.1.0",
+            "mahjong-eval": "0.1.0"
+        },
+        "runtime": {
+            "device": "cuda:0",
+            "default_dtype": "torch.float32",
+            "cuda": {
+                "device_name": "Tesla T4",
+                "capability": [
+                    7,
+                    5
+                ]
+            }
+        }
+    },
+    "base": {
+        "actor_gradient_probe_interval": 16,
+        "actor_lr_schedule": {
+            "end_factor": 0.2,
+            "horizon": 256,
+            "kind": "cosine"
+        },
+        "actor_max_grad_norm": 0.5,
+        "actor_optimizer": {
+            "amsgrad": false,
+            "betas": [
+                0.9,
+                0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 1.2e-05,
+            "maximize": false,
+            "weight_decay": 0.01
+        },
+        "amp": true,
+        "batch_size": 128,
+        "candidate_batch_capacity": null,
+        "clip_epsilon": 0.2,
+        "concurrent_games": 128,
+        "critic_architecture": "full",
+        "critic_d_model": 64,
+        "critic_ffn_hidden": 128,
+        "critic_heads": 4,
+        "critic_layers": 2,
+        "critic_lr_schedule": {
+            "end_factor": 1.0,
+            "horizon": null,
+            "kind": "constant"
+        },
+        "critic_max_grad_norm": 0.5,
+        "critic_optimizer": {
+            "amsgrad": false,
+            "betas": [
+                0.9,
+                0.999
+            ],
+            "differentiable": false,
+            "eps": 1e-08,
+            "foreach": false,
+            "fused": true,
+            "lr": 0.0001,
+            "maximize": false,
+            "weight_decay": 0.05
+        },
+        "cuda_graphs": true,
+        "decision_limit": 10000,
+        "device": "cuda:0",
+        "entropy_coef": 0.0005,
+        "entropy_schedule": {
+            "end_factor": 0.0,
+            "horizon": 96,
+            "kind": "linear"
+        },
+        "epochs": 2,
+        "frozen_opponents": [
+            "models/v1-p704.pt"
+        ],
+        "gae_lambda": 0.95,
+        "games_per_iteration": 512,
+        "history_batch_capacity": null,
+        "history_capacity": 12,
+        "huber_delta": 1.0,
+        "kl_coef": 0.0,
+        "length_bucketing": true,
+        "max_history_len": null,
+        "minibatch_size": 1024,
+        "mode_weights": [
+            55.0,
+            35.0,
+            10.0
+        ],
+        "packed_attention": true,
+        "ppo_iterations": 256,
+        "publication_interval": 4,
+        "run_seed": 7,
+        "teacher_cache_bytes": 27787264,
+        "torch_compile": true,
+        "train_seed_start": 0,
+        "warmup_iterations": 8
+    },
+    "arms": {
+        "Control": {
+            "overrides": {},
+            "sha256": "417b2c597d5eb35ff0fcef23536ddb0849461e684242f61b996047d5383c2519"
+        },
+        "A": {
+            "overrides": {
+                "critic_suit_augmentation": true
+            },
+            "sha256": "734fabd0dd5239063bab62002a109eaa2d02cd4150507a76c2a13d35347d2373"
+        },
+        "B": {
+            "overrides": {
+                "collect_belief_targets": true,
+                "belief_aux_hand_coef": 0.05,
+                "belief_aux_tenpai_coef": 0.1,
+                "belief_aux_danger_coef": 0.1,
+                "belief_aux_optimizer": {
+                    "lr": 0.001,
+                    "betas": [
+                        0.9,
+                        0.999
+                    ],
+                    "eps": 1e-08,
+                    "weight_decay": 0.01,
+                    "amsgrad": false,
+                    "foreach": false,
+                    "fused": true,
+                    "differentiable": false,
+                    "maximize": false
+                }
+            },
+            "sha256": "3d71e5acaa2d2b8a4f63a4191f5e7365375860f46cbafd3dedd8b3bb5d340a1a"
+        },
+        "C": {
+            "overrides": {
+                "critic_value_head": "hl_gauss",
+                "critic_hl_gauss_bins": 51,
+                "critic_hl_gauss_v_min": -2.0,
+                "critic_hl_gauss_v_max": 2.0,
+                "critic_hl_gauss_sigma": 0.058823529411764705
+            },
+            "sha256": "8c785144e1f0b320e8f3ef7e63f6e79a6cc7df20bfb1d4e94fbe3b224670af93"
+        },
+        "AB": {
+            "overrides": {
+                "critic_suit_augmentation": true,
+                "collect_belief_targets": true,
+                "belief_aux_hand_coef": 0.05,
+                "belief_aux_tenpai_coef": 0.1,
+                "belief_aux_danger_coef": 0.1,
+                "belief_aux_optimizer": {
+                    "lr": 0.001,
+                    "betas": [
+                        0.9,
+                        0.999
+                    ],
+                    "eps": 1e-08,
+                    "weight_decay": 0.01,
+                    "amsgrad": false,
+                    "foreach": false,
+                    "fused": true,
+                    "differentiable": false,
+                    "maximize": false
+                }
+            },
+            "sha256": "8cbc1eccaa6b6620504c4fa64d8304a4addae434e5260cb6636e809cc3c03ae5"
+        },
+        "AC": {
+            "overrides": {
+                "critic_value_head": "hl_gauss",
+                "critic_hl_gauss_bins": 51,
+                "critic_hl_gauss_v_min": -2.0,
+                "critic_hl_gauss_v_max": 2.0,
+                "critic_hl_gauss_sigma": 0.058823529411764705,
+                "critic_suit_augmentation": true
+            },
+            "sha256": "d726da945da427659e5cf150dd53324cf89ff767fc61bbc0244ac6673d906dfd"
+        },
+        "BC": {
+            "overrides": {
+                "critic_value_head": "hl_gauss",
+                "critic_hl_gauss_bins": 51,
+                "critic_hl_gauss_v_min": -2.0,
+                "critic_hl_gauss_v_max": 2.0,
+                "critic_hl_gauss_sigma": 0.058823529411764705,
+                "collect_belief_targets": true,
+                "belief_aux_hand_coef": 0.05,
+                "belief_aux_tenpai_coef": 0.1,
+                "belief_aux_danger_coef": 0.1,
+                "belief_aux_optimizer": {
+                    "lr": 0.001,
+                    "betas": [
+                        0.9,
+                        0.999
+                    ],
+                    "eps": 1e-08,
+                    "weight_decay": 0.01,
+                    "amsgrad": false,
+                    "foreach": false,
+                    "fused": true,
+                    "differentiable": false,
+                    "maximize": false
+                }
+            },
+            "sha256": "18364372ecfb7a6a7acf42ca8bda81b6396b659cd37a0af5e1fdb6559d2023ea"
+        },
+        "ABC": {
+            "overrides": {
+                "critic_value_head": "hl_gauss",
+                "critic_hl_gauss_bins": 51,
+                "critic_hl_gauss_v_min": -2.0,
+                "critic_hl_gauss_v_max": 2.0,
+                "critic_hl_gauss_sigma": 0.058823529411764705,
+                "critic_suit_augmentation": true,
+                "collect_belief_targets": true,
+                "belief_aux_hand_coef": 0.05,
+                "belief_aux_tenpai_coef": 0.1,
+                "belief_aux_danger_coef": 0.1,
+                "belief_aux_optimizer": {
+                    "lr": 0.001,
+                    "betas": [
+                        0.9,
+                        0.999
+                    ],
+                    "eps": 1e-08,
+                    "weight_decay": 0.01,
+                    "amsgrad": false,
+                    "foreach": false,
+                    "fused": true,
+                    "differentiable": false,
+                    "maximize": false
+                }
+            },
+            "sha256": "f0a4b986b98752a10b1aad7135513361eff4e75f7306ec12d3ac20906b92ec0d"
+        }
+    }
+}
