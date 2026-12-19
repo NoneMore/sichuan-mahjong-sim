@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -78,7 +77,12 @@ def train(name):
         if version != len(times) + 1:
             raise RuntimeError('clock discontinuity')
         diag = report['last_diagnostics']
-        validate_compile_execution(diag, 'full', require_stack=True)
+        # Oversize rollout batches legitimately bypass the fixed graph buckets.
+        # Require active replay and full compiled optimization, and retain counts.
+        execution = validate_compile_execution(diag, 'full')
+        eligible = sum(m['eligible'] for m in diag['mode_counts'].values())
+        if not execution['packed_attention'] or not 0 < execution['learner_graph_rows'] <= eligible:
+            raise RuntimeError('packed attention or learner graph replay inactive')
         record = {**p, 'seconds': seconds, 'diagnostics': diag}
         save(out / f'iter-{version:03}.json', record)
         # A two-slot journal protects the timed commit even if interrupted
