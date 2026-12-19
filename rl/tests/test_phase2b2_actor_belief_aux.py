@@ -566,9 +566,13 @@ def test_train_resume_export_isolation_and_integrity(tmp_path: Path):
     full_dir = tmp_path / "full"
     split_dir = tmp_path / "split"
     res_full = run.train(None, full_dir, model_config=SMALL_V2, config=cfg)
-    res_part = run.train(None, split_dir, model_config=SMALL_V2, config=cfg, iteration_limit=2)
+    # Scheduling diagnostics must leave the joint optimization unchanged.
+    periodic = cfg.__class__.from_dict({**cfg.to_dict(), "actor_gradient_probe_interval": 2})
+    res_part = run.train(None, split_dir, model_config=SMALL_V2, config=periodic, iteration_limit=2)
+    assert res_part["last_diagnostics"]["belief_aux"]["shared_encoder_grad"] is None
     assert res_part["progress"]["warmup"] == 1 and res_part["progress"]["ppo"] == 1
     res_resumed = run.resume(split_dir)
+    assert res_resumed["last_diagnostics"]["belief_aux"]["shared_encoder_grad"] is not None
 
     assert res_full["progress"]["ppo"] == 2
     assert res_resumed["progress"]["ppo"] == 2
