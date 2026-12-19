@@ -89,6 +89,11 @@ Pass a JSON object to `train --config FILE`. See [TrainSettings and validators](
   `distributional_critic`, and keeps exported policies pure; see
   [Phase 2C validation](../docs/phase2c-distributional-critic.md).
 
+When `actor_gradient_probe_interval` is positive the auxiliary shared-encoder
+probe runs on the same PPO steps; zero preserves its historical every-step
+behavior. See [Phase 2D factorial Validation](../docs/phase2d-factorial-validation.md)
+for the frozen design, paired results and evidence.
+
 ## Recovery and diagnostics
 
 `rl_last.pt` is the sole RL recovery commit (Schema v2). It stores models,
