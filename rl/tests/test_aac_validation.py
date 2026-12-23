@@ -283,6 +283,11 @@ def test_stack_requires_observed_evaluation_and_warmup_paths():
     diagnostics["phase"] = "ppo"
     with pytest.raises(RuntimeError, match="actor_eval"):
         validate_compile_execution(diagnostics, "full")
+    diagnostics["reference_kl"] = None
+    validate_compile_execution(diagnostics, "full")
+    calls["actor_eval"]["eager"] = 1
+    with pytest.raises(RuntimeError, match="actor_eval"):
+        validate_compile_execution(diagnostics, "full")
     diagnostics["phase"] = "warmup"
     calls["critic_eval"]["eager"] = 1
     with pytest.raises(RuntimeError, match="critic_eval"):

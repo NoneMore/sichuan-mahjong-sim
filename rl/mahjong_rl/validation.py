@@ -80,7 +80,9 @@ def validate_compile_execution(
         eager = architecture == "privileged" and kind.startswith("critic")
         expected, unexpected = ("eager", "compiled") if eager else ("compiled", "eager")
         counts = report["calls"][kind]
-        if not counts[expected] or counts[unexpected]:
+        # Skipped PPO evaluation can still run the reference policy for training.
+        optional = kind == "actor_eval" and diagnostics.get("reference_kl", 0) is None
+        if counts[unexpected] or (not optional and not counts[expected]):
             raise RuntimeError(
                 f"{kind} did not stay on the {expected} path: "
                 f"{counts}, {report['eager_reasons'].get(kind)}"

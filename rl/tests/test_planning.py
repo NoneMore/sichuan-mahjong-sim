@@ -28,6 +28,7 @@ from mahjong_rl.planning import (
         ("minibatch_size", 2.5),
         ("history_capacity", 0),
         ("publication_interval", 0),
+        ("eval_interval", 0),
         ("device", "mps"),
         ("rollout_cuda_graphs", "false"),
         ("optimize_cuda", "auto"),

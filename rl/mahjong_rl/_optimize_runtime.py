@@ -576,7 +576,7 @@ class OptimizeRuntime:
             metrics.append(values.double())
         checks.validate()
         return training.evaluation_summary(
-            torch.cat(metrics, dim=-1).cpu(), batches.eval_mc
+            torch.cat(metrics, dim=-1).cpu(), batches.mc.index_select(0, batches.eval_order)
         )
 
     def _validate_models(self) -> None:
@@ -596,6 +596,7 @@ class OptimizeRuntime:
         profiler: IterationProfile | None = None,
         *,
         ppo_step: int | None,
+        evaluate: bool = True,
     ) -> dict:
         section = profiler.optimize_section if profiler is not None else nullcontext
         actor_section = (
@@ -708,7 +709,11 @@ class OptimizeRuntime:
         with section("validate_iteration"):
             self._validate_models()
         with section("evaluate_rollout"):
-            diagnostics = self._evaluate(batches)
+            diagnostics = (
+                self._evaluate(batches)
+                if evaluate
+                else training.evaluation_summary(None, targets.mc)
+            )
             diagnostics.update(
                 actor_lr=actor_lr,
                 critic_lr=critic_lr,

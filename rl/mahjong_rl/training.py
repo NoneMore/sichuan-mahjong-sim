@@ -288,19 +288,16 @@ def explained_variance(values: Tensor, mc: Tensor) -> float | None:
     )
 
 
-def evaluation_summary(metrics: Tensor, mc: Tensor) -> dict:
-    ppo = metrics.ndim == 2
-    values = metrics[0] if ppo else metrics
-    ev = explained_variance(values, mc)
-    policy_metrics = metrics[1:].mean(dim=1).tolist() if ppo else [None] * 4
-    diagnostics = dict(
-        zip(
-            ("reference_kl", "entropy", "clipping_fraction", "approx_old_new_kl"),
-            policy_metrics,
-            strict=True,
-        )
-    )
-    diagnostics["explained_variance"] = ev
+def evaluation_summary(metrics: Tensor | None, mc: Tensor) -> dict:
+    policy_fields = ("reference_kl", "entropy", "clipping_fraction", "approx_old_new_kl")
+    diagnostics = dict.fromkeys((*policy_fields, "explained_variance"))
+    if metrics is None:
+        return diagnostics
+    if metrics.ndim == 2:
+        policy_means = metrics[1:].mean(dim=1).tolist()
+        diagnostics.update(zip(policy_fields, policy_means, strict=True))
+        metrics = metrics[0]
+    diagnostics["explained_variance"] = explained_variance(metrics, mc)
     return diagnostics
 
 

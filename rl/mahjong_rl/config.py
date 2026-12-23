@@ -155,6 +155,7 @@ class TrainSettings:
     actor_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     critic_lr_schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     actor_gradient_probe_interval: int = 0
+    eval_interval: int = 1
     actor_max_grad_norm: float = 0.5
     critic_max_grad_norm: float = 0.5
     gae_lambda: float = 0.95
@@ -193,6 +194,7 @@ class TrainSettings:
             "minibatch_size",
             "history_capacity",
             "publication_interval",
+            "eval_interval",
             "critic_d_model",
             "critic_layers",
             "critic_heads",
@@ -313,6 +315,9 @@ class TrainSettings:
         for name in ("actor_optimizer", "critic_optimizer"):
             result[name] = asdict(self.resolved_optimizer(name))
         result["frozen_opponents"] = list(self.frozen_opponents)
+        # Recovery and frozen manifests compare resolved configs exactly.
+        if self.eval_interval == 1:
+            del result["eval_interval"]
         return result
 
     def with_overrides(self, patch: dict) -> Self:

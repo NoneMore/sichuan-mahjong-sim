@@ -45,6 +45,9 @@ Pass a JSON object to `train --config FILE`. See [TrainSettings and validators](
 - `kl_coef=0` removes the reference penalty, not the `reference_kl` diagnostic.
   This changes the objective. With AMP, check optimizer step counts for
   overflow skips; a nonfinite forward term aborts before backward.
+- `eval_interval` (default `1`) runs post-update evaluation every N iterations
+  within each phase and on its final iteration. Skipped post-update metrics
+  are `null`; `out_of_sample_explained_variance` is computed every iteration.
 - For v2 CUDA, `length_bucketing` groups similar histories, `cuda_graphs`
   accelerates rollout, and `packed_attention` permits variable-length execution
   when supported. `torch_compile` targets Optimize, not rollout.

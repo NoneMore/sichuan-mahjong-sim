@@ -105,7 +105,7 @@ class OptimizeBatches:
 
     def bind_targets(self, targets: Targets) -> None:
         """Attach fixed training targets after the pre-update value pass."""
-        self.eval_mc = targets.mc.index_select(0, self.eval_order)
+        self.mc = targets.mc
 
         def store(tensor: Tensor) -> Tensor:
             return tensor.to(self._device, non_blocking=True) if self.table else tensor

@@ -184,6 +184,10 @@ def _run_iterations(
             iteration_limit is None or completed < iteration_limit
         ):
             ordinal = progress["version"] + 1
+            phase_iteration = progress[phase] + 1
+            phase_total = (
+                config.warmup_iterations if phase == "warmup" else config.ppo_iterations
+            )
             measured = profiler.select(completed + 1) if profiler is not None else None
             stage = measured.stage if measured is not None else nullcontext
             if device.type == "cuda":
@@ -237,6 +241,10 @@ def _run_iterations(
                         streams.shuffle,
                         profiler=measured,
                         ppo_step=progress["ppo"] if phase == "ppo" else None,
+                        evaluate=(
+                            phase_iteration % config.eval_interval == 0
+                            or phase_iteration == phase_total
+                        ),
                     )
                 optimize_seconds = perf_counter() - optimize_start
                 if config.torch_compile and learner_graph is not None:
@@ -244,7 +252,7 @@ def _run_iterations(
 
                 progress = {
                     **progress,
-                    phase: progress[phase] + 1,
+                    phase: phase_iteration,
                     "phase": phase,
                     "version": ordinal,
                     "seed_cursor": seed_cursor,
