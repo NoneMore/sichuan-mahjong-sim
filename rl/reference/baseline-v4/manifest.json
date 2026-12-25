@@ -1,0 +1,630 @@
+{
+  "baseline": "rl-baseline-v4",
+  "confirmed_by": "Colab T4 Wide128 Long-Horizon High-Throughput PPO Confirmation (2026-12-25)",
+  "evaluated_project_revision": "b0d06890e3c7a63ec6cf8587218aa308e95d402a",
+  "checkpoints": {
+    "local_bundle": "artifacts/rl-baseline-v4",
+    "format_version": 3,
+    "encoding_version": 2,
+    "model_format_version": 3,
+    "model_config": {
+      "architecture": "mahjong-transformer",
+      "encoding_version": 2,
+      "d_model": 128,
+      "layers": 6,
+      "heads": 4,
+      "ffn_hidden": 384,
+      "decoder_layers": 1,
+      "dropout": 0.0,
+      "norm_eps": 1e-06
+    },
+    "models": {
+      "p0": {
+        "file": "models/p0.pt",
+        "sha256": "d052483fef20f9a50cd322e1f97333a2fd006ba66ceeb561a20b84503b9706c4",
+        "bytes": 6927421,
+        "role": "policy",
+        "training_seed": null,
+        "train_seed_start": null,
+        "ppo_iterations": null,
+        "run_id": "b10ed73cc46d4d948b008be7f894fef5",
+        "source_recovery_sha256": null
+      },
+      "seed-7": {
+        "file": "models/seed-7.pt",
+        "sha256": "e798910b5f4b29d4e89753fd0244132310a758e9ea5c892c7de6d9f70935efff",
+        "bytes": 6925181,
+        "role": "policy",
+        "training_seed": 7,
+        "train_seed_start": 50000000,
+        "seed_cursor_end": 50660196,
+        "ppo_iterations": 1024,
+        "run_id": "c2594da1372c4fa88356a632f3dac388",
+        "source_recovery_sha256": "298c5740be957da906efe60a753cb5f3235e6e8ad400575bcd83f34790e420ee"
+      },
+      "seed-17": {
+        "file": "models/seed-17.pt",
+        "sha256": "49a90bbaa43d0c7fabcaee5c6c0f9bce504cc6d11bd4b124b99363d2c2ccdd4b",
+        "bytes": 6925181,
+        "role": "policy",
+        "training_seed": 17,
+        "train_seed_start": 51000000,
+        "seed_cursor_end": 51660458,
+        "ppo_iterations": 1024,
+        "run_id": "a282ca9814a946c78533397a2074be67",
+        "source_recovery_sha256": "cd7020986e92bf2d1c5503070c2c4e2aa80c3da4be89c0806ba43781436bf207"
+      },
+      "seed-29": {
+        "file": "models/seed-29.pt",
+        "sha256": "5493af960957a98e6e35282213ada5fedf8f0c8fa03d3dd2c57d980a81590011",
+        "bytes": 6925181,
+        "role": "policy",
+        "training_seed": 29,
+        "train_seed_start": 52000000,
+        "seed_cursor_end": 52660681,
+        "ppo_iterations": 1024,
+        "run_id": "959c754853d0437385780d14368ef9e8",
+        "source_recovery_sha256": "b32dd3a3cfb1b70e2ba2367e050cf73523a27ad968159f64c8420800161d11e1"
+      }
+    },
+    "frozen_opponent": {
+      "file": "models/p0.pt",
+      "sha256": "d052483fef20f9a50cd322e1f97333a2fd006ba66ceeb561a20b84503b9706c4",
+      "bytes": 6927421,
+      "role": "policy",
+      "notes": "Wide128 distilled p0 used as CUDA-graphed v2 frozen anchor opponent."
+    }
+  },
+  "training": {
+    "initial_model": "p0",
+    "initial_model_provenance": "artifacts/model-scaling-seed7-20261220/distill/wide128_l6/wide128_l6_p0_best.pt (100k-game distillation from v1-p704)",
+    "frozen_opponent": "p0",
+    "runtime_bundle": "prebuilt-b0d06890e3c7",
+    "hardware": "Google Colab Tesla T4 (x86_64 Linux, 15360 MiB, driver 580.82.07)",
+    "config": {
+      "actor_gradient_probe_interval": 0,
+      "actor_lr_schedule": {
+        "end_factor": 0.2,
+        "horizon": 1024,
+        "kind": "cosine"
+      },
+      "actor_max_grad_norm": 0.5,
+      "actor_optimizer": {
+        "fused": true,
+        "lr": 2e-05,
+        "weight_decay": 0.01
+      },
+      "amp": true,
+      "batch_size": 128,
+      "clip_epsilon": 0.2,
+      "concurrent_games": 128,
+      "critic_architecture": "full",
+      "critic_lr_schedule": {
+        "end_factor": 1.0,
+        "horizon": null,
+        "kind": "constant"
+      },
+      "critic_max_grad_norm": 0.5,
+      "critic_optimizer": {
+        "fused": true,
+        "lr": 0.00018,
+        "weight_decay": 0.05
+      },
+      "cuda_graphs": true,
+      "decision_limit": 10000,
+      "device": "cuda:0",
+      "entropy_coef": 0.0,
+      "entropy_schedule": {
+        "end_factor": 1.0,
+        "horizon": null,
+        "kind": "constant"
+      },
+      "epochs": 1,
+      "eval_interval": 16,
+      "frozen_opponents": [
+        "models/p0.pt"
+      ],
+      "gae_lambda": 0.95,
+      "games_per_iteration": 512,
+      "history_capacity": 24,
+      "huber_delta": 1.0,
+      "kl_coef": 0.0,
+      "length_bucketing": true,
+      "max_history_len": null,
+      "minibatch_size": 1024,
+      "mode_weights": [
+        80.0,
+        15.0,
+        5.0
+      ],
+      "packed_attention": true,
+      "ppo_iterations": 1024,
+      "publication_interval": 4,
+      "teacher_cache_bytes": 27787264,
+      "torch_compile": true,
+      "warmup_iterations": 8
+    },
+    "runs": {
+      "seed-7": {
+        "train_seed_start": 50000000,
+        "seed_cursor_end": 50660196,
+        "total_games": 528384,
+        "elapsed_minutes": 146.06,
+        "games_per_second": 60.29,
+        "actor_steps": 20605,
+        "actor_skips": 7,
+        "critic_steps": 20775,
+        "critic_skips": 5,
+        "actor_eager_calls": 0,
+        "critic_eager_calls": 0,
+        "packed_attention_all_iters": true,
+        "graph_replay_fraction": 0.999351,
+        "tail16_oos_ev": 0.354,
+        "final_post_ev": 0.3933,
+        "final_refkl": 0.2059,
+        "final_ent": 0.1335,
+        "final_clip": 0.004,
+        "max_hu_decline_rate": 0.009767092411720512
+      },
+      "seed-17": {
+        "train_seed_start": 51000000,
+        "seed_cursor_end": 51660458,
+        "total_games": 528384,
+        "elapsed_minutes": 141.71,
+        "games_per_second": 62.14,
+        "actor_steps": 20630,
+        "actor_skips": 8,
+        "critic_steps": 20799,
+        "critic_skips": 6,
+        "actor_eager_calls": 0,
+        "critic_eager_calls": 0,
+        "packed_attention_all_iters": true,
+        "graph_replay_fraction": 0.999367,
+        "tail16_oos_ev": 0.3486,
+        "final_post_ev": 0.3657,
+        "final_refkl": 0.1979,
+        "final_ent": 0.1292,
+        "final_clip": 0.00178,
+        "max_hu_decline_rate": 0.00967982129560685
+      },
+      "seed-29": {
+        "train_seed_start": 52000000,
+        "seed_cursor_end": 52660681,
+        "total_games": 528384,
+        "elapsed_minutes": 156.64,
+        "games_per_second": 56.22,
+        "actor_steps": 20619,
+        "actor_skips": 7,
+        "critic_steps": 20788,
+        "critic_skips": 5,
+        "actor_eager_calls": 0,
+        "critic_eager_calls": 0,
+        "packed_attention_all_iters": true,
+        "graph_replay_fraction": 0.999285,
+        "tail16_oos_ev": 0.3432,
+        "final_post_ev": 0.3553,
+        "final_refkl": 0.222,
+        "final_ent": 0.1484,
+        "final_clip": 0.00111,
+        "max_hu_decline_rate": 0.006015037593984963
+      }
+    },
+    "dependencies": {
+      "python": "3.13.18",
+      "torch": "2.14.1+cu130",
+      "cuda": "13.0",
+      "mahjong-rl": "0.1.0",
+      "mahjong-bc": "0.1.0",
+      "mahjong-eval": "0.1.0"
+    }
+  },
+  "test": {
+    "split_algorithm": "seed-sha256-80-10-10-v1",
+    "selection": "first 4096 native test seeds in the previously unopened Fresh Test range [200000000,200100000)",
+    "seeds_sha256": "c9dd93b15bb4ed654e108f44704e52a66af383245549f1ce27425e26bdc05601",
+    "seed_count": 4096,
+    "games_per_matchup": 24576,
+    "placements": [
+      [
+        0,
+        1
+      ],
+      [
+        0,
+        2
+      ],
+      [
+        0,
+        3
+      ],
+      [
+        1,
+        2
+      ],
+      [
+        1,
+        3
+      ],
+      [
+        2,
+        3
+      ]
+    ],
+    "teacher": "native heuristic",
+    "selection_settings": {
+      "batch_size": 128,
+      "concurrent_games": 128,
+      "device": "cuda:0",
+      "mode": "greedy"
+    },
+    "decision_limit": 10000,
+    "teacher_cache_bytes": 27787264,
+    "thread_env": {
+      "OMP_NUM_THREADS": 1,
+      "MKL_NUM_THREADS": 1
+    },
+    "block_data": {
+      "file": "test-blocks.csv",
+      "lf_sha256": "0561ba030c76caee00095597ebb5d6fd7d501b287dcae85f95b4b00a55ab7c6f",
+      "h2h_file": "test-h2h-blocks.csv",
+      "h2h_lf_sha256": "950634942eda20078687f4bceb71f1d275f4816733435511357f583d6beea8f7",
+      "neural_scores_per_block": 12
+    },
+    "legacy_continuity_cohort": {
+      "selection": "first 4096 native test seeds in [100000000,100100000) (identical cohort to rl-baseline-v1, v2, v3)",
+      "seeds_sha256": "691cc359bc319c2210f1ef36cb09bf27497ecfdc7ca6eb1f4642be150b001976",
+      "seed_count": 4096,
+      "file": "legacy-test-blocks.csv",
+      "lf_sha256": "6e62420235a9bf798b9304ad4250a2553f7f5ca5e335fb12ed02a8781f9340c7"
+    },
+    "native_build": {
+      "git_commit": "b0d06890e3c7a63ec6cf8587218aa308e95d402a",
+      "source_sha256": "43ef7101fb81cd071cae3fde38b81319ae813a48cda42427bcf9ae26678c6821",
+      "runtime_bundle": "prebuilt-b0d06890e3c7",
+      "target": "x86_64-unknown-linux-gnu"
+    }
+  },
+  "confirmation": {
+    "summary": "6 of 6 pre-registered Fresh Test checks passed: all 3 seeds beat native Teacher (>21 sigma) and distilled v4 p0 (>5.8 sigma direct 2v2); the 3-seed v4 panel decisively beats both the same-runtime Baseline v3 panel (+0.0650 vs Teacher, +0.0628 per-seat direct 2v2) and v4 p0 (+0.0784 vs Teacher, +0.0749 per-seat direct 2v2) on both deal-paired and 3-seed Student-t 95% CIs. Legacy Test continuity panel reaches +0.2893 vs native Teacher (vs +0.2323 for Baseline v3).",
+    "checks": {
+      "all_3_seeds_beat_teacher_ci_pos": true,
+      "panel_beats_v3_panel_vs_teacher_deal_and_seed_ci_pos": true,
+      "panel_beats_v3_panel_direct_2v2_deal_and_seed_ci_pos": true,
+      "panel_beats_v4_p0_vs_teacher_ci_pos": true,
+      "panel_beats_v4_p0_direct_2v2_deal_and_seed_ci_pos": true,
+      "all_3_seeds_beat_v4_p0_direct_2v2_ci_pos": true
+    },
+    "fresh_test": {
+      "per_seed": {
+        "seed-7": {
+          "absolute_vs_teacher": {
+            "blocks": 4096,
+            "mean": 0.2897542317708333,
+            "deal_sd": 0.8755677681684826,
+            "deal_se": 0.01368074637763254,
+            "deal_ci95_low": 0.26293996887067356,
+            "deal_ci95_high": 0.3165684946709931
+          },
+          "gain_vs_v4_p0_on_teacher": {
+            "blocks": 4096,
+            "mean": 0.07478841145833333,
+            "deal_sd": 0.8738608042391188,
+            "deal_se": 0.013654075066236232,
+            "deal_ci95_low": 0.048026424328510314,
+            "deal_ci95_high": 0.10155039858815634
+          },
+          "gain_vs_matched_v3_on_teacher": {
+            "blocks": 4096,
+            "mean": 0.058451334635416664,
+            "deal_sd": 0.8737413489297531,
+            "deal_se": 0.013652208577027392,
+            "deal_ci95_low": 0.031693005824442975,
+            "deal_ci95_high": 0.08520966344639036
+          },
+          "direct_2v2_per_seat_vs_matched_v3": {
+            "blocks": 4096,
+            "mean": 0.07301839192708333,
+            "deal_sd": 0.7790155029306383,
+            "deal_se": 0.012172117233291223,
+            "deal_ci95_low": 0.04916104214983254,
+            "deal_ci95_high": 0.09687574170433412
+          },
+          "direct_2v2_per_seat_vs_v4_p0": {
+            "blocks": 4096,
+            "mean": 0.07356770833333333,
+            "deal_sd": 0.7826397725433332,
+            "deal_se": 0.01222874644598958,
+            "deal_ci95_low": 0.04959936529919375,
+            "deal_ci95_high": 0.0975360513674729
+          }
+        },
+        "seed-17": {
+          "absolute_vs_teacher": {
+            "blocks": 4096,
+            "mean": 0.29339599609375,
+            "deal_sd": 0.8779124601895365,
+            "deal_se": 0.013717382190461508,
+            "deal_ci95_low": 0.26650992700044546,
+            "deal_ci95_high": 0.32028206518705454
+          },
+          "gain_vs_v4_p0_on_teacher": {
+            "blocks": 4096,
+            "mean": 0.07843017578125,
+            "deal_sd": 0.8799138821201195,
+            "deal_se": 0.013748654408126866,
+            "deal_ci95_low": 0.051482813141321346,
+            "deal_ci95_high": 0.10537753842117865
+          },
+          "gain_vs_matched_v3_on_teacher": {
+            "blocks": 4096,
+            "mean": 0.06724039713541667,
+            "deal_sd": 0.8604523513622809,
+            "deal_se": 0.01344456799003564,
+            "deal_ci95_low": 0.04088904387494682,
+            "deal_ci95_high": 0.09359175039588652
+          },
+          "direct_2v2_per_seat_vs_matched_v3": {
+            "blocks": 4096,
+            "mean": 0.0604248046875,
+            "deal_sd": 0.7747307092735052,
+            "deal_se": 0.012105167332398518,
+            "deal_ci95_low": 0.036698676715998906,
+            "deal_ci95_high": 0.08415093265900109
+          },
+          "direct_2v2_per_seat_vs_v4_p0": {
+            "blocks": 4096,
+            "mean": 0.07027180989583333,
+            "deal_sd": 0.773610164695867,
+            "deal_se": 0.012087658823372921,
+            "deal_ci95_low": 0.0465799986020224,
+            "deal_ci95_high": 0.09396362118964426
+          }
+        },
+        "seed-29": {
+          "absolute_vs_teacher": {
+            "blocks": 4096,
+            "mean": 0.2968953450520833,
+            "deal_sd": 0.8790433400335494,
+            "deal_se": 0.01373505218802421,
+            "deal_ci95_low": 0.26997464276355587,
+            "deal_ci95_high": 0.32381604734061076
+          },
+          "gain_vs_v4_p0_on_teacher": {
+            "blocks": 4096,
+            "mean": 0.08192952473958333,
+            "deal_sd": 0.8961431681087985,
+            "deal_se": 0.014002237001699976,
+            "deal_ci95_low": 0.05448514021625138,
+            "deal_ci95_high": 0.10937390926291528
+          },
+          "gain_vs_matched_v3_on_teacher": {
+            "blocks": 4096,
+            "mean": 0.06923421223958333,
+            "deal_sd": 0.8938314128184803,
+            "deal_se": 0.013966115825288755,
+            "deal_ci95_low": 0.04186062522201737,
+            "deal_ci95_high": 0.0966077992571493
+          },
+          "direct_2v2_per_seat_vs_matched_v3": {
+            "blocks": 4096,
+            "mean": 0.0550537109375,
+            "deal_sd": 0.7689256149812986,
+            "deal_se": 0.012014462734082791,
+            "deal_ci95_low": 0.03150536397869773,
+            "deal_ci95_high": 0.07860205789630227
+          },
+          "direct_2v2_per_seat_vs_v4_p0": {
+            "blocks": 4096,
+            "mean": 0.08074951171875,
+            "deal_sd": 0.785824266144795,
+            "deal_se": 0.012278504158512421,
+            "deal_ci95_low": 0.056683643568065656,
+            "deal_ci95_high": 0.10481537986943434
+          }
+        }
+      },
+      "panel": {
+        "absolute_vs_teacher": {
+          "blocks": 4096,
+          "mean": 0.2933485243055556,
+          "deal_sd": 0.7435218173907834,
+          "deal_se": 0.01161752839673099,
+          "deal_ci95_low": 0.27057816864796286,
+          "deal_ci95_high": 0.3161188799631483
+        },
+        "v3_panel_vs_teacher": {
+          "blocks": 4096,
+          "mean": 0.22837320963541666,
+          "deal_sd": 0.7056674394766351,
+          "deal_se": 0.011026053741822424,
+          "deal_ci95_low": 0.2067621443014447,
+          "deal_ci95_high": 0.2499842749693886
+        },
+        "v4_p0_vs_teacher": {
+          "blocks": 4096,
+          "mean": 0.2149658203125,
+          "deal_sd": 0.8718899354908228,
+          "deal_se": 0.013623280242044107,
+          "deal_ci95_low": 0.18826419103809355,
+          "deal_ci95_high": 0.24166744958690645
+        },
+        "v3_p0_vs_teacher": {
+          "blocks": 4096,
+          "mean": 0.20377604166666666,
+          "deal_sd": 0.856948414668148,
+          "deal_se": 0.013389818979189812,
+          "deal_ci95_low": 0.17753199646745463,
+          "deal_ci95_high": 0.2300200868658787
+        },
+        "gain_vs_v3_panel_on_teacher": {
+          "blocks": 4096,
+          "mean": 0.0649753146701389,
+          "deal_sd": 0.5753445403234262,
+          "deal_se": 0.008989758442553534,
+          "deal_ci95_low": 0.04735538812273397,
+          "deal_ci95_high": 0.08259524121754383
+        },
+        "gain_vs_v4_p0_on_teacher": {
+          "blocks": 4096,
+          "mean": 0.07838270399305555,
+          "deal_sd": 0.7504135312436231,
+          "deal_se": 0.01172521142568161,
+          "deal_ci95_low": 0.055401289598719594,
+          "deal_ci95_high": 0.10136411838739151
+        },
+        "direct_2v2_per_seat_vs_v3_panel": {
+          "blocks": 4096,
+          "mean": 0.0628323025173611,
+          "deal_sd": 0.4896219255428172,
+          "deal_se": 0.007650342586606519,
+          "deal_ci95_low": 0.04783763104761233,
+          "deal_ci95_high": 0.07782697398710989
+        },
+        "direct_2v2_per_seat_vs_v4_p0": {
+          "blocks": 4096,
+          "mean": 0.07486300998263888,
+          "deal_sd": 0.6046098699014646,
+          "deal_se": 0.009447029217210384,
+          "deal_ci95_low": 0.05634683271690653,
+          "deal_ci95_high": 0.09337918724837124
+        }
+      },
+      "training_seed_dispersion": {
+        "absolute_vs_teacher": {
+          "three_run_means": [
+            0.2897542317708333,
+            0.29339599609375,
+            0.2968953450520833
+          ],
+          "mean": 0.2933485243055555,
+          "training_seed_sd": 0.00357079331548566,
+          "training_seed_min": 0.2897542317708333,
+          "training_seed_max": 0.2968953450520833,
+          "training_seed_se_fixed_deals": 0.002061598481916162,
+          "training_seed_t_ci95_low_fixed_deals": 0.28447818196935803,
+          "training_seed_t_ci95_high_fixed_deals": 0.302218866641753
+        },
+        "gain_vs_matched_v3_on_teacher": {
+          "three_run_means": [
+            0.058451334635416664,
+            0.06724039713541667,
+            0.06923421223958333
+          ],
+          "mean": 0.06497531467013888,
+          "training_seed_sd": 0.005737208492593886,
+          "training_seed_min": 0.058451334635416664,
+          "training_seed_max": 0.06923421223958333,
+          "training_seed_se_fixed_deals": 0.0033123788675960874,
+          "training_seed_t_ci95_low_fixed_deals": 0.05072329869297616,
+          "training_seed_t_ci95_high_fixed_deals": 0.0792273306473016
+        },
+        "gain_vs_v4_p0_on_teacher": {
+          "three_run_means": [
+            0.07478841145833333,
+            0.07843017578125,
+            0.08192952473958333
+          ],
+          "mean": 0.07838270399305555,
+          "training_seed_sd": 0.00357079331548566,
+          "training_seed_min": 0.07478841145833333,
+          "training_seed_max": 0.08192952473958333,
+          "training_seed_se_fixed_deals": 0.002061598481916162,
+          "training_seed_t_ci95_low_fixed_deals": 0.06951236165685803,
+          "training_seed_t_ci95_high_fixed_deals": 0.08725304632925307
+        },
+        "direct_2v2_per_seat_vs_matched_v3": {
+          "three_run_means": [
+            0.07301839192708333,
+            0.0604248046875,
+            0.0550537109375
+          ],
+          "mean": 0.0628323025173611,
+          "training_seed_sd": 0.009221142831285264,
+          "training_seed_min": 0.0550537109375,
+          "training_seed_max": 0.07301839192708333,
+          "training_seed_se_fixed_deals": 0.005323829295878536,
+          "training_seed_t_ci95_low_fixed_deals": 0.0399257138638677,
+          "training_seed_t_ci95_high_fixed_deals": 0.08573889117085451
+        },
+        "direct_2v2_per_seat_vs_v4_p0": {
+          "three_run_means": [
+            0.07356770833333333,
+            0.07027180989583333,
+            0.08074951171875
+          ],
+          "mean": 0.07486300998263888,
+          "training_seed_sd": 0.005357603348933934,
+          "training_seed_min": 0.07027180989583333,
+          "training_seed_max": 0.08074951171875,
+          "training_seed_se_fixed_deals": 0.003093213735718247,
+          "training_seed_t_ci95_low_fixed_deals": 0.06155398545845171,
+          "training_seed_t_ci95_high_fixed_deals": 0.08817203450682605
+        }
+      }
+    },
+    "legacy_test": {
+      "v4_p0_vs_teacher": {
+        "blocks": 4096,
+        "mean": 0.23215738932291666,
+        "deal_sd": 0.8579387627981561,
+        "deal_se": 0.013405293168721188,
+        "deal_ci95_low": 0.20588301471222312,
+        "deal_ci95_high": 0.25843176393361017
+      },
+      "seed-7_vs_teacher": {
+        "blocks": 4096,
+        "mean": 0.2804768880208333,
+        "deal_sd": 0.87225366774559,
+        "deal_se": 0.013628963558524844,
+        "deal_ci95_low": 0.25376411944612465,
+        "deal_ci95_high": 0.307189656595542
+      },
+      "seed-17_vs_teacher": {
+        "blocks": 4096,
+        "mean": 0.29608154296875,
+        "deal_sd": 0.8901419202274987,
+        "deal_se": 0.013908467503554667,
+        "deal_ci95_low": 0.26882094666178286,
+        "deal_ci95_high": 0.32334213927571714
+      },
+      "seed-29_vs_teacher": {
+        "blocks": 4096,
+        "mean": 0.2914835611979167,
+        "deal_sd": 0.89223650408223,
+        "deal_se": 0.013941195376284844,
+        "deal_ci95_low": 0.2641588182603984,
+        "deal_ci95_high": 0.318808304135435
+      },
+      "panel_vs_teacher": {
+        "blocks": 4096,
+        "mean": 0.2893473307291667,
+        "deal_sd": 0.7420622425920769,
+        "deal_se": 0.011594722540501201,
+        "deal_ci95_low": 0.26662167454978436,
+        "deal_ci95_high": 0.312072986908549
+      },
+      "panel_gain_vs_v4_p0_on_teacher": {
+        "blocks": 4096,
+        "mean": 0.05718994140625,
+        "deal_sd": 0.7649164374531134,
+        "deal_se": 0.011951819335204898,
+        "deal_ci95_low": 0.0337643755092484,
+        "deal_ci95_high": 0.0806155073032516
+      },
+      "training_seed_dispersion_vs_teacher": {
+        "three_run_means": [
+          0.2804768880208333,
+          0.29608154296875,
+          0.2914835611979167
+        ],
+        "mean": 0.2893473307291667,
+        "training_seed_sd": 0.008018661014944896,
+        "training_seed_min": 0.2804768880208333,
+        "training_seed_max": 0.29608154296875,
+        "training_seed_se_fixed_deals": 0.004629576095518793,
+        "training_seed_t_ci95_low_fixed_deals": 0.2694278725034508,
+        "training_seed_t_ci95_high_fixed_deals": 0.3092667889548826
+      }
+    }
+  }
+}

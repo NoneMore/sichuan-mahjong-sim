@@ -107,12 +107,19 @@ for paired comparisons, not independent seat samples.
 | ResNet P128 | [v1 manifest](reference/baseline-v1/manifest.json) | [CSV](reference/baseline-v1/test-blocks.csv) |
 | ResNet P320 | [v2 manifest](reference/baseline-v2/manifest.json) | [CSV](reference/baseline-v2/test-blocks.csv) |
 | Transformer P512 | [v3 manifest](reference/baseline-v3/manifest.json) | [CSV](reference/baseline-v3/test-blocks.csv) |
+| Transformer Wide128 P1024 | [v4 manifest](reference/baseline-v4/manifest.json) | [Fresh](reference/baseline-v4/test-blocks.csv), [H2H](reference/baseline-v4/test-h2h-blocks.csv), [Legacy](reference/baseline-v4/legacy-test-blocks.csv) |
 
-On 4,096 Test deals the frozen v3 panel beat v2 against the native Teacher
-by +0.1075 (deal-paired 95% CI +0.0879 to +0.1271). Against its distilled
-P0, v3 won directly in 2v2, but the indirect gain against Teacher was
-inconclusive. Verify a local bundle with
-`(cd artifacts/rl-baseline-v3 && sha256sum -c SHA256SUMS)`.
+On 4,096 Fresh Test deals (`[200000000, 200100000)`), the frozen v4 panel
+(`wide128_l6`, 1.72M Actor, 528,384 games/seed, `epochs=1`, `eval_interval=16`)
+reached `+0.2933 ± 0.0116` against the native Teacher (3-seed Student-t 95% CI
+`+0.2845` to `+0.3022`), beating the same-runtime v3 panel by `+0.0650`
+against Teacher (deal-paired 95% CI `+0.0474` to `+0.0826`) and `+0.0628`
+per seat in paired-seed direct 2v2 (`+0.0478` to `+0.0778`), and beating its
+distilled `v4_p0` by `+0.0784` against Teacher and `+0.0749` per seat in direct
+2v2 across all three seeds. On the legacy 4,096 Test cohort
+(`[100000000, 100100000)`), v4 reached `+0.2893 ± 0.0116` against Teacher
+(compared to `+0.2323` for v3 and `+0.1248` for v2). Verify a local bundle with
+`(cd artifacts/rl-baseline-v4 && sha256sum -c SHA256SUMS)`.
 
 ### Experimental Critic validation
 
