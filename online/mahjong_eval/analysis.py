@@ -29,6 +29,7 @@ _COMPARABILITY_FIELDS = (
     "rust_source_sha256",
     "decision_limit",
     "schedule",
+    "amp",
 )
 
 __all__ = [
@@ -292,6 +293,7 @@ def load_run_series(
             "rust_source_sha256": source_sha,
             "decision_limit": plan.decision_limit,
             "schedule": plan.metadata["schedule"],
+            "amp": bool(plan.metadata["selection"].get("amp", False)),
         },
     )
 

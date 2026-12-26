@@ -20,12 +20,12 @@ from mahjong_eval.execution import (
     GameSpec,
     execute_games,
 )
+from mahjong_infer import InferenceConfig, PolicyInferenceEngine
 from torch import Tensor
 
 from .config import U64_MAX, integer
 from .distill_loss import verify_paired_decision_alignment
-from .encoding import PrepackedV2Table, SnapshotV2, V1Adapter, V2Adapter
-from .model import FiniteChecks, legal_log_probs
+from .encoding import PrepackedV2Table, SnapshotV2, V2Adapter
 
 TEACHER_POLICY_ID = "teacher_v1"
 
@@ -90,26 +90,29 @@ class TeacherDistillSelector:
         self.teacher = teacher
         self.device = device
         self.generator = generator
-        self.v1_adapter = V1Adapter(candidate_batch_capacity=candidate_batch_capacity)
+        config = InferenceConfig(
+            device=str(device),
+            candidate_batch_capacity=candidate_batch_capacity,
+        )
+        self.engine = PolicyInferenceEngine(
+            teacher, config, encoding_version=ENCODING_VERSION
+        )
 
     @torch.no_grad()
     def select(self, requests: Sequence[DecisionRequest]) -> list[Choice]:
-        v1_decisions = [request.decision.v1 for request in requests]
-        inputs = self.v1_adapter.pad_decisions(v1_decisions).to(self.device)
-        checks = FiniteChecks()
-        logs = legal_log_probs(self.teacher, inputs, checks=checks, validate=False)
-        indices = checks.sample(logs, self.generator).to("cpu", non_blocking=True)
-        # The blocking log transfer also completes the index copy on this stream.
-        logs_cpu = logs.cpu().numpy()
-        chosen = indices.tolist()
-
-        choices: list[Choice] = []
-        for row, (request, index) in enumerate(zip(requests, chosen, strict=True)):
-            count = request.decision.candidate_count
-            row_logs = logs_cpu[row, :count].copy()
-            row_logs.setflags(write=False)
-            choices.append(Choice(index, row_logs))
-        return choices
+        result = self.engine.select(
+            (request.decision.v1 for request in requests),
+            mode="sample",
+            generator=self.generator,
+            return_all_log_probs=True,
+        )
+        assert result.all_log_probs is not None
+        return [
+            Choice(index, row_logs)
+            for index, row_logs in zip(
+                result.indices, result.all_log_probs, strict=True
+            )
+        ]
 
 
 def collect_paired_dataset(

@@ -19,7 +19,7 @@ from mahjong_bc.constants import (
     STAGE_NAMES,
     STATE_WIDTH,
 )
-from mahjong_bc.data import DecisionInputs, derive_target_kind, pad_decision_inputs
+from mahjong_bc.data import DecisionInputs, derive_target_kind
 from mahjong_bc.encoding_v2 import (
     CANDIDATE_FEATURE_WIDTH,
     CANDIDATE_FIELDS,
@@ -29,7 +29,15 @@ from mahjong_bc.encoding_v2 import (
     DecisionInputsV2,
     pad_decision_inputs_v2,
 )
-from mahjong_bc.transformer import STATIC_TOKEN_COUNT, PackedDecisionInputsV2
+from mahjong_bc.transformer import PackedDecisionInputsV2
+from mahjong_infer.batching import (
+    is_trusted_v2_decisions,
+    packed_candidate_layout,
+    packed_history_layout,
+    pad_v1_decisions,
+    pad_v2_decisions,
+    window_history,
+)
 from torch import Tensor
 
 from .asymmetric import PrivilegedInputs
@@ -168,24 +176,9 @@ class V1Adapter:
         self.candidate_batch_capacity = candidate_batch_capacity
 
     def pad_decisions(self, decisions: Sequence[object]) -> DecisionInputs:
-        capacity = self.candidate_batch_capacity
-        if (
-            decisions
-            and (capacity is None or (type(capacity) is int and capacity > 0))
-            and all(type(d) is mahjong_eval.Decision for d in decisions)
-        ):
-            states = torch.from_numpy(np.stack([d.state for d in decisions]))
-            candidates, mask = _pad_steps(
-                [d.candidate_features for d in decisions], _V1_CANDIDATE_PAD, capacity
-            )
-            return DecisionInputs(states=states, candidates=candidates, mask=mask)
-        for decision in decisions:
-            version = getattr(decision, "encoding_version", ENCODING_VERSION)
-            if version != ENCODING_VERSION:
-                raise ValueError(
-                    f"expected Encoding v{ENCODING_VERSION} decision, got {version!r}"
-                )
-        return pad_decision_inputs(decisions, candidate_capacity=capacity)
+        return pad_v1_decisions(
+            decisions, candidate_capacity=self.candidate_batch_capacity
+        )
 
     def validate_forced_decision(self, decision: Any) -> None:
         version = getattr(decision, "encoding_version", ENCODING_VERSION)
@@ -279,7 +272,7 @@ def _validate_v2_candidates(candidates: np.ndarray, candidate_count: int) -> Non
 def native_v2_decisions(
     decisions: Sequence[object],
 ) -> TypeGuard[Sequence[mahjong_eval.DecisionV2]]:
-    return bool(decisions) and all(type(d) is mahjong_eval.DecisionV2 for d in decisions)
+    return is_trusted_v2_decisions(decisions)
 
 
 class V2Adapter:
@@ -299,39 +292,11 @@ class V2Adapter:
         self.candidate_batch_capacity = candidate_batch_capacity
 
     def pad_decisions(self, decisions: Sequence[object]) -> DecisionInputsV2:
-        if not native_v2_decisions(decisions):
-            return pad_decision_inputs_v2(
-                decisions,
-                max_history_len=self.max_history_len,
-                history_capacity=self.history_batch_capacity,
-                candidate_capacity=self.candidate_batch_capacity,
-            )
-        history, history_mask = _pad_steps(
-            [self.window(d.history) for d in decisions],
-            _HISTORY_PAD_NP,
-            self.history_batch_capacity,
-        )
-        candidates, mask = _pad_steps(
-            [d.candidates for d in decisions],
-            _CANDIDATE_PAD_NP,
-            self.candidate_batch_capacity,
-        )
-        return DecisionInputsV2(
-            tiles=torch.from_numpy(np.stack([d.tiles for d in decisions])),
-            players=torch.from_numpy(np.stack([d.players for d in decisions])),
-            player_scores=torch.from_numpy(
-                np.stack([d.player_scores for d in decisions])
-            ),
-            global_features=torch.from_numpy(
-                np.stack([d.global_features for d in decisions])
-            ),
-            history_lengths=torch.tensor(
-                [d.history_len for d in decisions], dtype=torch.int32
-            ),
-            history=history,
-            history_mask=history_mask,
-            candidates=candidates,
-            candidate_mask=mask,
+        return pad_v2_decisions(
+            decisions,
+            max_history_len=self.max_history_len,
+            history_capacity=self.history_batch_capacity,
+            candidate_capacity=self.candidate_batch_capacity,
         )
 
     def validate_forced_decision(self, decision: Any) -> None:
@@ -408,9 +373,7 @@ class V2Adapter:
         return _V2_ACTION_KIND_TO_UNIFIED[raw]
 
     def window(self, history: np.ndarray) -> np.ndarray:
-        if self.max_history_len is None or len(history) <= self.max_history_len:
-            return history
-        return history[len(history) - self.max_history_len :]
+        return window_history(history, self.max_history_len)
 
     def history_length_distribution(
         self, steps: Sequence[SnapshotV2]
@@ -434,34 +397,6 @@ class V2Adapter:
             "truncated_decisions": int((stored < lengths).sum()),
             "max_history_len": self.max_history_len,
         }
-
-
-def _packed_positions(counts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return cumulative lengths, row ids and row-local offsets (also for H=0)."""
-    cu = np.empty(len(counts) + 1, dtype=np.int32)
-    cu[0] = 0
-    np.cumsum(counts, out=cu[1:])
-    rows = np.repeat(np.arange(len(counts), dtype=np.int32), counts)
-    positions = np.arange(len(rows), dtype=np.int32) - cu[rows]
-    return cu, rows, positions
-
-
-def packed_history_layout(counts: np.ndarray):
-    cu, rows, pos = _packed_positions(counts)
-    # [Global, Players, Tiles, History...] per row; temporal offsets are local
-    # to the stored window, not the original history length used by Global.
-    cu += np.arange(len(cu), dtype=np.int32) * STATIC_TOKEN_COUNT
-    static = cu[:-1, None] + np.arange(STATIC_TOKEN_COUNT, dtype=np.int32)
-    history = cu[rows] + STATIC_TOKEN_COUNT + pos
-    recency = counts[rows].astype(np.int32) - 1 - pos
-    return cu, rows, pos, recency, static.ravel(), history
-
-
-def packed_candidate_layout(counts: np.ndarray, width: int):
-    cu, rows, pos = _packed_positions(counts)
-    slots = rows * width + pos
-    mask = np.arange(width) < counts[:, None]
-    return cu, rows, pos, slots, mask
 
 
 class PrepackedV2Table:

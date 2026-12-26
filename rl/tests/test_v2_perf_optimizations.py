@@ -20,8 +20,8 @@ from mahjong_bc import (
     pad_decision_inputs_v2,
 )
 from mahjong_bc.transformer import can_use_packed_attention
+from mahjong_infer import CUDAGraphV2Engine
 from mahjong_rl import profiling, rollout, run, training
-from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
 from mahjong_rl._optimize_batches import OptimizeBatches, PolicyBatch
 from mahjong_rl._optimize_runtime import OptimizeRuntime, can_use_inductor
 from mahjong_rl._rollout_runtime import RolloutRuntime
@@ -318,7 +318,7 @@ def test_cuda_amp_and_cuda_graph_parity_and_padding_mask_invariance(cuda) -> Non
     learner = LearnerSelector(
         actor, device, torch.Generator(device=device).manual_seed(7), 1,
         amp=True,
-        graph_runner=CUDAGraphV2Runner(actor, amp=True, device=device),
+        graph_runner=CUDAGraphV2Engine(actor, amp=True, device=device),
     )
     requests = [
         mahjong_eval.execution.DecisionRequest(str(i), 7, "N", d)
@@ -390,7 +390,7 @@ def test_cuda_ppo_rollout_recompute_parity_and_recovery_with_all_optimizations(
         gen,
         1,
         amp=True,
-        graph_runner=CUDAGraphV2Runner(models.actor, amp=True, device=device),
+        graph_runner=CUDAGraphV2Engine(models.actor, amp=True, device=device),
     )
     out, _ = rollout.collect(
         plan, learner, rt.history_selectors(plan), cfg, "ppo", None
@@ -656,7 +656,7 @@ def test_cuda_rotating_snapshots_and_invalid_graph_outputs(cuda) -> None:
 
     learner = LearnerSelector(
         actor, device, generator, 1, amp=True,
-        graph_runner=CUDAGraphV2Runner(actor, amp=True, device=device),
+        graph_runner=CUDAGraphV2Engine(actor, amp=True, device=device),
     )
     before = generator.get_state()
     with pytest.raises(ValueError, match="legal log probabilities must be finite"):
@@ -750,7 +750,7 @@ def test_cuda_packed_forward_gradients_and_partial_graph_replay(cuda) -> None:
 
     actor = build_policy(SMALL_V2, seed=53).to(device).eval()
     critic = MahjongValueNetwork.from_policy(actor).to(device).eval()
-    runner = CUDAGraphV2Runner(actor, amp=True, device=device)
+    runner = CUDAGraphV2Engine(actor, amp=True, device=device)
     adapter = V2Adapter()
     gen = torch.Generator(device=device).manual_seed(9)
 
@@ -778,7 +778,7 @@ def test_cuda_packed_forward_gradients_and_partial_graph_replay(cuda) -> None:
     if not runner._supports_packed:
         pytest.skip("requires FP16 varlen attention")
     for subset in ([opening], decisions, decisions[::-1], decisions[:5]):
-        pending = runner.submit(subset, adapter, gen, pipelined=True)
+        pending = runner.submit(subset, mode="sample", generator=gen, pipelined=True, return_log_probs=True)
         assert pending is not None
         indices, log_probs = pending.finish()
         staged = pending.staging.inputs
@@ -815,11 +815,11 @@ def test_varlen_incompatible_abi_falls_back(cuda, monkeypatch, op):
 
     monkeypatch.setattr(torch.ops.aten, op, incompatible, raising=False)
     assert not OptimizeRuntime(models, cfg).packed
-    runner = CUDAGraphV2Runner(models.actor, amp=True, device=device)
+    runner = CUDAGraphV2Engine(models.actor, amp=True, device=device)
     assert not runner._supports_packed
     d = mahjong_eval.Env(encoding_version=2).reset(7)
     pending = runner.submit(
-        [d], V2Adapter(), torch.Generator(device=device), pipelined=True
+        [d], mode="sample", generator=torch.Generator(device=device), pipelined=True
     )
     assert pending is not None
     assert pending.finish()[0][0] in range(d.candidate_count)
@@ -828,7 +828,7 @@ def test_varlen_incompatible_abi_falls_back(cuda, monkeypatch, op):
 def test_packed_opt_out_and_deterministic_mode(cuda):
     device = torch.device("cuda:0")
     actor = build_policy(SMALL_V2, seed=7).to(device)
-    runner = CUDAGraphV2Runner(actor, amp=True, device=device, packed_attention=False)
+    runner = CUDAGraphV2Engine(actor, amp=True, device=device, packed_attention=False)
     assert not runner._supports_packed
     torch.use_deterministic_algorithms(True)
     assert not can_use_packed_attention(device, SMALL_V2, torch.float16)

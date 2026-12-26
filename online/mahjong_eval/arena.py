@@ -246,11 +246,14 @@ def load_arena_policies(
     device: str = "cpu",
     runtime_encoding: int | None = None,
     supported_encodings: Sequence[int] | None = None,
+    amp: bool | None = None,
+    cuda_graphs: bool | None = None,
+    packed_attention: bool | None = None,
 ) -> tuple[dict[str, execution.Selector | execution.NativeTeacher], dict[str, dict[str, Any]], str | None]:
     """Instantiate Arena selectors and collect their immutable provenance records.
 
-    Offline neural dependencies (``mahjong_bc`` / ``torch``) are imported only
-    when at least one ``checkpoint`` policy is present.
+    Offline neural dependencies (``mahjong_bc`` / ``mahjong_infer`` / ``torch``)
+    are imported only when at least one ``checkpoint`` policy is present.
     """
 
     if not specs:
@@ -271,8 +274,8 @@ def load_arena_policies(
         except ImportError as exc:
             raise ArenaError(
                 "checkpoint policies require the optional offline dependencies "
-                "'mahjong-bc' and PyTorch; install the offline package first with "
-                "'python -m pip install -e ./python', then install the online "
+                "'mahjong-bc', 'mahjong-infer', and PyTorch; install them first with "
+                "'python -m pip install -e ./python -e ./infer', then install the online "
                 "package with its 'evaluation' extra "
                 f"({type(exc).__name__}: {exc})"
             ) from exc
@@ -301,7 +304,13 @@ def load_arena_policies(
                 f"{loaded.encoding_version} is not supported by native "
                 f"runtime versions {list(supported_encodings)}"
             )
-        policy = frozen_policy_cls.from_loaded(loaded, device=device)
+        policy = frozen_policy_cls.from_loaded(
+            loaded,
+            device=device,
+            amp=amp,
+            cuda_graphs=cuda_graphs,
+            packed_attention=packed_attention,
+        )
         if resolved_device is None:
             resolved_device = str(policy.device)
         registry[spec.policy_id] = policy
@@ -491,6 +500,11 @@ def _validate_arena_metadata(
         "metadata.selection.concurrent_games",
         minimum=1,
     )
+    for flag in ("amp", "cuda_graphs", "packed_attention", "pipelined"):
+        if flag in selection and type(selection[flag]) is not bool:
+            raise records.RecordError(
+                f"metadata.selection.{flag} must be a boolean"
+            )
 
     teacher_cache = metadata["teacher_cache"]
     if not (
@@ -538,6 +552,11 @@ def _validate_arena_metadata(
     elif offline_source is not None:
         records._validate_source_record(
             offline_source, "metadata.python_source.offline_policy"
+        )
+    infer_source = python_source.get("inference")
+    if infer_source is not None:
+        records._validate_source_record(
+            infer_source, "metadata.python_source.inference"
         )
 
     records._require_mapping(metadata["dependencies"], "metadata.dependencies")
@@ -1194,26 +1213,40 @@ def _synchronize_device(device: Any) -> None:
     torch.cuda.synchronize(device)
 
 
+def _is_pipelined_selector(selector: object) -> bool:
+    return callable(getattr(selector, "submit_select", None)) and callable(
+        getattr(selector, "finish_select", None)
+    )
+
+
 def _wrap_synchronized_policies(
     policies: Mapping[str, execution.Selector | execution.NativeTeacher],
-) -> tuple[dict[str, Any], bool]:
+) -> tuple[dict[str, Any], bool, bool]:
     wrapped: dict[str, Any] = {}
     cuda_synced = False
+    cuda_pipelined = False
     for policy_id, selector in policies.items():
         if isinstance(selector, execution.NativeTeacher):
             wrapped[policy_id] = selector
             continue
         device = getattr(selector, "device", None)
         if getattr(device, "type", None) == "cuda":
-            cuda_synced = True
-            wrapped[policy_id] = execution._SynchronizedSelector(
-                selector.select,
-                lambda dev=device: _synchronize_device(dev),
-                encoding_version=getattr(selector, "encoding_version", 1),
-            )
+            if _is_pipelined_selector(selector):
+                # Pipelined CUDA selectors synchronize per-batch completion via
+                # cuda.Event in finish_select (or blocking readback in eager),
+                # avoiding full-device stalls that would serialize submissions.
+                cuda_pipelined = True
+                wrapped[policy_id] = selector
+            else:
+                cuda_synced = True
+                wrapped[policy_id] = execution._SynchronizedSelector(
+                    selector.select,
+                    lambda dev=device: _synchronize_device(dev),
+                    encoding_version=getattr(selector, "encoding_version", 1),
+                )
         else:
             wrapped[policy_id] = selector
-    return wrapped, cuda_synced
+    return wrapped, cuda_synced, cuda_pipelined
 
 
 def _arena_costs_document(
@@ -1222,6 +1255,7 @@ def _arena_costs_document(
     result: execution.ExecutionResult,
     teacher_cache: Any,
     cuda_synchronized: bool,
+    cuda_pipelined: bool,
 ) -> dict[str, Any]:
     assert result.diagnostics is not None
     diag = result.diagnostics
@@ -1258,6 +1292,7 @@ def _arena_costs_document(
         "timings": {
             "instrument": "time.perf_counter",
             "cuda_synchronized_inference": cuda_synchronized,
+            "cuda_pipelined_inference": cuda_pipelined,
             "env_reset_seconds": diag.env_reset_seconds,
             "env_step_seconds": diag.env_step_seconds,
             "selection_seconds": selection_total,
@@ -1295,7 +1330,7 @@ def run_arena(
             getattr(policies[pid], "encoding_version", 1) != entry["checkpoint"]["encoding_version"]
         ):
             raise ArenaError(f"policy {pid!r} encoding version differs from the plan")
-    wrapped_policies, cuda_synced = _wrap_synchronized_policies(policies)
+    wrapped_policies, cuda_synced, cuda_pipelined = _wrap_synchronized_policies(policies)
     # Use one plan snapshot for both execution and persistence.
     plan = replace(plan)
     paths, handle = records._prepare_run_directory(out, plan.to_dict())
@@ -1325,6 +1360,7 @@ def run_arena(
                 result=result,
                 teacher_cache=teacher_cache,
                 cuda_synchronized=cuda_synced,
+                cuda_pipelined=cuda_pipelined,
             )
             records._atomic_write_json(paths.costs, costs_doc)
         records._write_run_state(paths.state, records.STATE_COMPLETE)

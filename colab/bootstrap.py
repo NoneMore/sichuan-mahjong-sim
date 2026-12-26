@@ -28,7 +28,8 @@ DRIVE = Path(os.environ.get("MAHJONG_DRIVE_DIR", DRIVE_MOUNT / "mahjong-colab"))
 TAG = os.environ.get("MAHJONG_PREBUILT_TAG", "").strip() or "auto"
 RELEASE_TAG = re.compile(r"prebuilt-[0-9a-f]{12}|v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?")
 LEGACY_BINARIES = {"bin/bc-collect", "bin/bc-prepare"}
-PACKAGES = {"mahjong_bc", "mahjong_eval", "mahjong_rl"}
+PACKAGES = {"mahjong_bc", "mahjong_infer", "mahjong_eval", "mahjong_rl"}
+LEGACY_PACKAGES = {"mahjong_bc", "mahjong_eval", "mahjong_rl"}
 NETWORK_ERRORS = (OSError, ValueError, http.client.HTTPException)
 
 
@@ -132,8 +133,8 @@ def wheel_paths(manifest: dict) -> list[str]:
     wheels = sorted(files.keys() - LEGACY_BINARIES)
     packages = {Path(path).name.split("-", 1)[0] for path in wheels
                 if re.fullmatch(r"wheels/[^/]+\.whl", path)}
-    if len(wheels) != len(PACKAGES) or packages != PACKAGES:
-        raise BundleError("bundle must contain the BC, evaluation and RL wheels")
+    if packages not in (PACKAGES, LEGACY_PACKAGES) or len(wheels) != len(packages):
+        raise BundleError("bundle must contain the BC, inference, evaluation and RL wheels")
     return wheels
 
 
@@ -173,6 +174,7 @@ def install(archive: Path, *, tag: str | None = None, expected: dict | None = No
         else:
             run([sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", *paths])
         # Probe a fresh interpreter: the notebook kernel can hold old Python or native modules.
+        has_infer = any(Path(wheel).name.startswith("mahjong_infer-") for wheel in wheels)
         run([sys.executable, "-c", """
 import sys
 import torch
@@ -180,13 +182,16 @@ import mahjong_eval
 from mahjong_eval import arena
 from mahjong_rl.cli import main
 
+if sys.argv[2] == '1':
+    import mahjong_infer
+    assert mahjong_infer.__version__
 source = mahjong_eval.compiled_source()['extension']
 if not source['source_complete'] or source['git_dirty'] or source['git_commit'] != sys.argv[1]:
     raise RuntimeError(f'Unexpected native build: {source}')
 if not mahjong_eval.Env().reset(0).candidate_count:
     raise RuntimeError('Native Env.reset returned no candidates')
-print(f'BC, Arena and RL available; PyTorch {torch.__version__}; CUDA: {torch.cuda.is_available()}')
-""", manifest["commit"]])
+print(f'BC, Inference, Arena and RL available; PyTorch {torch.__version__}; CUDA: {torch.cuda.is_available()}')
+""", manifest["commit"], "1" if has_infer else "0"])
         atomic_copy(archive, RUNTIME)
 
 
@@ -242,10 +247,10 @@ def build_runtime(work: Path, archive: Path) -> str:
     run([sys.executable, "-m", "maturin", "build", "--release", "--locked", "--out", stage / "wheels"],
         cwd=REPO_DIR / "online", env=env)
     # setuptools leaves build metadata in the wheel input directories.
-    for package in ("python", "rl"):
+    for package in ("python", "infer", "rl"):
         shutil.copytree(REPO_DIR / package, work / package)
     run([*pip, "wheel", "--no-deps", "--no-build-isolation", "--wheel-dir", stage / "wheels",
-         work / "python", work / "rl"])
+         work / "python", work / "infer", work / "rl"])
     files = {path.relative_to(stage).as_posix(): {"size": path.stat().st_size, "sha256": digest(path)}
              for path in sorted(stage.glob("*/*"))}
     manifest = {"schema_version": 1, "platform": "linux-x86_64", "commit": commit, "files": files}

@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mahjong-infer"
+version = "0.1.0"
+description = "Shared batched, packed, AMP, and CUDA Graph policy inference runtime for Sichuan mahjong"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mahjong-bc",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools]
+packages = ["mahjong_infer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["error::DeprecationWarning:mahjong_infer.*"]

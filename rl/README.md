@@ -5,7 +5,7 @@ Train or fine-tune Encoding v1 (`mlp`, `suit-rank-resnet`) and Encoding v2
 self-play, Critic warmup, and PPO, including mixed v1/v2 opponent pools.
 
 In the repository [virtual environment](../docs/development.md#python-environment)
-with Python 3.12+, run `python -m pip install -e ./python -e ./online -e ./rl`.
+with Python 3.12+, run `python -m pip install -e ./python -e ./infer -e ./online -e ./rl`.
 
 ## Train, resume and export
 

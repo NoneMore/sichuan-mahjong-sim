@@ -25,10 +25,10 @@ import torch
 from mahjong_eval.arena import seeds_sha256
 from mahjong_eval.execution import GameSpec
 from mahjong_bc.policy import PolicyModel
+from mahjong_infer import CUDAGraphV2Engine
 from torch import Tensor
 
 from . import training
-from ._cuda_graphs import CUDAGraphV2Runner
 from ._optimize_batches import OptimizeBatches
 from ._optimize_runtime import OptimizeRuntime
 from .config import U64_MAX, TrainConfig
@@ -136,7 +136,7 @@ def collect_fixed_rollout(
     )
     graph_runner = None
     if config.cuda_graphs:
-        graph_runner = CUDAGraphV2Runner(
+        graph_runner = CUDAGraphV2Engine(
             actor, amp=config.amp, device=device, packed_attention=config.packed_attention
         )
     learner = LearnerSelector(

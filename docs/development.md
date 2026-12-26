@@ -43,7 +43,7 @@ fences, not external URLs. See [Rust CI](../.github/workflows/rust-ci.yml)
 and [Python CI](../.github/workflows/python-ci.yml) for full checks, including
 the [separate native binding](../online/README.md#build-and-verify).
 
-[Linux prebuilts](../.github/workflows/linux-prebuilt.yml) bundle the three
+[Linux prebuilts](../.github/workflows/linux-prebuilt.yml) bundle the four
 tested x86-64 wheels without overwriting releases. Use a version tag or
 `prebuilt-<12-character-commit-SHA>` for [Colab](../colab/README.md).
 

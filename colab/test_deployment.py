@@ -99,6 +99,28 @@ class DeploymentTest(unittest.TestCase):
                     bootstrap.restore()
                 self.assertEqual(checkpoint.read_bytes(), b"new commit")
 
+    def test_wheel_paths_accepts_four_wheel_and_legacy_bundles(self):
+        commit = "2" * 40
+        modern = {
+            "schema_version": 1,
+            "platform": "linux-x86_64",
+            "commit": commit,
+            "files": {
+                f"wheels/{pkg}-0.1.0-py3-none-any.whl": {"sha256": "0" * 64}
+                for pkg in ("mahjong_bc", "mahjong_infer", "mahjong_eval", "mahjong_rl")
+            },
+        }
+        self.assertEqual(len(bootstrap.wheel_paths(modern)), 4)
+
+        incomplete = {
+            **modern,
+            "files": {
+                k: v for k, v in modern["files"].items() if "mahjong_rl" not in k
+            },
+        }
+        with self.assertRaises(bootstrap.BundleError):
+            bootstrap.wheel_paths(incomplete)
+
     def test_failed_archive_does_not_replace_previous_snapshot(self):
         self.runtime.touch()
         (self.content / "bc-cache").mkdir()

@@ -25,12 +25,12 @@ jobs:
           persist-credentials: false
       - name: Create isolated Python environment
         run: python3 -m venv .venv
-      - name: Install CPU PyTorch and package
+      - name: Install CPU PyTorch and packages
         run: |
           .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-          .venv/bin/python -m pip install -e './python[dev]'
-      - name: Run policy and checkpoint tests
-        run: .venv/bin/python -m pytest python/tests
+          .venv/bin/python -m pip install -e './python[dev]' -e './infer[dev]'
+      - name: Run policy, checkpoint, and inference tests
+        run: .venv/bin/python -m pytest python/tests infer/tests
 
   online:
     name: Native environment / Arena and PPO / CPU tests
@@ -51,10 +51,10 @@ jobs:
         run: |
           python3 --version
           python3 -m venv .venv
-      - name: Install CPU dependencies and shared policy package
+      - name: Install CPU dependencies and shared policy/inference packages
         run: |
           .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-          .venv/bin/python -m pip install -e './python[dev]' 'numpy>=2' 'maturin>=1.16,<2'
+          .venv/bin/python -m pip install -e './python[dev]' -e './infer[dev]' 'numpy>=2' 'maturin>=1.16,<2'
       - name: Check standalone extension and its MSRV
         run: |
           cargo +stable fmt --manifest-path crates/python/Cargo.toml -- --check

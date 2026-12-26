@@ -4,21 +4,23 @@ Run synchronous plans of Sichuan mahjong games with caller-assigned policies.
 Rust owns game rules, legal candidates, encoding, and settlement. Python
 coordinates fast-forward game execution, multi-policy Arena evaluation,
 crash-safe persistence, and cross-run deal-paired/panel analysis. Frozen
-inference uses [`mahjong-bc`](../python/README.md).
+inference uses [`mahjong-bc`](../python/README.md) and
+[`mahjong-infer`](../infer/README.md).
 
 ## Install and run
 
 Use the repository `.venv` with Python 3.12 or later:
 
 ```text
-python -m pip install -e ./python
+python -m pip install -e ./python -e ./infer
 python -m pip install -e "./online[evaluation]"
 python -m mahjong_eval version
 ```
 
 A native-only installation can omit the `evaluation` extra; checkpoint
-inference requires `mahjong-bc`, while `native_teacher`-only Arena runs do not.
-Importing `mahjong_eval` loads native symbols lazily.
+inference requires `mahjong-bc` and `mahjong-infer`, while
+`native_teacher`-only Arena runs do not. Importing `mahjong_eval` loads native
+symbols lazily.
 
 ## Arena evaluation and cross-run analysis
 
@@ -91,9 +93,13 @@ attached to decisions or selector requests. Training callers can register
 The snapshot is taken before the action and delivered only after acceptance.
 
 `inference.FrozenPolicy` loads a compatible `best` or `policy` checkpoint and
-runs greedy selection in eval mode without gradients.
+runs greedy selection in eval mode without gradients via `mahjong-infer`. On
+CUDA, Encoding v2 checkpoints default to FP32 with fast native padding, packed
+variable-length attention, CUDA Graph replay, and `submit_select` /
+`finish_select` pipelining; use `--amp`, `--no-cuda-graphs`, or
+`--no-packed-attention` on `mahjong-eval arena` (or in config JSON) to override.
 `inference.SamplingSelector(policy, generator=generator)` samples the legal
-softmax at temperature 1.
+softmax at temperature 1 using the same engine and pipelined interface.
 
 ## Records and provenance
 

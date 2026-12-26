@@ -14,8 +14,8 @@ from unittest.mock import patch
 import torch
 import torch.nn.functional as F
 from mahjong_bc.transformer import _INITIAL_TEMPORAL_CACHE, RMSNorm
+from mahjong_infer import CUDAGraphV2Engine
 from mahjong_rl import rollout, training
-from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
 from mahjong_rl._optimize_batches import OptimizeBatches
 from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl.config import TrainConfig
@@ -271,7 +271,7 @@ def run_architecture_suite(
         raise RuntimeError(
             "history exceeds the compiled cache; comparison would include eager batches"
         )
-    runner = CUDAGraphV2Runner(models_check.actor, device=device, amp=True)
+    runner = CUDAGraphV2Engine(models_check.actor, device=device, amp=True)
     consistency = check_rows(
         rt, runner, batches, targets, positions, rollout_values
     )
@@ -488,7 +488,7 @@ def main():
         critic_architecture="privileged" if "privileged" in requested else cfg.critic_architecture,
     )
     actor = build_actor(commit).to(device).eval()
-    runner = CUDAGraphV2Runner(actor, amp=True, device=device)
+    runner = CUDAGraphV2Engine(actor, amp=True, device=device)
     if not runner._supports_packed:
         raise RuntimeError("requires packed CUDA support")
     seed = cfg.run_seed

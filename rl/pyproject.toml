@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Iteration-boundary PPO self-play for Sichuan mahjong"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["mahjong-bc", "mahjong-eval"]
+dependencies = ["mahjong-bc", "mahjong-infer", "mahjong-eval"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

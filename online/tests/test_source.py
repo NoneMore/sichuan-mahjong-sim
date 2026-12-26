@@ -8,6 +8,7 @@ import pytest
 
 import mahjong_bc
 import mahjong_eval
+import mahjong_infer
 from mahjong_eval.records import collect_python_source, hash_source_directory
 
 
@@ -67,11 +68,13 @@ def test_source_hash_preserves_v1_identity_when_package_is_relocated(tmp_path):
 def test_collect_python_source_uses_imported_packages_not_cwd(tmp_path, monkeypatch):
     eval_dir = Path(mahjong_eval.__file__).parent
     bc_dir = Path(mahjong_bc.__file__).parent
+    infer_dir = Path(mahjong_infer.__file__).parent
     monkeypatch.chdir(tmp_path)
 
     records = collect_python_source()
     assert records["online_evaluator"]["hash"] == hash_source_directory(eval_dir)
     assert records["offline_policy"]["hash"] == hash_source_directory(bc_dir)
+    assert records["inference"]["hash"] == hash_source_directory(infer_dir)
 
 
 def test_git_metadata_is_anchored_to_the_module_path(tmp_path):
@@ -80,10 +83,13 @@ def test_git_metadata_is_anchored_to_the_module_path(tmp_path):
 
     online_pkg = _write_package(tmp_path / "online", "mahjong_eval")
     offline_pkg = _write_package(tmp_path / "python", "mahjong_bc")
+    infer_pkg = _write_package(tmp_path / "infer", "mahjong_infer")
     _init_repo(tmp_path)
     expected_revision = _git(tmp_path, "rev-parse", "HEAD").stdout.strip()
     clean = collect_python_source(
-        online_directory=online_pkg, offline_directory=offline_pkg
+        online_directory=online_pkg,
+        offline_directory=offline_pkg,
+        infer_directory=infer_pkg,
     )
     for record in clean.values():
         assert record["revision"] == expected_revision
@@ -91,10 +97,13 @@ def test_git_metadata_is_anchored_to_the_module_path(tmp_path):
 
     (offline_pkg / "sub" / "module.py").write_bytes(b"value = 3\n")
     dirty = collect_python_source(
-        online_directory=online_pkg, offline_directory=offline_pkg
+        online_directory=online_pkg,
+        offline_directory=offline_pkg,
+        infer_directory=infer_pkg,
     )
     assert dirty["offline_policy"]["hash"] != clean["offline_policy"]["hash"]
     assert dirty["online_evaluator"]["hash"] == clean["online_evaluator"]["hash"]
+    assert dirty["inference"]["hash"] == clean["inference"]["hash"]
     for record in dirty.values():
         assert record["revision"] == expected_revision
         assert record["dirty"] is True
@@ -103,6 +112,7 @@ def test_git_metadata_is_anchored_to_the_module_path(tmp_path):
     wheel = collect_python_source(
         online_directory=_write_package(site_packages, "mahjong_eval"),
         offline_directory=_write_package(site_packages, "mahjong_bc"),
+        infer_directory=_write_package(site_packages, "mahjong_infer"),
     )
     for key, record in wheel.items():
         assert record["hash"] == clean[key]["hash"]

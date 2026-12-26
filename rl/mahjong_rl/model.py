@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
 
@@ -10,58 +9,23 @@ import torch
 from mahjong_bc.config import AnyModelConfig, TransformerConfig
 from mahjong_bc.data import DecisionInputs
 from mahjong_bc.encoding_v2 import DecisionInputsV2
-from mahjong_bc.policy import (
-    CandidatePolicy,
-    PolicyModel,
-    _masked_log_softmax,
-    masked_log_probs,
-    score_policy,
-)
+from mahjong_bc.policy import CandidatePolicy, PolicyModel
 from mahjong_bc.transformer import (
     MahjongTransformerPolicy,
     MahjongValueNetwork,
     PackedDecisionInputsV2,
 )
+from mahjong_infer import FiniteChecks, amp_context, legal_log_probs
 from torch import Tensor, nn
 
 from .asymmetric import PrivilegedCritic, PrivilegedInputs
 from .config import AdamWConfig, TrainConfig
-from .encoding import BatchInputs, CriticInputs
+from .encoding import CriticInputs
 
 
 def require_finite(values: Tensor, name: str) -> None:
     if not bool(torch.isfinite(values).all()):
         raise ValueError(f"{name} must be finite")
-
-
-class FiniteChecks:
-    """Reduce checks from one device together; resolve their names only on failure."""
-
-    def __init__(self) -> None:
-        self._checks: list[tuple[Tensor, str]] = []
-
-    def add(self, values: Tensor, message: str, *, mask: Tensor | None = None) -> None:
-        finite = torch.isfinite(values)
-        if mask is not None:
-            finite = finite | ~mask
-        self._checks.append((finite.all(), message))
-
-    def extend(self, other: FiniteChecks) -> None:
-        self._checks.extend(other._checks)
-
-    def sample(self, logs: Tensor, generator: torch.Generator) -> Tensor:
-        # Reject invalid policy or value outputs before advancing the sampling RNG.
-        self.validate()
-        return torch.multinomial(logs.exp(), 1, generator=generator).squeeze(1)
-
-    def validate(self) -> None:
-        if not self._checks:
-            return
-        flags = torch.stack([flag for flag, _ in self._checks])
-        if not bool(flags.all()):
-            for (_, message), ok in zip(self._checks, flags.tolist(), strict=True):
-                if not ok:
-                    raise ValueError(message)
 
 
 class Critic(nn.Module):
@@ -114,37 +78,6 @@ def build_critic(actor: PolicyModel, config: TrainConfig) -> CriticModel:
 
 def frozen(actor: PolicyModel) -> PolicyModel:
     return deepcopy(actor).eval().requires_grad_(False)
-
-
-def amp_context(device: torch.device, enabled: bool):
-    """Enable CUDA FP16 autocast while keeping CPU and disabled paths in FP32.
-
-    ``cache_enabled=False`` prevents stale FP16 weight caching across optimizer
-    steps even when called inside an outer ``torch.autocast(..., enabled=False)``.
-    """
-    if device.type == "cuda" and enabled:
-        return torch.autocast("cuda", dtype=torch.float16, cache_enabled=False)
-    return nullcontext()
-
-
-def legal_log_probs(
-    actor: nn.Module,
-    inputs: BatchInputs,
-    *,
-    checks: FiniteChecks | None = None,
-    validate: bool = True,
-    amp: bool = False,
-) -> Tensor:
-    with amp_context(inputs.mask.device, amp):
-        logits = score_policy(actor, inputs, validate=validate).float()
-    if checks is None:
-        logs = masked_log_probs(logits, inputs.mask)
-        require_finite(logs.masked_fill(~inputs.mask, 0), "legal log probabilities")
-        return logs
-    # Nonfinite legal logits necessarily leave nonfinite legal log probabilities.
-    logs = _masked_log_softmax(logits, inputs.mask)
-    checks.add(logs, "legal log probabilities must be finite", mask=inputs.mask)
-    return logs
 
 
 def critic_values(
