@@ -329,3 +329,114 @@ def test_mixed_v1_and_v2_execution_inference_and_arena(tmp_path) -> None:
     plan_v2 = arena.read_arena_plan(out_v2 / "plan.json")
     assert plan_v2.metadata["encoding_version"] == 2
     assert "supported_encoding_versions" not in plan_v2.metadata
+    assert plan_v2.metadata["selection"]["amp"] is False
+    assert plan_v2.metadata["selection"]["cuda_graphs"] is False
+    assert plan_v2.metadata["selection"]["pipelined"] is False
+    assert plan_v2.metadata["python_source"]["inference"]["package"] == "mahjong-infer"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_cuda_arena_v2_defaults_to_fp32_cuda_graphs_and_pipelining(tmp_path) -> None:
+    v2_cfg = TransformerConfig(
+        d_model=32, layers=2, heads=4, ffn_hidden=64, decoder_layers=1, dropout=0.0
+    )
+    v2_a = tmp_path / "v2_a.pt"
+    v2_b = tmp_path / "v2_b.pt"
+    save_checkpoint(v2_a, build_policy(v2_cfg, seed=11), role=ROLE_POLICY)
+    save_checkpoint(v2_b, build_policy(v2_cfg, seed=13), role=ROLE_POLICY)
+
+    out_cuda = tmp_path / "arena-cuda-default"
+    rc = cli.main(
+        [
+            "arena",
+            "--policy",
+            f"a=checkpoint:{v2_a}",
+            "--policy",
+            f"b=checkpoint:{v2_b}",
+            "--matchup",
+            "2v2",
+            "--split",
+            "validation",
+            "--seeds",
+            "2",
+            "--device",
+            "cuda:0",
+            "--concurrent-games",
+            "6",
+            "--batch-size",
+            "4",
+            "--out",
+            str(out_cuda),
+        ]
+    )
+    assert rc == 0
+    plan_cuda = arena.read_arena_plan(out_cuda / "plan.json")
+    sel = plan_cuda.metadata["selection"]
+    assert sel["amp"] is False
+    assert sel["cuda_graphs"] is True
+    assert sel["pipelined"] is True
+    costs = json.loads((out_cuda / "costs.json").read_text(encoding="utf-8"))
+    assert costs["timings"]["cuda_pipelined_inference"] is True
+    assert costs["timings"]["cuda_synchronized_inference"] is False
+
+    out_eager = tmp_path / "arena-cuda-eager"
+    rc_eager = cli.main(
+        [
+            "arena",
+            "--policy",
+            f"a=checkpoint:{v2_a}",
+            "--policy",
+            f"b=checkpoint:{v2_b}",
+            "--matchup",
+            "2v2",
+            "--split",
+            "validation",
+            "--seeds",
+            "2",
+            "--device",
+            "cuda:0",
+            "--no-cuda-graphs",
+            "--concurrent-games",
+            "6",
+            "--batch-size",
+            "4",
+            "--out",
+            str(out_eager),
+        ]
+    )
+    assert rc_eager == 0
+    plan_eager = arena.read_arena_plan(out_eager / "plan.json")
+    assert plan_eager.metadata["selection"]["cuda_graphs"] is False
+    assert arena.summarize_arena_run(out_cuda) == arena.summarize_arena_run(out_eager)
+
+    # AMP opt-in works and is flagged by cross-run comparability unless overridden.
+    out_amp = tmp_path / "arena-cuda-amp"
+    rc_amp = cli.main(
+        [
+            "arena",
+            "--policy",
+            f"a=checkpoint:{v2_a}",
+            "--policy",
+            f"b=checkpoint:{v2_b}",
+            "--matchup",
+            "2v2",
+            "--split",
+            "validation",
+            "--seeds",
+            "2",
+            "--device",
+            "cuda:0",
+            "--amp",
+            "--out",
+            str(out_amp),
+        ]
+    )
+    assert rc_amp == 0
+    plan_amp = arena.read_arena_plan(out_amp / "plan.json")
+    assert plan_amp.metadata["selection"]["amp"] is True
+    s_fp32 = analysis.load_run_series(out_cuda, policy_id="a")
+    s_amp = analysis.load_run_series(out_amp, policy_id="a")
+    with pytest.raises(analysis.AnalysisError, match="amp"):
+        analysis.check_comparability([s_fp32, s_amp])
+    report = analysis.analyze_series(series=[s_fp32, s_amp], allow_runtime_mismatch=True)
+    assert report["comparability"]["compatible"] is False

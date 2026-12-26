@@ -1,9 +1,9 @@
 """Frozen neural policy inference for online game evaluation.
 
 A :class:`FrozenPolicy` owns one eval-mode candidate policy loaded from an
-offline checkpoint, or adopted from an already loaded ``LoadedCheckpoint``.
-The checkpoint selects v1 flat or v2 structured decision inputs. No
-native extension, training data, or run directory is required.
+offline checkpoint, or adopted from an already loaded ``LoadedCheckpoint``,
+and delegates batched CPU/CUDA execution (fast native padding, packed varlen
+attention, CUDA Graphs, and submit/finish pipelining) to ``mahjong_infer``.
 """
 
 from __future__ import annotations
@@ -19,16 +19,11 @@ from mahjong_bc.checkpoint import LoadedCheckpoint, load_policy_checkpoint
 from mahjong_bc.config import AnyModelConfig
 from mahjong_bc.constants import (
     ENCODING_V2_VERSION,
-    ENCODING_VERSION,
-    FORCED_CANDIDATE_COUNT,
     ROLE_BEST,
     ROLE_POLICY,
 )
-from mahjong_bc.data import DecisionInputs, pad_decision_inputs
-from mahjong_bc.encoding_v2 import DecisionInputsV2, pad_decision_inputs_v2
-from mahjong_bc.errors import CheckpointError, ConfigurationError, DataError
-from mahjong_bc.policy import greedy_indices, sample_indices, score_policy
-from torch import Tensor
+from mahjong_bc.errors import CheckpointError, ConfigurationError
+from mahjong_infer import InferenceConfig, PendingSelection, PolicyInferenceEngine
 
 from .execution import DecisionRequest
 
@@ -42,9 +37,9 @@ class FrozenPolicy:
 
     The checkpoint loader validates container, model, and encoding versions
     before model construction. :meth:`from_loaded` reuses an already validated
-    ``LoadedCheckpoint`` without reading its path again. The policy is
-    evaluated in eval mode without gradients; single-candidate decisions are
-    submitted as index zero without model inference.
+    ``LoadedCheckpoint`` without reading its path again. On CUDA, Encoding v2
+    policies default to FP32 packed varlen attention + CUDA Graphs + pipelined
+    ``submit_select`` / ``finish_select`` execution.
     """
 
     def __init__(
@@ -53,11 +48,24 @@ class FrozenPolicy:
         device: str | torch.device = "cpu",
         *,
         max_history_len: int | None = None,
+        amp: bool | None = None,
+        cuda_graphs: bool | None = None,
+        packed_attention: bool | None = None,
+        history_batch_capacity: int | None = None,
+        candidate_batch_capacity: int | None = None,
     ) -> None:
         target = resolve_device(device)
         loaded = load_policy_checkpoint(checkpoint, device=target)
         self._adopt(
-            loaded, target, clone_model=False, max_history_len=max_history_len
+            loaded,
+            target,
+            clone_model=False,
+            max_history_len=max_history_len,
+            amp=amp,
+            cuda_graphs=cuda_graphs,
+            packed_attention=packed_attention,
+            history_batch_capacity=history_batch_capacity,
+            candidate_batch_capacity=candidate_batch_capacity,
         )
 
     @classmethod
@@ -67,6 +75,11 @@ class FrozenPolicy:
         device: str | torch.device = "cpu",
         *,
         max_history_len: int | None = None,
+        amp: bool | None = None,
+        cuda_graphs: bool | None = None,
+        packed_attention: bool | None = None,
+        history_batch_capacity: int | None = None,
+        candidate_batch_capacity: int | None = None,
     ) -> FrozenPolicy:
         """Build a frozen policy from an already loaded checkpoint.
 
@@ -81,7 +94,15 @@ class FrozenPolicy:
         target = resolve_device(device)
         policy = cls.__new__(cls)
         policy._adopt(
-            loaded, target, clone_model=True, max_history_len=max_history_len
+            loaded,
+            target,
+            clone_model=True,
+            max_history_len=max_history_len,
+            amp=amp,
+            cuda_graphs=cuda_graphs,
+            packed_attention=packed_attention,
+            history_batch_capacity=history_batch_capacity,
+            candidate_batch_capacity=candidate_batch_capacity,
         )
         return policy
 
@@ -92,6 +113,11 @@ class FrozenPolicy:
         *,
         clone_model: bool,
         max_history_len: int | None = None,
+        amp: bool | None = None,
+        cuda_graphs: bool | None = None,
+        packed_attention: bool | None = None,
+        history_batch_capacity: int | None = None,
+        candidate_batch_capacity: int | None = None,
     ) -> None:
         if loaded.role not in _SUPPORTED_ROLES:
             raise CheckpointError(
@@ -139,10 +165,37 @@ class FrozenPolicy:
             raise CheckpointError(
                 f"loaded policy model is on {actual}, requested {target}"
             )
+        config = InferenceConfig.for_device(
+            actual,
+            amp=amp,
+            cuda_graphs=cuda_graphs,
+            packed_attention=packed_attention,
+            max_history_len=resolved_window,
+            history_batch_capacity=history_batch_capacity,
+            candidate_batch_capacity=candidate_batch_capacity,
+        )
         self._device = actual
         self._loaded = replace(loaded, model=model) if clone_model else loaded
-        self._model = model
         self._max_history_len = resolved_window
+        self._engine = PolicyInferenceEngine(
+            model, config, encoding_version=loaded.encoding_version
+        )
+
+    @property
+    def _model(self):
+        return self._engine.model
+
+    @_model.setter
+    def _model(self, value) -> None:
+        self._engine.set_model(value)
+
+    @property
+    def engine(self) -> PolicyInferenceEngine:
+        return self._engine
+
+    @property
+    def inference_config(self) -> InferenceConfig:
+        return self._engine.config
 
     @property
     def checkpoint(self) -> Path:
@@ -165,6 +218,26 @@ class FrozenPolicy:
         return self._max_history_len
 
     @property
+    def amp(self) -> bool:
+        return self._engine.config.amp
+
+    @property
+    def cuda_graphs(self) -> bool:
+        return self._engine.config.cuda_graphs
+
+    @property
+    def packed_attention(self) -> bool:
+        return self._engine.config.packed_attention
+
+    @property
+    def uses_cuda_graphs(self) -> bool:
+        return self._engine.uses_cuda_graphs
+
+    @property
+    def uses_packed_attention(self) -> bool:
+        return self._engine.uses_packed_attention
+
+    @property
     def model_config(self) -> AnyModelConfig:
         return self._loaded.model_config
 
@@ -178,82 +251,33 @@ class FrozenPolicy:
         return self._loaded.metadata()
 
     def select_indices(self, decisions: Iterable[object]) -> list[int]:
-        """Return one greedy local candidate index per decision, in input order.
+        """Return one greedy local candidate index per decision, in input order."""
 
-        Each decision must match the checkpoint encoding.
-        Multi-candidate decisions are padded to the batch maximum and scored
-        together; ties choose the lowest local index, which is canonical order.
-        Valid non-finite logits raise :class:`~mahjong_bc.errors.DataError`
-        before any index is returned. A single-candidate decision bypasses
-        inference and contributes index zero, preserving input counts and
-        alignment.
-        """
-
-        return self._select_indices(decisions, generator=None)
+        return self._engine.select(
+            decisions, mode="greedy", skip_forced=True
+        ).indices
 
     def select(self, requests: Sequence[DecisionRequest]) -> list[int]:
         """Select greedily for an execution batch."""
 
         return self.select_indices(request.decision for request in requests)
 
-    def _select_indices(
-        self, decisions: Iterable[object], *, generator: torch.Generator | None
-    ) -> list[int]:
-        try:
-            items = list(decisions)
-        except TypeError as exc:
-            raise DataError(
-                "decisions must be an iterable of decision objects"
-            ) from exc
-        if not items:
-            return []
+    def submit_select(
+        self, requests: Sequence[DecisionRequest]
+    ) -> PendingSelection:
+        """Submit a greedy execution batch for pipelined CUDA Graph or eager evaluation."""
 
-        if self.encoding_version == ENCODING_V2_VERSION:
-            inputs = pad_decision_inputs_v2(
-                items, max_history_len=self._max_history_len
-            )
-        else:
-            for item in items:
-                version = getattr(item, "encoding_version", ENCODING_VERSION)
-                if version != ENCODING_VERSION:
-                    raise DataError(f"expected Encoding v{ENCODING_VERSION}, got {version!r}")
-            inputs = pad_decision_inputs(items)
+        return self._engine.submit(
+            (request.decision for request in requests),
+            mode="greedy",
+            pipelined=True,
+            skip_forced=True,
+        )
 
-        selected = [0] * len(items)
-        active = [
-            row
-            for row, count in enumerate(inputs.mask.sum(dim=1).tolist())
-            if count > FORCED_CANDIDATE_COUNT
-        ]
-        if not active:
-            return selected
-        if len(active) == len(items):
-            return self._select(inputs, generator=generator)
-        rows = torch.tensor(active, dtype=torch.int64)
-        indices = self._select(inputs.index_select(rows), generator=generator)
-        for row, index in zip(active, indices, strict=True):
-            selected[row] = index
-        return selected
+    def finish_select(self, handle: PendingSelection) -> list[int]:
+        """Complete a previously submitted greedy execution batch."""
 
-    def _score(self, inputs: DecisionInputs | DecisionInputsV2) -> Tensor:
-        """Score one batch already placed on the policy device."""
-
-        with torch.no_grad():
-            return score_policy(self._model, inputs, validate=False)
-
-    def _select(
-        self,
-        inputs: DecisionInputs | DecisionInputsV2,
-        *,
-        generator: torch.Generator | None,
-    ) -> list[int]:
-        moved = inputs.to(self._device)
-        logits = self._score(moved)
-        if generator is None:
-            indices = greedy_indices(logits, moved.mask)
-        else:
-            indices = sample_indices(logits, moved.mask, generator=generator)
-        return [int(value) for value in indices.tolist()]
+        return self._engine.finish(handle).indices
 
 
 class SamplingSelector:
@@ -273,6 +297,10 @@ class SamplingSelector:
         self._generator = generator
 
     @property
+    def device(self) -> torch.device:
+        return self._policy.device
+
+    @property
     def encoding_version(self) -> int:
         return self._policy.encoding_version
 
@@ -283,6 +311,27 @@ class SamplingSelector:
     def select(self, requests: Sequence[DecisionRequest]) -> list[int]:
         """Sample one local canonical index per request."""
 
-        return self._policy._select_indices(
-            (request.decision for request in requests), generator=self._generator
+        return self._policy._engine.select(
+            (request.decision for request in requests),
+            mode="sample",
+            generator=self._generator,
+            skip_forced=True,
+        ).indices
+
+    def submit_select(
+        self, requests: Sequence[DecisionRequest]
+    ) -> PendingSelection:
+        """Submit a sampled batch for pipelined CUDA Graph or eager evaluation."""
+
+        return self._policy._engine.submit(
+            (request.decision for request in requests),
+            mode="sample",
+            generator=self._generator,
+            pipelined=True,
+            skip_forced=True,
         )
+
+    def finish_select(self, handle: PendingSelection) -> list[int]:
+        """Complete a previously submitted sampled batch."""
+
+        return self._policy._engine.finish(handle).indices

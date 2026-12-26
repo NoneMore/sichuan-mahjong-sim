@@ -112,6 +112,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="cpu or cuda[:index] for checkpoint inference (default cpu)",
     )
+    arena_parser.add_argument(
+        "--amp",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable CUDA FP16 inference (default false; FP32)",
+    )
+    arena_parser.add_argument(
+        "--cuda-graphs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable bucketed CUDA Graph replay for Encoding v2 on CUDA (default true on CUDA)",
+    )
+    arena_parser.add_argument(
+        "--packed-attention",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable packed variable-length attention for Encoding v2 CUDA Graphs (default true)",
+    )
 
     finalize_parser = subparsers.add_parser(
         "finalize",
@@ -245,9 +263,14 @@ def _compiled_source() -> dict[str, Any]:
 
 
 def _dependency_record() -> dict[str, Any]:
+    import mahjong_infer
     from mahjong_bc.config import collect_dependency_versions
 
     value = collect_dependency_versions().to_dict()
+    value["inference"] = {
+        "package": "mahjong-infer",
+        "package_version": mahjong_infer.__version__,
+    }
     value["evaluator"] = {
         "package": "mahjong-eval",
         "package_version": _online_version(),
@@ -295,6 +318,7 @@ def _load_arena_config_file(path: Path) -> dict[str, Any]:
     unknown = data.keys() - {
         "policies", "policy_order", "matchup", "placements", "games", "split", "seeds", "seeds_file",
         "schedule", "batch_size", "concurrent_games", "decision_limit", "teacher_cache_bytes", "device",
+        "amp", "cuda_graphs", "packed_attention",
     }
     if unknown:
         raise arena.ArenaError(f"unknown arena config keys: {sorted(unknown)}")
@@ -452,6 +476,9 @@ def _cmd_arena(args: argparse.Namespace) -> int:
         decision_limit=option("decision_limit"),
         teacher_cache_bytes=option("teacher_cache_bytes"),
         device=option("device", "cpu"),
+        amp=option("amp"),
+        cuda_graphs=option("cuda_graphs"),
+        packed_attention=option("packed_attention"),
     )
     run_result = arena.run_arena(
         plan,
@@ -488,6 +515,9 @@ def prepare_arena(
     teacher_cache_bytes: int | None,
     decision_limit: int | None = None,
     explicit_games: tuple[execution.GameSpec, ...] | None = None,
+    amp: bool | None = None,
+    cuda_graphs: bool | None = None,
+    packed_attention: bool | None = None,
 ) -> tuple[arena.ArenaPlan, dict[str, execution.Selector | execution.NativeTeacher], Any]:
     """Load policies once and expose their provenance before executing the plan."""
     schedule = arena.DEFAULT_ARENA_SCHEDULE
@@ -533,6 +563,9 @@ def prepare_arena(
         policy_specs,
         device=device,
         supported_encodings=supported_encodings,
+        amp=amp,
+        cuda_graphs=cuda_graphs,
+        packed_attention=packed_attention,
     )
     used_encodings = sorted(
         {
@@ -548,18 +581,41 @@ def prepare_arena(
         else None
     )
 
+    selection_meta: dict[str, Any] = {
+        "mode": "greedy",
+        "device": resolved_device,
+        "batch_size": batch_size,
+        "concurrent_games": concurrent_games,
+    }
+    if has_checkpoint:
+        checkpoint_policies = [
+            registry[pid]
+            for pid, entry in policy_metadata.items()
+            if entry["kind"] == arena.POLICY_KIND_CHECKPOINT
+        ]
+        selection_meta.update(
+            {
+                "amp": any(getattr(p, "amp", False) for p in checkpoint_policies),
+                "cuda_graphs": any(
+                    getattr(p, "uses_cuda_graphs", False) for p in checkpoint_policies
+                ),
+                "packed_attention": any(
+                    getattr(p, "uses_packed_attention", False)
+                    for p in checkpoint_policies
+                ),
+                "pipelined": bool(
+                    resolved_device is not None and resolved_device.startswith("cuda")
+                ),
+            }
+        )
+
     metadata = {
         "command": "arena",
         "split": split,
         "split_algorithm": SPLIT_ALGORITHM,
         "split_buckets": buckets,
         "schedule": schedule,
-        "selection": {
-            "mode": "greedy",
-            "device": resolved_device,
-            "batch_size": batch_size,
-            "concurrent_games": concurrent_games,
-        },
+        "selection": selection_meta,
         "teacher_cache": {
             "scope": "shared" if has_teacher else "unused",
             "budget_bytes": teacher_cache_bytes if has_teacher else 0,

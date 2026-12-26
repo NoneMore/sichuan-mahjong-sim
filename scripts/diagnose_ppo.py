@@ -12,8 +12,8 @@ from statistics import median
 from time import perf_counter
 
 import torch
+from mahjong_infer import CUDAGraphV2Engine
 from mahjong_rl import rollout
-from mahjong_rl._cuda_graphs import CUDAGraphV2Runner
 from mahjong_rl._optimize_runtime import OptimizeRuntime
 from mahjong_rl.config import TrainConfig
 from mahjong_rl.encoding import shuffled_minibatches
@@ -38,7 +38,7 @@ def fixture(path, *, compile_override=None):
     if rt.compiled != cfg.torch_compile:
         raise RuntimeError("requested Inductor, but Optimize is eager")
     device = torch.device(cfg.device)
-    runner = CUDAGraphV2Runner(models.actor, device=device, amp=True)
+    runner = CUDAGraphV2Engine(models.actor, device=device, amp=True)
     assert runner._supports_packed
     seed = cfg.run_seed
     plan, _, _ = build_plan(cfg, "fixed", 1, 0, {}, (), random.Random(seed))

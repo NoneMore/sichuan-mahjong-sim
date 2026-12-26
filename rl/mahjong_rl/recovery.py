@@ -12,6 +12,7 @@ from pathlib import Path
 
 import mahjong_bc
 import mahjong_eval
+import mahjong_infer
 import torch
 from mahjong_bc.checkpoint import (
     LoadedCheckpoint,
@@ -108,6 +109,7 @@ def source_identity() -> dict:
     package_dirs = {
         "rl": Path(__file__).resolve().parent,
         "bc": Path(mahjong_bc.__file__).resolve().parent,
+        "infer": Path(mahjong_infer.__file__).resolve().parent,
         "eval": Path(mahjong_eval.__file__).resolve().parent,
     }
     sources = {}

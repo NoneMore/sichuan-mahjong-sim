@@ -374,14 +374,17 @@ def collect_python_source(
     *,
     offline_directory: Path | str | None = None,
     online_directory: Path | str | None = None,
+    infer_directory: Path | str | None = None,
     offline_package_version: str | None = None,
     online_package_version: str | None = None,
+    infer_package_version: str | None = None,
     git_executable: str = "git",
     include_offline: bool = True,
 ) -> dict[str, Any]:
-    """Identify the executing online evaluator and optional policy package sources."""
+    """Identify the executing online evaluator and optional policy/inference sources."""
 
     offline: dict[str, Any] | None = None
+    inference: dict[str, Any] | None = None
     if include_offline:
         if offline_directory is None:
             import mahjong_bc
@@ -394,6 +397,19 @@ def collect_python_source(
             package="mahjong-bc",
             package_version=offline_package_version,
             repository_package=Path("python") / "mahjong_bc",
+            git_executable=git_executable,
+        )
+        if infer_directory is None:
+            import mahjong_infer
+
+            infer_directory = Path(mahjong_infer.__file__).resolve().parent
+            if infer_package_version is None:
+                infer_package_version = mahjong_infer.__version__
+        inference = _package_source_record(
+            infer_directory,
+            package="mahjong-infer",
+            package_version=infer_package_version,
+            repository_package=Path("infer") / "mahjong_infer",
             git_executable=git_executable,
         )
 
@@ -409,7 +425,11 @@ def collect_python_source(
         repository_package=Path("online") / "mahjong_eval",
         git_executable=git_executable,
     )
-    return {"online_evaluator": online, "offline_policy": offline}
+    return {
+        "online_evaluator": online,
+        "offline_policy": offline,
+        "inference": inference,
+    }
 
 
 @contextmanager

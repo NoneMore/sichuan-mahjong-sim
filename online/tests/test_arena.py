@@ -287,7 +287,7 @@ import sys
 
 class BlockImport:
     def find_spec(self, name, path=None, target=None):
-        if name.split('.')[0] in {'mahjong_bc', 'torch'}:
+        if name.split('.')[0] in {'mahjong_bc', 'mahjong_infer', 'torch'}:
             raise AssertionError(f"unexpected optional import: {name}")
         return None
 
@@ -308,6 +308,7 @@ raise SystemExit(cli.main(sys.argv[1:]))
     assert payload["result"]["policies"]["teacher"]["seat_mean"] == 0.0
     plan = arena.read_arena_plan(records.run_paths(out).plan)
     assert plan.metadata["python_source"]["offline_policy"] is None
+    assert plan.metadata["python_source"]["inference"] is None
 
 
 def test_arena_finalizes_from_records_and_cost_failure_stays_incomplete(

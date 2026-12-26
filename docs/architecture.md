@@ -42,8 +42,12 @@ without interpreting rules.
 The [neural crate](../crates/neural/README.md) encodes decisions and defines
 seed splits and wire actions. The [PyO3 workspace](../crates/python/) exposes
 owned snapshots, not Game internals. Decision IDs reject stale submissions
-within a handle. [Online execution](../online/README.md) schedules selectors;
-Arena owns balanced seating, durable results and paired analysis.
+within a handle. The [inference package](../infer/README.md) owns batched
+CPU/CUDA policy execution (fast native padding, packed variable-length
+attention, AMP, CUDA Graph replay, and submit/finish pipelining) shared by
+both evaluation and RL without depending on either. [Online execution](../online/README.md)
+schedules selectors; Arena owns balanced seating, durable results and paired
+analysis.
 
 [RL](../rl/README.md) uses final settlement even for early winners. Only the
 learner's training observer receives privileged pre-action state. During joint

@@ -22,11 +22,12 @@ addopts = "-ra"
 filterwarnings = ["error::DeprecationWarning:mahjong_eval.*"]
 
 [project.optional-dependencies]
-# `mahjong-bc` is a repository-local distribution, not a PyPI package. Install
-# it first with `pip install -e ./python`; then this extra is already satisfied.
-# A native-only install keeps working without it (the extension is imported
-# lazily), but frozen inference and comparison need the offline package.
-evaluation = ["mahjong-bc"]
+# `mahjong-bc` and `mahjong-infer` are repository-local distributions, not PyPI
+# packages. Install them first with `pip install -e ./python -e ./infer`; then
+# this extra is already satisfied. A native-only install keeps working without
+# them (the extension is imported lazily), while frozen inference and Arena
+# checkpoint evaluation require both packages.
+evaluation = ["mahjong-bc", "mahjong-infer"]
 
 [project.scripts]
 mahjong-eval = "mahjong_eval.cli:main"

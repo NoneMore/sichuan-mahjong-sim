@@ -16,8 +16,8 @@ from mahjong_bc.checkpoint import save_checkpoint
 from mahjong_bc.config import AnyModelConfig
 from mahjong_bc.constants import ROLE_POLICY, SPLIT_ALGORITHM
 from mahjong_bc.policy import PolicyModel
+from mahjong_infer import CUDAGraphV2Engine
 
-from ._cuda_graphs import CUDAGraphV2Runner
 from ._optimize_runtime import OptimizeRuntime
 from ._rollout_runtime import RolloutRuntime
 from .config import TrainConfig, integer
@@ -165,7 +165,7 @@ def _run_iterations(
             packed_attention=config.packed_attention,
         )
         learner_graph = (
-            CUDAGraphV2Runner(
+            CUDAGraphV2Engine(
                 models.actor,
                 amp=config.amp,
                 device=device,
@@ -210,7 +210,7 @@ def _run_iterations(
                 rollout_start = perf_counter()
                 with stage("rollout"):
                     if learner_graph is not None:
-                        learner_graph.refresh_learner()
+                        learner_graph.refresh_weights()
                     learner = LearnerSelector(
                         models.actor,
                         device,

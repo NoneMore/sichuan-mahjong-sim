@@ -9,10 +9,14 @@ import torch
 from mahjong_bc.constants import ENCODING_V2_VERSION
 from mahjong_bc.policy import PolicyModel
 from mahjong_eval.execution import DecisionRequest
+from mahjong_infer import (
+    CUDAGraphV2Engine,
+    InferenceConfig,
+    PendingSelection,
+    PolicyInferenceEngine,
+)
 
-from ._cuda_graphs import CUDAGraphV2Runner, PendingSample
-from .encoding import adapter_for_encoding
-from .model import FiniteChecks, frozen, legal_log_probs
+from .model import frozen
 
 if TYPE_CHECKING:
     from .planning import FrozenOpponent, PlannedGame, Snapshot
@@ -29,33 +33,37 @@ class _HistorySelector:
         history_batch_capacity: int | None = None,
         candidate_batch_capacity: int | None = None,
         amp: bool = False,
-        graph_runner: CUDAGraphV2Runner | None = None,
+        cuda_graphs: bool = False,
+        packed_attention: bool = True,
+        shared_graph: CUDAGraphV2Engine | None = None,
     ) -> None:
         self.actor = actor
         self.device = device
         self.generator = generator
-        self.amp = amp
-        self._graph_runner = graph_runner
-        self._graph_params: list[torch.Tensor] | None = None
         v2 = actor.encoding_version == ENCODING_V2_VERSION
-        self.adapter = adapter_for_encoding(
-            actor.encoding_version,
+        config = InferenceConfig(
+            device=str(device),
+            amp=amp,
+            cuda_graphs=cuda_graphs or shared_graph is not None,
+            packed_attention=packed_attention,
             max_history_len=max_history_len if v2 else None,
             history_batch_capacity=history_batch_capacity if v2 else None,
             candidate_batch_capacity=candidate_batch_capacity,
         )
+        self.engine = PolicyInferenceEngine(
+            actor,
+            config,
+            encoding_version=actor.encoding_version,
+            graph_engine=shared_graph,
+            shared_graph_params=shared_graph is not None,
+        )
 
     @property
     def encoding_version(self) -> int:
-        return self.adapter.encoding_version
+        return self.engine.encoding_version
 
     def bind_snapshot(self) -> None:
-        if self._graph_runner is not None:
-            # A fresh list invalidates the template's identity cache on rotation.
-            # Keep the original actor for eager batches outside graph bounds.
-            self._graph_params = [
-                p.half() if self.amp else p for p in self.actor.parameters()
-            ]
+        self.engine.bind_params()
 
     def select(self, requests: Sequence[DecisionRequest]) -> list[int]:
         return self.finish_select(self.submit_select(requests, pipelined=False))
@@ -63,29 +71,17 @@ class _HistorySelector:
     @torch.no_grad()
     def submit_select(
         self, requests: Sequence[DecisionRequest], *, pipelined: bool = True
-    ) -> list[int] | PendingSample:
-        decisions = [request.decision for request in requests]
-        if self._graph_runner is not None:
-            pending = self._graph_runner.submit(
-                decisions,
-                self.adapter,
-                self.generator,
-                params=self._graph_params,
-                return_log_probs=False,
-                pipelined=pipelined,
-            )
-            if pending is not None:
-                return pending
-
-        inputs = self.adapter.pad_decisions(decisions).to(self.device)
-        checks = FiniteChecks()
-        logs = legal_log_probs(
-            self.actor, inputs, checks=checks, validate=False, amp=self.amp
+    ) -> PendingSelection:
+        return self.engine.submit(
+            (request.decision for request in requests),
+            mode="sample",
+            generator=self.generator,
+            pipelined=pipelined,
+            return_log_probs=False,
         )
-        return checks.sample(logs, self.generator).tolist()
 
-    def finish_select(self, handle: list[int] | PendingSample) -> list[int]:
-        return handle.finish()[0] if isinstance(handle, PendingSample) else handle
+    def finish_select(self, handle: PendingSelection) -> list[int]:
+        return self.engine.finish(handle).indices
 
 
 class RolloutRuntime:
@@ -113,20 +109,20 @@ class RolloutRuntime:
         self._history_batch_capacity = history_batch_capacity
         self._candidate_batch_capacity = candidate_batch_capacity
         self._amp = amp
+        self._cuda_graphs = cuda_graphs
         self._packed_attention = packed_attention
         self._snapshot_graph = (
-            self._opponent_graph(frozen(actor)) if cuda_graphs else None
+            CUDAGraphV2Engine.shared_template(
+                actor,
+                amp=amp,
+                device=device,
+                packed_attention=packed_attention,
+            )
+            if cuda_graphs and actor.encoding_version == ENCODING_V2_VERSION
+            else None
         )
         self.history: dict[Snapshot, _HistorySelector] = {}
         self.frozen: dict[FrozenOpponent, _HistorySelector] = {}
-
-    def _opponent_graph(self, actor: PolicyModel) -> CUDAGraphV2Runner:
-        # The inference template does not recast weights on every replay.
-        if self._amp:
-            actor.half()
-        return CUDAGraphV2Runner(
-            actor, amp=False, device=self.device, packed_attention=self._packed_attention
-        )
 
     def _make_selector(
         self,
@@ -139,13 +135,12 @@ class RolloutRuntime:
             actor = frozen(source)
         else:
             actor = source.to(self.device).eval().requires_grad_(False)
-        graph_runner = self._snapshot_graph if use_shared_graph else None
-        if (
-            self._snapshot_graph is not None
+        shared = self._snapshot_graph if use_shared_graph else None
+        own_graph = (
+            self._cuda_graphs
             and not use_shared_graph
             and actor.encoding_version == ENCODING_V2_VERSION
-        ):
-            graph_runner = self._opponent_graph(frozen(actor) if self._amp else actor)
+        )
         return _HistorySelector(
             actor,
             self.device,
@@ -154,7 +149,9 @@ class RolloutRuntime:
             history_batch_capacity=self._history_batch_capacity,
             candidate_batch_capacity=self._candidate_batch_capacity,
             amp=self._amp,
-            graph_runner=graph_runner,
+            cuda_graphs=own_graph,
+            packed_attention=self._packed_attention,
+            shared_graph=shared,
         )
 
     def adopt(self, snapshot: Snapshot, source: PolicyModel) -> None:

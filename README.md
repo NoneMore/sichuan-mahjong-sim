@@ -26,6 +26,7 @@ For the library API and checked examples, run `cargo doc --open`.
 - [Architecture](docs/architecture.md)
 - [Rust neural encoding](crates/neural/README.md)
 - [Shared policy models and checkpoints](python/README.md)
+- [Shared policy inference runtime](infer/README.md)
 - [Online Arena evaluation](online/README.md)
 - [RL self-play and PPO](rl/README.md)
 - [Colab deployment](colab/README.md)

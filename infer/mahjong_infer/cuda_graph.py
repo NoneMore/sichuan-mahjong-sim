@@ -1,14 +1,13 @@
-"""Bucketed CUDA Graph rollout (packed varlen & padded) for native Encoding v2 decisions."""
+"""Bucketed CUDA Graph inference (packed varlen & padded) for Encoding v2 decisions."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING
+from typing import Literal, Protocol
 
-import mahjong_eval
 import numpy as np
 import torch
 from mahjong_bc.encoding_v2 import (
@@ -18,6 +17,7 @@ from mahjong_bc.encoding_v2 import (
     HISTORY_PADDING_ROW,
     DecisionInputsV2,
 )
+from mahjong_bc.errors import DataError
 from mahjong_bc.policy import _masked_log_softmax
 from mahjong_bc.transformer import (
     STATIC_TOKEN_COUNT,
@@ -27,15 +27,14 @@ from mahjong_bc.transformer import (
 )
 from torch import Tensor, nn
 
-from .encoding import (
-    V2Adapter,
-    native_v2_decisions,
+from .batching import (
+    is_trusted_v2_decisions,
     packed_candidate_layout,
     packed_history_layout,
+    window_history,
 )
 
-if TYPE_CHECKING:
-    from .profiling import IterationProfile
+SelectionMode = Literal["greedy", "sample"]
 
 _BATCH_BUCKETS = (4, 8, 16, 32, 64, 128, 256)
 _HISTORY_BUCKETS = (0, 32, 64, 96, 128, 160, 192, 256)
@@ -61,16 +60,35 @@ _PACKED_C_TOT_BUCKETS = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
 _HISTORY_PAD_NP = np.asarray(HISTORY_PADDING_ROW, dtype=np.uint8)
 _CANDIDATE_PAD_NP = np.asarray(CANDIDATE_PADDING_ROW, dtype=np.uint8)
 
+__all__ = ["CUDAGraphV2Engine", "InferenceHooks", "PendingGraphBatch", "SelectionMode"]
+
+
+class InferenceHooks(Protocol):
+    """Optional instrumentation callbacks for profiling and batch occupancy tracking."""
+
+    def section(self, name: str) -> AbstractContextManager[object]: ...
+
+    def record_batch(
+        self,
+        *,
+        valid_candidates: int,
+        padded_candidates: int,
+        valid_history_events: int,
+        padded_history_events: int,
+    ) -> None: ...
+
+    def is_tracing(self) -> bool: ...
+
 
 def _pick_bucket(value: int, buckets: tuple[int, ...]) -> int | None:
     return next((cap for cap in buckets if value <= cap), None)
 
 
 class _Staging:
-    """Pinned inputs and readback for one in-flight batch of a fixed shape."""
+    """Pinned host inputs and readback buffers for one in-flight fixed-shape batch."""
 
     def __init__(
-        self, sample: mahjong_eval.DecisionV2, b: int, h: int, c: int, *, packed: bool
+        self, sample: object, b: int, h: int, c: int, *, packed: bool
     ) -> None:
         def zeros(*shape: int, dtype: torch.dtype = torch.uint8) -> Tensor:
             return torch.zeros(shape, dtype=dtype, pin_memory=True)
@@ -119,7 +137,7 @@ class _Staging:
         self.done = torch.cuda.Event()
 
     def pack(
-        self, decisions: Sequence[mahjong_eval.DecisionV2], histories: list[np.ndarray]
+        self, decisions: Sequence[object], histories: list[np.ndarray]
     ) -> None:
         inputs = self.inputs
         b = len(decisions)
@@ -202,13 +220,13 @@ class _Staging:
             target.copy_(src, non_blocking=True)
 
 
-def _validate(finite: Tensor) -> None:
+def _validate_finite(finite: Tensor) -> None:
     if not finite.item():
-        raise ValueError("legal log probabilities must be finite")
+        raise DataError("legal log probabilities must be finite")
 
 
 @dataclass
-class PendingSample:
+class PendingGraphBatch:
     staging: _Staging
     available: list[_Staging]
     rows: int
@@ -220,7 +238,7 @@ class PendingSample:
         slot.done.synchronize()
         try:
             if self.pipelined:
-                _validate(slot.finite)
+                _validate_finite(slot.finite)
             return (
                 slot.indices[: self.rows].tolist(),
                 self.log_probs.tolist() if self.log_probs is not None else None,
@@ -234,14 +252,15 @@ class PendingSample:
 class _Bucket:
     graph: torch.cuda.CUDAGraph
     inputs: DecisionInputsV2 | PackedDecisionInputsV2
+    logits: Tensor
     logs: Tensor
     safe_probs: Tensor
     finite: Tensor
     available: list[_Staging]
 
 
-class CUDAGraphV2Runner:
-    """Capture a policy-only CUDA Graph for rollout sampling."""
+class CUDAGraphV2Engine:
+    """Capture policy-only CUDA Graphs for greedy and sampled Encoding v2 inference."""
 
     def __init__(
         self,
@@ -252,15 +271,15 @@ class CUDAGraphV2Runner:
         packed_attention: bool = True,
     ) -> None:
         if device.type != "cuda":
-            raise ValueError("CUDAGraphV2Runner requires a CUDA device")
+            raise ValueError("CUDAGraphV2Engine requires a CUDA device")
         self.device = device
+        self.amp = amp
         self._pool = torch.cuda.graph_pool_handle()
         self._buckets: dict[tuple[bool, int, int, int], _Bucket] = {}
         self._loaded: list[Tensor] | None = None
-        self._source = None
+        self._source: list[Tensor] | None = None
         if amp:
-            # Learner weights change only between rollouts. Capture against
-            # stable FP16 storage instead of recasting FP32 on every replay.
+            # Capture against stable FP16 storage instead of recasting FP32 on every replay.
             self._source = list(actor.parameters())
             actor = deepcopy(actor).eval().requires_grad_(False).half()
         self.actor = actor
@@ -271,21 +290,47 @@ class CUDAGraphV2Runner:
             and can_use_packed_attention(device, actor.config, self._params[0].dtype)
         )
 
+    @classmethod
+    def shared_template(
+        cls,
+        actor: nn.Module,
+        *,
+        amp: bool,
+        device: torch.device,
+        packed_attention: bool = True,
+    ) -> CUDAGraphV2Engine:
+        """Create an isolated template graph whose parameters never alias callers."""
+
+        template = deepcopy(actor).to(device).eval().requires_grad_(False)
+        if amp:
+            template.half()
+        return cls(
+            template, amp=False, device=device, packed_attention=packed_attention
+        )
+
+    @property
+    def supports_packed(self) -> bool:
+        return self._supports_packed
+
     @torch.no_grad()
-    def refresh_learner(self) -> None:
+    def refresh_weights(self) -> None:
+        """Copy updated FP32 source weights into the captured FP16 graph template."""
+
         if self._source is not None:
             torch._foreach_copy_(self._params, self._source)
 
     def _forward(
         self, inputs: DecisionInputsV2 | PackedDecisionInputsV2
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        logits = self.actor(inputs, validate=False)
-        logs = _masked_log_softmax(logits.float(), inputs.mask)
-        valid = (torch.isfinite(logs) | ~inputs.mask).all(dim=1)
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        logits = self.actor(inputs, validate=False).float()
+        logs = _masked_log_softmax(logits, inputs.mask)
+        valid = ((torch.isfinite(logits) & torch.isfinite(logs)) | ~inputs.mask).all(
+            dim=1
+        )
         # Pipelined sampling runs before the host sees the flags. Never pass
         # invalid probabilities to multinomial (a CUDA device-side assertion).
         safe_probs = torch.where(valid[:, None], logs.exp(), inputs.mask.float())
-        return logs, safe_probs, valid
+        return logits, logs, safe_probs, valid
 
     def _capture(self, inputs: DecisionInputsV2 | PackedDecisionInputsV2) -> _Bucket:
         static = inputs.to(self.device, non_blocking=True)
@@ -304,35 +349,41 @@ class CUDAGraphV2Runner:
     def submit(
         self,
         decisions: Sequence[object],
-        adapter: V2Adapter,
-        generator: torch.Generator,
         *,
-        pipelined: bool,
-        return_log_probs: bool = True,
+        mode: SelectionMode = "sample",
+        generator: torch.Generator | None = None,
+        pipelined: bool = True,
+        return_log_probs: bool = False,
+        max_history_len: int | None = None,
+        history_batch_capacity: int | None = None,
+        candidate_batch_capacity: int | None = None,
         params: list[Tensor] | None = None,
-        profiler: IterationProfile | None = None,
-    ) -> PendingSample | None:
-        # Only native decisions can skip the adapter's input validation.
-        if not native_v2_decisions(decisions):
+        hooks: InferenceHooks | None = None,
+        trusted_types: tuple[type, ...] | None = None,
+    ) -> PendingGraphBatch | None:
+        if mode == "sample" and generator is None:
+            raise ValueError("sampling requires an explicit torch.Generator")
+        # Only trusted native v2 snapshots can skip per-tensor input validation.
+        if not is_trusted_v2_decisions(decisions, trusted_types=trusted_types):
             return None
-        section = profiler.rollout_section if profiler is not None else nullcontext
+        section = hooks.section if hooks is not None else nullcontext
         with section("learner_pad"):
-            histories = [adapter.window(d.history) for d in decisions]
+            histories = [window_history(d.history, max_history_len) for d in decisions]
             b = len(decisions)
             batch_cap = _pick_bucket(b, _BATCH_BUCKETS)
             if batch_cap is None:
                 return None
-            h = max(adapter.history_batch_capacity or 0, max(map(len, histories)))
+            h = max(history_batch_capacity or 0, max(map(len, histories)))
             c = max(
-                adapter.candidate_batch_capacity or 0,
+                candidate_batch_capacity or 0,
                 max(d.candidate_count for d in decisions),
             )
             if h > _HISTORY_BUCKETS[-1] or c > _CANDIDATE_BUCKETS[-1]:
                 return None
             packed = (
                 self._supports_packed
-                and adapter.history_batch_capacity is None
-                and adapter.candidate_batch_capacity is None
+                and history_batch_capacity is None
+                and candidate_batch_capacity is None
             )
             total_h = sum(map(len, histories))
             total_c = sum(d.candidate_count for d in decisions)
@@ -349,7 +400,7 @@ class CUDAGraphV2Runner:
             key = (packed, batch_cap, history_cap, candidate_cap)
             bucket = self._buckets.get(key)
             if bucket is None and (
-                (profiler is not None and profiler.trace is not None)
+                (hooks is not None and hooks.is_tracing())
                 or torch.autograd._profiler_enabled()
             ):
                 # CUPTI cannot safely capture a new graph mid-trace. Let eager
@@ -363,12 +414,14 @@ class CUDAGraphV2Runner:
                 )
             )
             slot.pack(decisions, histories)
-            if profiler is not None:
+            if hooks is not None:
                 multiplier = 1 if packed else batch_cap
-                profiler.rollout_valid_candidates += total_c
-                profiler.rollout_padded_candidates += multiplier * candidate_cap
-                profiler.rollout_valid_history_events += total_h
-                profiler.rollout_padded_history_events += multiplier * history_cap
+                hooks.record_batch(
+                    valid_candidates=total_c,
+                    padded_candidates=multiplier * candidate_cap,
+                    valid_history_events=total_h,
+                    padded_history_events=multiplier * history_cap,
+                )
 
         with section("learner_transfer"):
             if params is not None and self._loaded is not params:
@@ -382,17 +435,31 @@ class CUDAGraphV2Runner:
                 self._buckets[key] = bucket
             bucket.graph.replay()
 
-        # Consume the shared graph outputs on the same stream before another
-        # replay. Sample the logical width, not the bucket, to preserve RNG use.
+        # Consume shared graph outputs on the same stream before another replay.
+        # Select within the logical width c to match reference RNG / tie-break semantics.
         with section("learner_sample"):
             finite = bucket.finite[:b].all()
             if pipelined:
                 slot.finite.copy_(finite, non_blocking=True)
             else:
-                _validate(finite)
-            indices = torch.multinomial(
-                bucket.safe_probs[:b, :c], 1, generator=generator
-            )
+                _validate_finite(finite)
+            if mode == "greedy":
+                logits_slice = bucket.logits[:b, :c]
+                mask_slice = bucket.inputs.mask[:b, :c]
+                masked = logits_slice.masked_fill(~mask_slice, float("-inf"))
+                maxima = masked.max(dim=1, keepdim=True).values
+                positions = torch.arange(c, device=self.device)
+                candidates = positions.unsqueeze(0).expand_as(logits_slice)
+                indices = (
+                    torch.where(mask_slice & (logits_slice == maxima), candidates, c)
+                    .min(dim=1, keepdim=True)
+                    .values
+                )
+            else:
+                assert generator is not None
+                indices = torch.multinomial(
+                    bucket.safe_probs[:b, :c], 1, generator=generator
+                )
         with section("learner_readback"):
             slot.indices[:b].copy_(indices.squeeze(1), non_blocking=True)
             log_probs = slot.log_probs[:b] if return_log_probs else None
@@ -400,4 +467,4 @@ class CUDAGraphV2Runner:
                 selected = bucket.logs[:b].gather(1, indices).squeeze(1)
                 log_probs.copy_(selected, non_blocking=True)
             slot.done.record(torch.cuda.current_stream(self.device))
-        return PendingSample(slot, bucket.available, b, pipelined, log_probs)
+        return PendingGraphBatch(slot, bucket.available, b, pipelined, log_probs)
